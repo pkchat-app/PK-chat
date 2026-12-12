@@ -143,6 +143,18 @@ export function PkLiveLocationModal({
     }
   }, [open, initialLat, initialLng]);
 
+  useEffect(() => {
+    if (!open) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [open, onClose]);
+
   // Auto-expire 8-hour live location sharing when expires_at timer reaches 0
   useEffect(() => {
     if (!liveTrackingActive || !liveExpiresAtMs) return;

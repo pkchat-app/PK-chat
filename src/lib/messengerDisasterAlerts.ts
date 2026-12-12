@@ -92,7 +92,7 @@ export const PK_GLOBAL_ALERT_OFFICIAL_NAME = 'PK Global Alert Official';
 export const PK_EMERGENCY_ALERT_OFFICIAL_NAME = PK_GLOBAL_ALERT_OFFICIAL_NAME;
 export const EMERGENCY_ALERT_READ_CHANGED_EVENT = 'pkchat-emergency-alert-read-changed';
 export const PK_GLOBAL_ALERT_SIGN_OFF =
-  'Please take care of yourself and your family. Stay safe and follow official government guidelines. — PRASANTH KERANSIYA';
+  'Please take care and stay safe. Follow official government guidelines. — PRASANTH KERANSIYA';
 
 export function isAppFounderGlobalAlertOwner(params?: {
   phoneNumber?: string | null;
@@ -123,29 +123,29 @@ const LOCALIZED_SAFETY_CARE_PACKS: Record<
   Omit<PKFamilyCareMessage, 'language'>
 > = {
   en: {
-    headline: 'Please take care and stay safe with your family.',
+    headline: 'Please take care and stay safe with your loved ones.',
     subtext: 'Follow official local guidance and tap SOS immediately if you need emergency help.',
-    signOff: 'With care for your well-being — Prashanth Keransiya',
+    signOff: '— PRASANTH KERANSIYA',
   },
   ta: {
-    headline: 'தயவுசெய்து உங்கள் குடும்பத்துடன் கவனமாகவும் பாதுகாப்பாகவும் இருங்கள்.',
+    headline: 'தயவுசெய்து உங்கள் அன்புக்குரியவர்களுடன் கவனமாகவும் பாதுகாப்பாகவும் இருங்கள்.',
     subtext: 'அதிகாரப்பூர்வ உள்ளூர் வழிகாட்டுதலைப் பின்பற்றுங்கள்; அவசர உதவிக்கு SOS பொத்தானைப் பயன்படுத்துங்கள்.',
-    signOff: 'உங்கள் நலனில் அக்கறையுடன் — Prashanth Keransiya',
+    signOff: '— PRASANTH KERANSIYA',
   },
   si: {
-    headline: 'කරුණාකර ඔබේ පවුලේ අය සමඟ ප්‍රවේශමෙන් හා ආරක්ෂිතව සිටින්න.',
+    headline: 'කරුණාකර ඔබේ ආදරණීයයන් සමඟ ප්‍රවේශමෙන් හා ආරක්ෂිතව සිටින්න.',
     subtext: 'නිල දේශීය උපදෙස් පිළිපදින්න; හදිසි උපකාර සඳහා වහාම SOS භාවිතා කරන්න.',
-    signOff: 'ඔබේ යහපැවැත්ම පතමින් — Prashanth Keransiya',
+    signOff: '— PRASANTH KERANSIYA',
   },
   hi: {
-    headline: 'कृपया अपने परिवार के साथ सावधानी बरतें और सुरक्षित रहें।',
+    headline: 'कृपया अपने प्रियजनों के साथ सावधानी बरतें और सुरक्षित रहें।',
     subtext: 'आधिकारिक स्थानीय निर्देशों का पालन करें और आपातकालीन मदद के लिए तुरंत SOS दबाएं।',
-    signOff: 'आपकी सुरक्षा की कामना के साथ — Prashanth Keransiya',
+    signOff: '— PRASANTH KERANSIYA',
   },
   ar: {
-    headline: 'يرجى توخي الحذر والبقاء بأمان مع عائلتك.',
+    headline: 'يرجى توخي الحذر والبقاء بأمان مع أحبائك.',
     subtext: 'اتبع الإرشادات الرسمية المحلية واضغط على SOS فوراً إذا احتجت إلى مساعدة طارئة.',
-    signOff: 'مع أطيب التمنيات بسلامتكم — Prashanth Keransiya',
+    signOff: '— PRASANTH KERANSIYA',
   },
 };
 
@@ -878,6 +878,9 @@ export function mapSupabaseVerifiedAlertRow(
 export async function fetchSupabaseVerifiedAlerts(): Promise<MessengerDisasterAlertItem[]> {
   try {
     const client = getSupabaseClient();
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user?.id) return [];
+
     const { data, error } = await client
       .from('verified_alerts')
       .select('*')

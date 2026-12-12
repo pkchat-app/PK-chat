@@ -12,6 +12,46 @@ export interface WeatherSnapshot {
 
 export const WEATHER_UPDATED_EVENT = 'pkchat-weather-updated';
 const WEATHER_CACHE_KEY = 'pk_cached_weather_v1';
+const WEATHER_BACKOFF_KEY = 'pk_weather_backoff_v1';
+
+interface WeatherBackoffState {
+  untilMs: number;
+  strikes: number;
+}
+
+function readWeatherBackoff(): WeatherBackoffState {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(WEATHER_BACKOFF_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<WeatherBackoffState>;
+        if (typeof parsed.untilMs === 'number' && Number.isFinite(parsed.untilMs)) {
+          return {
+            untilMs: parsed.untilMs,
+            strikes: typeof parsed.strikes === 'number' && parsed.strikes > 0 ? parsed.strikes : 1,
+          };
+        }
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { untilMs: 0, strikes: 0 };
+}
+
+function writeWeatherBackoff(state: WeatherBackoffState): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      if (state.untilMs <= 0) {
+        window.localStorage.removeItem(WEATHER_BACKOFF_KEY);
+      } else {
+        window.localStorage.setItem(WEATHER_BACKOFF_KEY, JSON.stringify(state));
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 const COUNTRY_DEFAULT_WEATHER: Record<string, Omit<WeatherSnapshot, 'updatedAtMs' | 'isLive'>> = {
   LK: { city: 'Colombo', countryCode: 'LK', tempC: 30, condition: 'Warm Breeze', icon: '🌤️' },
@@ -66,6 +106,7 @@ export function getInstantWeatherSnapshot(params: {
 }
 
 let inFlightWeatherFetch: Promise<WeatherSnapshot> | null = null;
+let memoryBackoffUntilMs = 0;
 
 export async function refreshWeatherSnapshotIfNeeded(params: {
   latitude?: number;
@@ -82,8 +123,15 @@ export async function refreshWeatherSnapshotIfNeeded(params: {
   if (isIntentionalDataOff()) return current;
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return current;
 
+  const nowMs = Date.now();
+  const backoff = readWeatherBackoff();
+  const activeBackoffUntil = Math.max(memoryBackoffUntilMs, backoff.untilMs);
+  if (activeBackoffUntil > nowMs) {
+    return current;
+  }
+
   const minTtlMs = isLowDataPackageActive() ? 90 * 60 * 1000 : 30 * 60 * 1000;
-  if (!params.force && current.isLive && Date.now() - current.updatedAtMs < minTtlMs) {
+  if (!params.force && current.isLive && nowMs - current.updatedAtMs < minTtlMs) {
     return current;
   }
 
@@ -96,10 +144,28 @@ export async function refreshWeatherSnapshotIfNeeded(params: {
     try {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 3200);
-      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(3)}&longitude=${lng.toFixed(3)}&current_weather=true`;
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lng.toFixed(2)}&current_weather=true`;
       const res = await fetch(url, { signal: controller.signal });
       window.clearTimeout(timer);
-      if (!res.ok) return current;
+      if (res.status === 429) {
+        const retryAfterSec = Number(res.headers.get('Retry-After') || '0');
+        const nextStrikes = Math.min(4, backoff.strikes + 1);
+        const exponentialDelayMs = Math.min(2 * 60 * 60 * 1000, 15 * 60 * 1000 * 2 ** (nextStrikes - 1));
+        const waitMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.max(exponentialDelayMs, retryAfterSec * 1000)
+            : exponentialDelayMs;
+        const untilMs = Date.now() + waitMs;
+        memoryBackoffUntilMs = untilMs;
+        writeWeatherBackoff({ untilMs, strikes: nextStrikes });
+        return current;
+      }
+      if (!res.ok) {
+        const untilMs = Date.now() + 5 * 60 * 1000;
+        memoryBackoffUntilMs = untilMs;
+        writeWeatherBackoff({ untilMs, strikes: backoff.strikes });
+        return current;
+      }
       const json = (await res.json()) as {
         current_weather?: { temperature?: number; weathercode?: number };
       };
@@ -116,12 +182,17 @@ export async function refreshWeatherSnapshotIfNeeded(params: {
         updatedAtMs: Date.now(),
         isLive: true,
       };
+      memoryBackoffUntilMs = 0;
+      writeWeatherBackoff({ untilMs: 0, strikes: 0 });
       if (typeof window !== 'undefined' && window.localStorage) {
         window.localStorage.setItem(WEATHER_CACHE_KEY, JSON.stringify(next));
         window.dispatchEvent(new CustomEvent<WeatherSnapshot>(WEATHER_UPDATED_EVENT, { detail: next }));
       }
       return next;
     } catch {
+      const untilMs = Date.now() + 5 * 60 * 1000;
+      memoryBackoffUntilMs = untilMs;
+      writeWeatherBackoff({ untilMs, strikes: backoff.strikes });
       return current;
     } finally {
       inFlightWeatherFetch = null;

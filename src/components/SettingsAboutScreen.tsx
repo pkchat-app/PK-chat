@@ -10,7 +10,6 @@ import {
   Scale,
   ShieldCheck,
   Trash2,
-  UserCheck,
   X,
 } from 'lucide-react';
 import { BRAND_LOGO_URL } from '../data/constants';
@@ -47,6 +46,16 @@ const OPEN_SOURCE_LICENSES: Array<{ name: string; license: string; description: 
     name: 'Vite & Express',
     license: 'MIT License',
     description: 'Fast build tooling and lightweight HTTP API routing.',
+  },
+  {
+    name: 'Leaflet',
+    license: 'BSD-2-Clause',
+    description: 'Lightweight interactive mapping library for live location and SOS maps.',
+  },
+  {
+    name: 'OpenStreetMap contributors',
+    license: 'ODbL (Open Database License)',
+    description: 'Community-maintained free map tiles and geographic data.',
   },
 ];
 
@@ -116,23 +125,7 @@ export function SettingsAboutScreen({
             </div>
           </div>
 
-          {/* 2. Creators */}
-          <div className="min-h-[58px] px-4 py-3 flex items-center gap-3.5">
-            <span className="w-9 h-9 rounded-full bg-[#eef6ff] dark:bg-sky-950/60 text-[#0B57D0] dark:text-[#38BDF8] flex items-center justify-center shrink-0">
-              <UserCheck className="w-[18px] h-[18px]" />
-            </span>
-            <div className="min-w-0 flex-1">
-              <p className="text-[14px] font-semibold text-slate-900 dark:text-white leading-tight">
-                Created by{' '}
-                <span translate="no">Prashanth &amp; Keransiya</span>
-              </p>
-              <p className="text-[12px] text-slate-600 dark:text-slate-400 mt-0.5">
-                Founders &amp; Creators of PK CHAT
-              </p>
-            </div>
-          </div>
-
-          {/* 3. Privacy Policy */}
+          {/* 2. Privacy Policy */}
           <a
             href="privacy.html"
             target="_blank"
@@ -255,6 +248,13 @@ export function SettingsAboutScreen({
             <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
           </button>
         </div>
+
+        <p
+          translate="no"
+          className="pt-2 pb-1 text-center text-xs font-semibold tracking-wide text-slate-500 dark:text-slate-400"
+        >
+          — PRASANTH KERANSIYA
+        </p>
       </div>
 
       {/* Terms of Service Modal */}

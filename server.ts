@@ -7406,49 +7406,76 @@ Rules:
       let profileDataDeleted = false;
       let authUserDeleted = false;
 
-      if (SERVER_SUPABASE_SERVICE_KEY && SERVER_SUPABASE_URL) {
-        const serviceHeaders = {
-          apikey: SERVER_SUPABASE_SERVICE_KEY,
-          Authorization: `Bearer ${SERVER_SUPABASE_SERVICE_KEY}`,
-        };
-        const cleanupTargets = [
-          `statuses?user_id=eq.${encodeURIComponent(uid)}`,
-          `live_locations?user_id=eq.${encodeURIComponent(uid)}`,
-          `sos_alerts?user_id=eq.${encodeURIComponent(uid)}`,
-          `scheduled_messages?sender_id=eq.${encodeURIComponent(uid)}`,
-          `eye_verification?user_id=eq.${encodeURIComponent(uid)}`,
-          `user_profiles?uid=eq.${encodeURIComponent(uid)}`,
-          `profiles?id=eq.${encodeURIComponent(uid)}`,
-        ];
-        await Promise.allSettled([
-          ...cleanupTargets.map((target) =>
-            fetch(`${SERVER_SUPABASE_URL}/rest/v1/${target}`, {
-              method: 'DELETE',
-              headers: serviceHeaders,
-              signal: AbortSignal.timeout(4500),
-            })
-          ),
-          fetch(`${SERVER_SUPABASE_URL}/storage/v1/object/eye-verification/${encodeURIComponent(uid)}/eye.jpg`, {
+      if (!SERVER_SUPABASE_SERVICE_KEY || !SERVER_SUPABASE_URL) {
+        res.status(503).json({
+          ok: false,
+          partial: true,
+          uid,
+          profileDataDeleted: false,
+          authUserDeleted: false,
+          error:
+            'Permanent server-side account deletion is unavailable because SUPABASE_SERVICE_ROLE_KEY is not configured on the server.',
+        });
+        return;
+      }
+
+      const serviceHeaders = {
+        apikey: SERVER_SUPABASE_SERVICE_KEY,
+        Authorization: `Bearer ${SERVER_SUPABASE_SERVICE_KEY}`,
+      };
+      const cleanupTargets = [
+        `statuses?user_id=eq.${encodeURIComponent(uid)}`,
+        `live_locations?user_id=eq.${encodeURIComponent(uid)}`,
+        `sos_alerts?user_id=eq.${encodeURIComponent(uid)}`,
+        `scheduled_messages?sender_id=eq.${encodeURIComponent(uid)}`,
+        `eye_verification?user_id=eq.${encodeURIComponent(uid)}`,
+        `user_profiles?uid=eq.${encodeURIComponent(uid)}`,
+        `profiles?id=eq.${encodeURIComponent(uid)}`,
+      ];
+      const cleanupResults = await Promise.allSettled([
+        ...cleanupTargets.map((target) =>
+          fetch(`${SERVER_SUPABASE_URL}/rest/v1/${target}`, {
             method: 'DELETE',
             headers: serviceHeaders,
             signal: AbortSignal.timeout(4500),
-          }),
-        ]);
-        profileDataDeleted = true;
+          })
+        ),
+        fetch(`${SERVER_SUPABASE_URL}/storage/v1/object/eye-verification/${encodeURIComponent(uid)}/eye.jpg`, {
+          method: 'DELETE',
+          headers: serviceHeaders,
+          signal: AbortSignal.timeout(4500),
+        }),
+      ]);
+      profileDataDeleted = cleanupResults.every(
+        (result) =>
+          result.status === 'fulfilled' && (result.value.ok || result.value.status === 404)
+      );
 
-        try {
-          const authDelRes = await fetch(
-            `${SERVER_SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(uid)}`,
-            {
-              method: 'DELETE',
-              headers: serviceHeaders,
-              signal: AbortSignal.timeout(5000),
-            }
-          );
-          authUserDeleted = authDelRes.ok || authDelRes.status === 404;
-        } catch {
-          authUserDeleted = false;
-        }
+      try {
+        const authDelRes = await fetch(
+          `${SERVER_SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(uid)}`,
+          {
+            method: 'DELETE',
+            headers: serviceHeaders,
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        authUserDeleted = authDelRes.ok || authDelRes.status === 404;
+      } catch {
+        authUserDeleted = false;
+      }
+
+      if (!authUserDeleted) {
+        res.status(502).json({
+          ok: false,
+          partial: profileDataDeleted,
+          uid,
+          profileDataDeleted,
+          authUserDeleted: false,
+          error:
+            'Unable to confirm permanent authentication account removal on Supabase. Please retry.',
+        });
+        return;
       }
 
       res.json({

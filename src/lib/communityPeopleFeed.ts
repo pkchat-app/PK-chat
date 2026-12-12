@@ -212,7 +212,7 @@ function buildYearlyFestivalGreetingItem(date: Date, dateKey: string): Community
     body = `Small daily choices—saving water, planting trees, and cutting plastic—protect our shared earth for future generations.`;
   } else if (month === 9 && day >= 18 && day <= 24) {
     title = `International Day of Peace ${year}`;
-    body = `Guided by our peace dove & green leaf spirit—may every conversation today carry respect, patience, and kindness.`;
+    body = `May every conversation today carry calm, respect, patience, and kindness.`;
   } else if (month === 10 || (month === 11 && day <= 14)) {
     title = `Season of Light & Deepavali Wishes ${year}`;
     body = `May the festival of lights fill your home with warmth, health, and lasting happiness in ${year}.`;

@@ -18,17 +18,16 @@ const APP_BASE_URL =
   './';
 
 export const BRAND_LOGO_URL = `${APP_BASE_URL}assets/aistudio/WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5.jpeg`;
-export const PK_DOVE_GLOBE_IMAGE_URL = `${APP_BASE_URL}assets/aistudio/WhatsApp_Image_2026-11-27_at_5.16.20_PM_84498605.jpeg`;
-export const PK_WORLD_PEACE_WALLPAPER_URL = PK_DOVE_GLOBE_IMAGE_URL;
+export const PK_WORLD_PEACE_WALLPAPER_URL = PK_SIGNATURE_WALLPAPER_URL || wpWorldPeaceUrl;
 export const PK_FULL_RINGTONE_URL = `${APP_BASE_URL}sounds/pk_full_ringtone.mp3`;
 export { PK_SIGNATURE_WALLPAPER_URL };
 
 export const BUILT_IN_WALLPAPERS: WallpaperItem[] = [
   {
     wallpaperId: PK_WORLD_PEACE_WALLPAPER_ID,
-    title: 'PK World Peace & Unity',
+    title: 'PK Classic Blue Horizon',
     category: 'signature',
-    imageUrl: PK_DOVE_GLOBE_IMAGE_URL || wpWorldPeaceUrl,
+    imageUrl: wpWorldPeaceUrl,
     isBuiltIn: true,
     ownerId: 'system',
   },

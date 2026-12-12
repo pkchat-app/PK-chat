@@ -1286,9 +1286,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     setCallRecords((prev) => (prev.length > 0 ? prev : loadLocalCallRecords()));
     setAdminMfaVerified(false);
 
-    // Sync saved phone number bidirectionally with Supabase user_profiles (non-blocking)
+    // Sync saved phone number bidirectionally with Supabase user_profiles only when authenticated
     void (async () => {
       try {
+        if (!savedLocal.uid || savedLocal.uid === 'pkchat_local_user') return;
+        const { data: sessionData } = await getSupabaseClient().auth.getSession();
+        if (!sessionData?.session?.user?.id) return;
         const remote = await fetchPhoneProfileFromSupabase(savedLocal.uid);
         if (cancelled) return;
         if (remote?.phoneNumber && !savedLocal.phoneNumber) {
@@ -1723,7 +1726,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   // Dedicated incoming & active call signaling listener over Supabase Realtime + `calls` table (zero Firebase calls)
   useEffect(() => {
-    const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
+    const authUid = supabaseUser?.id;
+    if (!authUid || authUid === 'pkchat_local_user') return;
+    const uid = authUid;
     const ownPhone = userAccount?.phoneNumber || pendingPhoneRef.current || undefined;
     let cancelled = false;
 
@@ -2388,6 +2393,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setOwnStatuses(mergeInto);
       setSharedStatuses(mergeInto);
     };
+
+    if (!supabaseUser?.id || supabaseUser.id === 'pkchat_local_user') {
+      return () => {
+        cancelled = true;
+      };
+    }
 
     void fetchActiveStatusesFromSupabase().then((remote) => {
       if (cancelled || remote.length === 0) return;
@@ -3731,11 +3742,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           },
           body: JSON.stringify({ confirmDelete: true }),
         });
-        if (!res.ok) {
-          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-          if (res.status >= 400 && res.status < 500 && errBody.error) {
-            return { ok: false, error: errBody.error };
-          }
+        const resBody = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+        if (!res.ok || resBody.ok === false) {
+          return {
+            ok: false,
+            error:
+              resBody.error ||
+              'Server account deletion could not be confirmed. Please try again later.',
+          };
         }
       }
 
@@ -7353,8 +7367,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   // Hydrate pending Supabase `scheduled_messages` on session start so timed greetings survive reloads
   useEffect(() => {
-    const uid = supabaseUser?.id || userProfile?.uid;
-    if (!uid) return;
+    const uid = supabaseUser?.id;
+    if (!uid || uid === 'pkchat_local_user') return;
     let active = true;
     void fetchPendingScheduledMessagesFromSupabase(uid).then((rows) => {
       if (!active || rows.length === 0) return;

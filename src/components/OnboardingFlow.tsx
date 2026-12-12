@@ -829,8 +829,8 @@ export function OnboardingFlow() {
           </div>
         </div>
 
-        <p className="text-[11px] font-medium text-slate-500 text-center">
-          PK Chat · Created by PRASANTH KERANSIYA
+        <p className="text-[11px] font-medium text-slate-500 text-center" translate="no">
+          — PRASANTH KERANSIYA
         </p>
       </div>
     );

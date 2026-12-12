@@ -230,9 +230,12 @@ export async function fetchPhoneProfileFromSupabase(
   uid: string
 ): Promise<SupabaseUserPhoneProfile | null> {
   const safeUid = sanitizeSupabaseChannelKey(uid);
-  if (!safeUid) return null;
+  if (!safeUid || safeUid === 'pkchat_local_user') return null;
   try {
     const client = getSupabaseClient();
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user?.id) return null;
+
     const { data, error } = await client
       .from('user_profiles')
       .select('uid,phone_number,full_name,country,dial_code,preferred_language,preferred_language_name,discoverable,updated_at')
@@ -257,7 +260,7 @@ export async function fetchPhoneProfileFromSupabase(
 
     const { data: pData, error: pErr } = await client
       .from('profiles')
-      .select('id,phone_number,display_name,full_name,country,dial_code,preferred_language,preferred_language_name,discoverable,updated_at')
+      .select('id,phone_number,display_name,country,dial_code,preferred_language,preferred_language_name,updated_at')
       .eq('id', safeUid)
       .maybeSingle();
     if (pErr || !pData || typeof pData.phone_number !== 'string') return null;
@@ -266,12 +269,12 @@ export async function fetchPhoneProfileFromSupabase(
     return {
       uid: safeUid,
       phoneNumber: cleanPhone,
-      fullName: String(pData.display_name || pData.full_name || 'PK Chat User').slice(0, 100),
+      fullName: String(pData.display_name || 'PK Chat User').slice(0, 100),
       country: String(pData.country || 'Sri Lanka').slice(0, 80),
       dialCode: String(pData.dial_code || '+94').slice(0, 12),
       preferredLanguage: String(pData.preferred_language || 'en').slice(0, 16),
       preferredLanguageName: String(pData.preferred_language_name || 'English').slice(0, 64),
-      discoverable: pData.discoverable !== false,
+      discoverable: true,
       updatedAtIso: String(pData.updated_at || new Date().toISOString()),
     };
   } catch {
@@ -825,6 +828,18 @@ export async function fetchProfileFromSupabase(params: {
           .maybeSingle();
         if (!legacyErr && legacyData) {
           row = legacyData as Record<string, unknown>;
+        } else {
+          // Minimal guaranteed column set fallback for older remote schemas
+          const { data: minData, error: minErr } = await client
+            .from('profiles')
+            .select(
+              'id, email, display_name, phone_number, avatar_url, country, dial_code, preferred_language, preferred_language_name, last_seen, updated_at'
+            )
+            .eq('id', targetUid)
+            .maybeSingle();
+          if (!minErr && minData) {
+            row = minData as Record<string, unknown>;
+          }
         }
       }
     } else if (safeUid) {
@@ -1312,6 +1327,9 @@ export async function fetchActiveStatusesFromSupabase(
   return withSupabaseRetry(
     async () => {
       const client = getSupabaseClient();
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.user?.id) return [];
+
       let q = client
         .from('statuses')
         .select('*')
@@ -3298,7 +3316,7 @@ export async function fetchRecentCallsFromSupabase(
   beforeUpdatedAt?: string
 ): Promise<CallRecord[]> {
   const safeUid = sanitizeSupabaseChannelKey(uid);
-  if (!safeUid) return [];
+  if (!safeUid || safeUid === 'pkchat_local_user') return [];
   const safeLimit = Math.max(1, Math.min(100, limitCount));
   const phoneKey = phoneNumber
     ? `phone_${phoneNumber.replace(/\D/g, '').slice(-15)}`
@@ -3307,6 +3325,9 @@ export async function fetchRecentCallsFromSupabase(
   return withSupabaseRetry(
     async () => {
       const client = getSupabaseClient();
+      const { data: sessionData } = await client.auth.getSession();
+      if (!sessionData?.session?.user?.id) return [];
+
       let q = client
         .from('calls')
         .select('*')
@@ -4053,6 +4074,9 @@ export async function fetchActiveLiveLocationsFromSupabase(
 ): Promise<SupabaseLiveLocationRecord[]> {
   try {
     const client = getSupabaseClient();
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user?.id) return [];
+
     let query = client
       .from('live_locations')
       .select('*')
@@ -4156,9 +4180,12 @@ export async function fetchPendingScheduledMessagesFromSupabase(
   senderId: string
 ): Promise<SupabaseScheduledMessageRecord[]> {
   const safeSender = String(senderId || '').trim().slice(0, 128);
-  if (!safeSender) return [];
+  if (!safeSender || safeSender === 'pkchat_local_user') return [];
   try {
     const client = getSupabaseClient();
+    const { data: sessionData } = await client.auth.getSession();
+    if (!sessionData?.session?.user?.id) return [];
+
     const { data, error } = await client
       .from('scheduled_messages')
       .select('*')

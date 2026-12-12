@@ -1664,18 +1664,12 @@ export function playNotificationTone(
     });
   }
 
-  if (isPrimaryDefaultNotificationPreset(effective)) {
-    // Sole default alert sound: play pk_full_ringtone.mp3 cleanly with zero synthesized fallback
-    return playPrimaryDefaultNotificationFile({
-      volume: PK_APP_EXPERIENCE.audio.notificationVolume,
-      maxDurationMs: 4500,
-    });
-  }
-
   const graph = getAudioGraph();
   if (!graph) return false;
   const { ctx, destination } = graph;
 
+  // Incoming messages/replies always use a short, gentle synthesized notification chime;
+  // pk_full_ringtone.mp3 is strictly reserved for actual incoming calls.
   const normalized = normalizeNotificationId(
     effective,
     channel === 'group_message' ? 'pk_group_chime' : 'pk_direct_chime'
@@ -1686,37 +1680,32 @@ export function playNotificationTone(
     () => true,
     () => {
       const pad = 0.02;
-      // Direct Message Default (Signature): Exclusive 1.3s soft marimba + crystal bell PK Chat chime
+      // Direct Message Default: Short gentle 0.7s marimba + crystal bell chime
       if (normalized === 'pk_direct_chime') {
-        playAmbientPadTone(ctx, destination, 261.63, pad + 0.0, 1.15, 0.055, false); // C4 subtle air
-        playWarmMarimbaNote(ctx, destination, 523.25, pad + 0.0, 0.42, 0.24, false); // C5
-        playCrystalBellTone(ctx, destination, 659.25, pad + 0.14, 0.48, 0.17, false); // E5
-        playWarmMarimbaNote(ctx, destination, 783.99, pad + 0.28, 0.62, 0.24, false); // G5
-        playCrystalBellTone(ctx, destination, 1046.5, pad + 0.3, 0.82, 0.18, false); // C6 soft bloom
+        playWarmMarimbaNote(ctx, destination, 523.25, pad + 0.0, 0.26, 0.16, false); // C5
+        playCrystalBellTone(ctx, destination, 659.25, pad + 0.11, 0.3, 0.12, false); // E5
+        playCrystalBellTone(ctx, destination, 783.99, pad + 0.22, 0.42, 0.13, false); // G5
         return;
       }
 
-      // Group Message Default (Signature): Exclusive 1.4s ascending 3-note PK Chat group marimba + bell chord
+      // Group Message Default: Short gentle 0.75s ascending chime
       if (normalized === 'pk_group_chime') {
-        playAmbientPadTone(ctx, destination, 196.0, pad + 0.0, 1.25, 0.055, false); // G3 air
-        playWarmMarimbaNote(ctx, destination, 392.0, pad + 0.0, 0.36, 0.21, false); // G4
-        playWarmMarimbaNote(ctx, destination, 587.33, pad + 0.13, 0.44, 0.22, false); // D5
-        playCrystalBellTone(ctx, destination, 587.33, pad + 0.13, 0.44, 0.15, false);
-        playWarmMarimbaNote(ctx, destination, 783.99, pad + 0.27, 0.68, 0.23, false); // G5
-        playCrystalBellTone(ctx, destination, 987.77, pad + 0.29, 0.84, 0.17, false); // B5 shimmer
+        playWarmMarimbaNote(ctx, destination, 392.0, pad + 0.0, 0.24, 0.15, false); // G4
+        playWarmMarimbaNote(ctx, destination, 587.33, pad + 0.11, 0.28, 0.15, false); // D5
+        playCrystalBellTone(ctx, destination, 783.99, pad + 0.22, 0.44, 0.13, false); // G5
         return;
       }
 
       if (normalized === 'dewdrop_pluck') {
-        playWarmMarimbaNote(ctx, destination, 659.25, pad + 0.0, 0.4, 0.22, false); // E5
-        playCrystalBellTone(ctx, destination, 987.77, pad + 0.13, 0.56, 0.18, false); // B5
-        playCrystalBellTone(ctx, destination, 1318.51, pad + 0.25, 0.72, 0.15, false); // E6
+        playWarmMarimbaNote(ctx, destination, 659.25, pad + 0.0, 0.28, 0.16, false); // E5
+        playCrystalBellTone(ctx, destination, 987.77, pad + 0.11, 0.38, 0.13, false); // B5
+        playCrystalBellTone(ctx, destination, 1318.51, pad + 0.22, 0.46, 0.11, false); // E6
         return;
       }
 
       // warm_bell
-      playWarmMarimbaNote(ctx, destination, 783.99, pad + 0.02, 0.48, 0.2, false); // G5
-      playCrystalBellTone(ctx, destination, 1046.5, pad + 0.16, 0.72, 0.19, false); // C6
+      playWarmMarimbaNote(ctx, destination, 783.99, pad + 0.02, 0.3, 0.15, false); // G5
+      playCrystalBellTone(ctx, destination, 1046.5, pad + 0.14, 0.46, 0.14, false); // C6
     }
   );
   return true;

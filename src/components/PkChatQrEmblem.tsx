@@ -8,7 +8,7 @@ interface PkUnityEmblemProps {
 }
 
 /**
- * Custom PK Chat Center Emblem: Globe, White Dove of Peace, and Unity Human Figures.
+ * Custom PK Chat Center Emblem: Classic Blue Globe and Unity Figures.
  */
 export function PkUnityEmblemSvg({ size = 56, className = '' }: PkUnityEmblemProps) {
   return (
@@ -19,7 +19,7 @@ export function PkUnityEmblemSvg({ size = 56, className = '' }: PkUnityEmblemPro
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={className}
-      aria-label="PK Chat Globe, Dove and Unity Emblem"
+      aria-label="PK Chat Globe and Unity Emblem"
     >
       <defs>
         <linearGradient id="pkQrGlobeGrad" x1="18" y1="18" x2="102" y2="102" gradientUnits="userSpaceOnUse">
@@ -44,14 +44,6 @@ export function PkUnityEmblemSvg({ size = 56, className = '' }: PkUnityEmblemPro
       <line x1="17" y1="60" x2="103" y2="60" stroke="#BAE6FD" strokeOpacity="0.55" strokeWidth="1.8" />
       <path d="M23 41 C43 47, 77 47, 97 41" stroke="#BAE6FD" strokeOpacity="0.45" strokeWidth="1.5" fill="none" />
       <path d="M23 79 C43 73, 77 73, 97 79" stroke="#BAE6FD" strokeOpacity="0.45" strokeWidth="1.5" fill="none" />
-
-      {/* Dove of Peace soaring above the globe center */}
-      <path
-        d="M59 42 C53 31, 41 26, 30 29 C38 35, 42 42, 46 47 C41 49, 36 53, 33 56 C41 56, 48 54, 54 51 C58 55, 65 55, 72 52 C78 49, 83 45, 89 45 C86 41, 82 39, 77 39 C79 34, 83 28, 90 24 C77 24, 67 31, 61 40 Z"
-        fill="#FFFFFF"
-      />
-      {/* Olive leaf carried by the dove */}
-      <path d="M87 44 C91 41, 95 40, 98 41 C95 44, 91 46, 87 44 Z" fill="#BAE6FD" />
 
       {/* Three Unity Human Figures holding hands along the lower globe arc */}
       {/* Left figure */}
@@ -84,7 +76,7 @@ export function PkUnityEmblemSvg({ size = 56, className = '' }: PkUnityEmblemPro
 }
 
 /**
- * Draws the custom Globe + Dove + Human Figures emblem cleanly onto a Canvas for QR PNG export.
+ * Draws the custom Globe + Human Figures emblem cleanly onto a Canvas for QR PNG export.
  */
 export function drawPkUnityEmblemOnCanvas(
   ctx: CanvasRenderingContext2D,
@@ -127,22 +119,7 @@ export function drawPkUnityEmblemOnCanvas(
   ctx.lineTo(globeR * 0.95, 0);
   ctx.stroke();
 
-  // Dove silhouette above center
   const s = badgeDiameter / 120;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.beginPath();
-  ctx.moveTo(0, -18 * s);
-  ctx.bezierCurveTo(-8 * s, -31 * s, -22 * s, -35 * s, -32 * s, -31 * s);
-  ctx.bezierCurveTo(-23 * s, -24 * s, -18 * s, -17 * s, -14 * s, -12 * s);
-  ctx.bezierCurveTo(-20 * s, -9 * s, -25 * s, -5 * s, -28 * s, -2 * s);
-  ctx.bezierCurveTo(-19 * s, -2 * s, -12 * s, -4 * s, -6 * s, -8 * s);
-  ctx.bezierCurveTo(-1 * s, -3 * s, 7 * s, -3 * s, 14 * s, -7 * s);
-  ctx.bezierCurveTo(21 * s, -10 * s, 26 * s, -15 * s, 32 * s, -15 * s);
-  ctx.bezierCurveTo(28 * s, -19 * s, 24 * s, -21 * s, 19 * s, -21 * s);
-  ctx.bezierCurveTo(22 * s, -26 * s, 26 * s, -32 * s, 32 * s, -36 * s);
-  ctx.bezierCurveTo(19 * s, -35 * s, 8 * s, -28 * s, 2 * s, -19 * s);
-  ctx.closePath();
-  ctx.fill();
 
   // Three unity human figures along the bottom half
   const drawFigure = (x: number, y: number, headR: number, torsoH: number, color: string) => {
@@ -269,7 +246,7 @@ export function PkQrCodeGraphic({ value, size = 236, onCanvasReady }: PkQrCodeGr
         className="block rounded-xl"
         aria-label="PK Chat Scannable QR Code"
       />
-      {/* Crisp center emblem displays the official PK Chat globe, dove, and unity logo */}
+      {/* Crisp center emblem displays the official PK Chat emblem */}
       <div
         className="pointer-events-none absolute inset-0 flex items-center justify-center"
         aria-hidden="true"

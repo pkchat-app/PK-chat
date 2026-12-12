@@ -603,7 +603,7 @@ export function AdminDashboardView() {
         </div>
       </div>
 
-      {/* Master Alert Routing Engine (Global Feeds -> JERAD_PRASANTH_MASTER_CORE First) */}
+      {/* Master Alert Routing Engine (Global Feeds -> Master Core First) */}
       <div className="bg-[#e3f3ff]/78 dark:bg-slate-900 backdrop-blur-2xl border border-[#7dd3fc]/75 dark:border-slate-800 rounded-3xl p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div>
@@ -612,7 +612,7 @@ export function AdminDashboardView() {
               <span>Global Disaster Master Alert Routing Core</span>
             </h2>
             <p className="text-xs text-slate-500">
-              All USGS, NOAA, and NASA EONET global feeds route to JERAD_PRASANTH_MASTER_CORE first before regional dispatch.
+              All USGS, NOAA, and NASA EONET global feeds route to the Master Alert Routing Core first before regional dispatch.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 text-xs">

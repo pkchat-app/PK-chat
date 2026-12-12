@@ -1575,11 +1575,21 @@ export function SettingsAndBillingView() {
 
     const openProfileDetailSection = (scrollTargetId?: string, openAvatarEditor?: boolean) => {
       setSettingsViewMode('profile_edit');
+      if (scrollTargetId === 'settings-dob-input') {
+        setIsEditingDob(true);
+      }
       if (openAvatarEditor) {
         window.setTimeout(() => setPhotoEditorMode('avatar'), 60);
       } else if (scrollTargetId) {
         window.setTimeout(() => {
-          document.getElementById(scrollTargetId)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          const targetEl = document.getElementById(scrollTargetId);
+          targetEl?.scrollIntoView({
+            behavior: 'smooth',
+            block: scrollTargetId === 'settings-dob-input' ? 'center' : 'start',
+          });
+          if (targetEl instanceof HTMLInputElement) {
+            targetEl.focus({ preventScroll: true });
+          }
         }, 80);
       }
     };
@@ -1611,7 +1621,7 @@ export function SettingsAndBillingView() {
             title: 'Account',
             subtitle: 'Security notifications, change number, delete account, log out',
             icon: KeyRound,
-            onClick: () => openProfileDetailSection('profile-dob-input'),
+            onClick: () => openProfileDetailSection('settings-dob-input'),
           },
           {
             key: 'privacy',
@@ -2332,10 +2342,12 @@ export function SettingsAndBillingView() {
                 onClick={() => {
                   setIsEditingDob(true);
                   window.setTimeout(() => {
-                    document
-                      .getElementById('profile-dob-input')
-                      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                  }, 50);
+                    const dobInput = document.getElementById('settings-dob-input');
+                    dobInput?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    if (dobInput instanceof HTMLInputElement) {
+                      dobInput.focus({ preventScroll: true });
+                    }
+                  }, 60);
                 }}
                 className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-900 border border-amber-300 dark:border-amber-700 font-semibold text-amber-900 dark:text-amber-200"
               >
@@ -2709,22 +2721,6 @@ export function SettingsAndBillingView() {
                   <span className="text-[#0284c7] dark:text-[#33b3ff] text-lg leading-none">›</span>
                 </button>
               ))}
-            </div>
-
-            {/* Founder Attribution (Strictly English) */}
-            <div className="p-4 rounded-2xl pk-glass flex flex-wrap items-center justify-between gap-2 text-xs">
-              <div>
-                <p className="font-bold text-[#0369a1] dark:text-[#38bdf8]">PK CHAT Founder Credits</p>
-                <p className="text-slate-600 dark:text-slate-300 mt-0.5">
-                  Created &amp; lovingly dedicated to global peace &amp; families by{' '}
-                  <span translate="no" className="font-bold text-[#0284c7] dark:text-[#38bdf8]">
-                    PRASANTH KERANSIYA
-                  </span>
-                </p>
-              </div>
-              <span translate="no" className="px-3 py-1 rounded-xl bg-[#dff1ff]/90 dark:bg-sky-950 border border-[#7dd3fc] text-[11px] font-bold text-[#0284c7] dark:text-[#38bdf8]">
-                PRASANTH KERANSIYA
-              </span>
             </div>
 
             {/* Exclusive PK Chat Signature Sound & Notification Channels (Web Audio API + Device Upload) */}
@@ -4706,20 +4702,10 @@ export function SettingsAndBillingView() {
         </div>
       </div>
 
-      <div className="bg-[#e3f3ff]/82 backdrop-blur-2xl border border-[#7dd3fc]/75 rounded-3xl p-6 flex flex-wrap items-center justify-between gap-3 shadow-[0_8px_28px_rgba(2,132,199,0.12)]">
-        <div>
-          <h2 className="text-base font-bold text-slate-900">About PK CHAT &amp; Founder Attribution</h2>
-          <p className="text-xs text-slate-600 mt-1">
-            Official PK CHAT global messenger &amp; family safety platform founded by{' '}
-            <span translate="no" className="font-bold text-[#0284c7]">
-              PRASANTH KERANSIYA
-            </span>
-            .
-          </p>
-        </div>
-        <span translate="no" className="px-3.5 py-1.5 rounded-xl bg-sky-50 border border-[#bae6fd] text-xs font-bold text-[#0369a1]">
-          PRASANTH KERANSIYA
-        </span>
+      <div className="bg-[#e3f3ff]/82 backdrop-blur-2xl border border-[#7dd3fc]/75 rounded-3xl px-6 py-4 flex items-center justify-center shadow-[0_8px_28px_rgba(2,132,199,0.12)]">
+        <p translate="no" className="text-xs font-bold tracking-wide text-[#0369a1]">
+          — PRASANTH KERANSIYA
+        </p>
       </div>
 
       <StoreDownloadModal open={storeModalOpen} onClose={() => setStoreModalOpen(false)} />
