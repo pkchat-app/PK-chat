@@ -379,7 +379,9 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
       const res = await triggerQuickSosOneTap();
       setSosConfirmModalOpen(false);
       showTemporarySosToast(
-        `🆘 Urgent SOS sent to ${Math.min(3, Math.max(1, res.sentContacts))} personal contact(s)${res.hasGps ? ' with exact GPS & 8h live location link' : ' with 8h live tracking'}${res.offlineSmsDispatched ? ' · SIM SMS ready' : ''}.`
+        res.queuedOffline
+          ? `🆘 Device offline — SOS alert queued locally and will send automatically when data returns${res.offlineSmsDispatched ? ' · Cellular SIM SMS ready' : ''}.`
+          : `🆘 Urgent SOS sent (3-Contact Relay Chain active for ${Math.min(3, Math.max(1, res.sentContacts))} contact(s))${res.hasGps ? ' with live GPS & direct call number' : ' with direct call number'}${res.offlineSmsDispatched ? ' · SIM SMS ready' : ''}.`
       );
     } catch {
       setSosConfirmModalOpen(false);
@@ -390,7 +392,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
   };
 
   return (
-    <div className="relative min-h-screen flex flex-col bg-[linear-gradient(180deg,#dff3ff_0%,#c4e7ff_55%,#eaf7ff_100%)] dark:bg-[#020617] dark:bg-[radial-gradient(ellipse_at_top,rgba(0,198,255,0.14),rgba(10,25,47,0.92)_45%,#020617_100%)] text-[#0f172a] dark:text-[#f8fafc] overflow-x-clip">
+    <div className="relative min-h-[100dvh] w-full flex flex-col bg-[linear-gradient(180deg,#dff3ff_0%,#c4e7ff_55%,#eaf7ff_100%)] dark:bg-[#020617] dark:bg-[radial-gradient(ellipse_at_top,rgba(0,198,255,0.14),rgba(10,25,47,0.92)_45%,#020617_100%)] text-[#0f172a] dark:text-[#f8fafc] overflow-x-clip">
       {/* Ambient Light-Blue Atmospheric Orbs for True Frosted Glass Depth */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 z-0 overflow-hidden dark:hidden">
         <div className="absolute -top-24 -left-24 w-96 h-96 rounded-full bg-[#7dd3fc]/35 blur-3xl" />
@@ -403,12 +405,12 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
           isFullScreenMobileChat ? 'hidden lg:block ' : ''
         }sticky top-0 z-30 pt-[env(safe-area-inset-top,0px)] pk-safe-top pk-safe-x bg-white/58 dark:bg-[#0a192f]/90 backdrop-blur-[14px] text-[#0369a1] dark:text-white border-b border-white/85 dark:border-white/10 shadow-[0_2px_14px_rgba(2,132,199,0.09)]`}
       >
-        <div className="h-[56px] min-h-[56px] px-3 sm:px-4 lg:px-6 flex items-center justify-between gap-2">
+        <div className="h-[56px] min-h-[56px] px-2.5 sm:px-4 lg:px-6 flex items-center justify-between gap-1.5 sm:gap-2 min-w-0">
         {/* Zone 1: Brand + Compact Always-Visible Glass Weather Pill */}
-        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1">
+        <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
           <button
             onClick={() => setActiveScreen('chat_list')}
-            className="flex items-center gap-2 whitespace-nowrap text-left min-h-[44px] shrink-0 group"
+            className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap text-left min-h-[44px] shrink-0 group"
           >
             <span className="relative flex items-center justify-center w-8 h-8 rounded-full bg-[#01123A] p-0.5 ring-2 ring-[#0284c7]/35 dark:ring-[#38bdf8]/90 shadow-[0_2px_10px_rgba(2,132,199,0.28)] group-hover:scale-105 transition-transform shrink-0">
               <img
@@ -418,7 +420,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
                 referrerPolicy="no-referrer"
               />
             </span>
-            <span className="text-[20px] font-bold tracking-tight leading-none text-[#0369a1] dark:bg-gradient-to-r dark:from-white dark:to-[#38bdf8] dark:bg-clip-text dark:text-transparent">
+            <span className="text-[18px] sm:text-[20px] font-bold tracking-tight leading-none text-[#0369a1] dark:bg-gradient-to-r dark:from-white dark:to-[#38bdf8] dark:bg-clip-text dark:text-transparent">
               PK Chat
             </span>
           </button>
@@ -429,11 +431,11 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             onClick={() => void refreshWeatherNow()}
             title={`${weatherSnapshot.city}: ${weatherSnapshot.condition} (${weatherSnapshot.tempC}°C) · Tap to refresh`}
             aria-label={`Weather: ${weatherSnapshot.tempC} degrees Celsius in ${weatherSnapshot.city}. Tap to refresh.`}
-            className="pk-weather-pill inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#0284c7]/10 hover:bg-[#0284c7]/18 dark:bg-white/15 dark:hover:bg-white/25 border border-[#0284c7]/16 dark:border-white/20 text-[11px] font-semibold text-[#0369a1] dark:text-white whitespace-nowrap min-w-0 max-w-[114px] sm:max-w-[205px] transition-colors"
+            className="pk-weather-pill inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#0284c7]/10 hover:bg-[#0284c7]/18 dark:bg-white/15 dark:hover:bg-white/25 border border-[#0284c7]/16 dark:border-white/20 text-[11px] font-semibold text-[#0369a1] dark:text-white whitespace-nowrap min-w-0 max-w-[96px] sm:max-w-[205px] transition-colors shrink"
           >
             <span aria-hidden="true" className="shrink-0">{weatherSnapshot.icon}</span>
             <span className="tabular-nums font-bold shrink-0">{weatherSnapshot.tempC}°C</span>
-            <span className="text-[#0369a1]/80 dark:text-[#e0f2fe] truncate">
+            <span className="hidden min-[390px]:inline text-[#0369a1]/80 dark:text-[#e0f2fe] truncate">
               · {weatherSnapshot.city}
             </span>
           </button>
@@ -466,7 +468,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="Quick Camera"
             aria-label="Open Quick Camera"
-            className="flex w-[42px] h-[42px] min-h-[42px] min-w-[42px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <Camera className="w-[21px] h-[21px]" />
           </button>
@@ -478,7 +480,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="PK Chat Remember Alerts"
             aria-label="Create Remember Alert"
-            className="hidden sm:flex relative w-[40px] h-[40px] min-h-[40px] min-w-[40px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="hidden sm:flex relative w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <BellPlus className="w-[21px] h-[21px]" />
             {pendingRemindersCount > 0 && (
@@ -495,7 +497,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="Search Chats"
             aria-label="Search Chats"
-            className="flex w-[42px] h-[42px] min-h-[42px] min-w-[42px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <Search className="w-[21px] h-[21px]" />
           </button>
@@ -514,7 +516,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             onClick={() => setSosConfirmModalOpen(true)}
             title="1-Tap Personal SOS (Opens Cancel / Confirm)"
             aria-label="Personal SOS"
-            className="inline-flex relative min-h-[36px] px-2.5 py-1 rounded-full bg-[#FF3333] hover:bg-[#dc2626] border border-white/85 text-white text-xs font-bold whitespace-nowrap shrink-0 transition-all shadow-[0_0_12px_rgba(255,51,51,0.45)] items-center gap-1 select-none"
+            className="inline-flex relative min-h-[38px] px-2.5 py-1 rounded-full bg-[#FF3333] hover:bg-[#dc2626] border border-white/85 text-white text-xs font-bold whitespace-nowrap shrink-0 transition-all shadow-[0_0_12px_rgba(255,51,51,0.45)] items-center gap-1 select-none"
           >
             <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
             <span>{t('nav.sos', 'SOS')}</span>
@@ -540,7 +542,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
               title="Settings, Language & More"
               aria-label="Open Quick Menu"
               aria-expanded={quickMenuOpen}
-              className="flex w-[42px] h-[42px] min-h-[42px] min-w-[42px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-sky-100 dark:hover:text-white transition-colors"
+              className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-sky-100 dark:hover:text-white transition-colors"
             >
               <MoreVertical className="w-[21px] h-[21px]" />
             </button>
@@ -710,11 +712,11 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
           <div className="max-w-sm w-full rounded-3xl bg-[#e3f3ff]/96 dark:bg-slate-900 backdrop-blur-2xl border border-rose-300 dark:border-rose-800 p-5 space-y-4 shadow-2xl text-[#000000] dark:text-slate-100">
             <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
               <AlertTriangle className="w-5 h-5 shrink-0" />
-              <h3 className="text-base font-bold">Send Personal SOS?</h3>
+              <h3 className="text-base font-bold">Confirm Emergency SOS?</h3>
             </div>
             <p className="text-[13px] leading-relaxed text-[#000000] dark:text-slate-200">
               {emergencyContacts.length > 0
-                ? `This will immediately send an urgent rescue alert with your exact GPS coordinates and an 8-hour live location link to your ${Math.min(3, emergencyContacts.length)} personal SOS contact(s).`
+                ? `Tap Confirm to send "Immediate protection needed — go immediately." with your real phone number (tap-to-call), live GPS, and exact timestamp across your 3-contact SOS relay chain (${Math.min(3, emergencyContacts.length)} saved).`
                 : 'No personal SOS contacts are configured yet. Tap Confirm to open SOS Hub and add up to 3 trusted personal contacts.'}
             </p>
             <div className="flex gap-2.5 pt-1">
@@ -722,7 +724,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
                 type="button"
                 disabled={sosConfirmBusy}
                 onClick={() => setSosConfirmModalOpen(false)}
-                className="flex-1 py-2.5 rounded-xl bg-white/85 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#000000] dark:text-slate-100 text-sm font-semibold hover:bg-white transition-colors"
+                className="flex-1 min-h-[48px] py-2.5 rounded-xl bg-white/90 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#000000] dark:text-slate-100 text-sm font-semibold hover:bg-white transition-colors"
               >
                 Cancel
               </button>
@@ -730,7 +732,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
                 type="button"
                 disabled={sosConfirmBusy}
                 onClick={() => void handleConfirmOneTapSos()}
-                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold transition-colors"
+                className="flex-1 min-h-[48px] py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold transition-colors"
               >
                 {sosConfirmBusy ? 'Sending...' : 'Confirm'}
               </button>

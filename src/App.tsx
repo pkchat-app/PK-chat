@@ -16,7 +16,7 @@ import { StatusUpdatesView } from './components/StatusUpdatesView';
 import { AppLockOverlay } from './components/AppLockOverlay';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { SecurityShieldOverlay } from './components/SecurityShieldOverlay';
-import { ErrorBoundary } from './components/ErrorBoundary';
+import { ErrorBoundary, SafeRenderBoundary } from './components/ErrorBoundary';
 import { PKChatMirrorApp } from './components/PKChatMirrorApp';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { AppI18nProvider } from './lib/i18n';
@@ -176,7 +176,9 @@ function PkChatRouter() {
 
   return (
     <ScreenNavigator>
-      {renderMainScreen()}
+      <SafeRenderBoundary key={activeScreen} label="PK Chat View">
+        {renderMainScreen()}
+      </SafeRenderBoundary>
       <AppLockOverlay />
     </ScreenNavigator>
   );

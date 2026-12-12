@@ -337,85 +337,22 @@ export const CHAT_ANIMATION_META: Record<
 };
 
 export function detectChatKeywordAnimation(text: string): ChatAnimationType {
-  const lower = text.toLowerCase();
-  if (lower.includes('lunar') || lower.includes('gong xi') || text.includes('வசந்தகால') || text.includes('🏮')) {
+  const lower = (text || '').toLowerCase();
+  if (lower.includes('take care') || lower.includes('takecare') || lower.includes('stay safe')) {
+    return null;
+  }
+  // Keep strict occasion scope: only Birthday, Christmas, New Year, Lunar/Festivals map to celebration types
+  if (lower.includes('lunar') || lower.includes('gong xi') || text.includes('春节') || text.includes('春節')) {
     return 'lunar';
   }
-  if (lower.includes('mother') || text.includes('அன்னையர்') || text.includes('👩‍👧‍👦')) {
-    return 'mother';
-  }
-  if (lower.includes('father') || text.includes('தந்தைமார்') || text.includes('தந்தையர்') || text.includes('👨‍👧‍👦')) {
-    return 'father';
-  }
-  if (lower.includes('friendship') || lower.includes('friend') || text.includes('நண்பர்கள் தின') || text.includes('🤝')) {
-    return 'friend';
-  }
-  if (lower.includes('taj mahal') || text.includes('தாஜ்மஹால்') || text.includes('🏛️')) {
-    return 'taj';
-  }
-  if (lower.includes('anniversary') || text.includes('திருமண நாள்') || text.includes('💍')) {
-    return 'anniversary';
-  }
-  if (
-    lower.includes('wedding') ||
-    lower.includes('newlywed') ||
-    text.includes('கல்யாணம்') ||
-    text.includes('மங்கள திருமண') ||
-    text.includes('திருமண நல்வாழ்த்து') ||
-    text.includes('💒')
-  ) {
-    return 'wedding';
-  }
-  if (
-    lower.includes('take care') ||
-    lower.includes('takecare') ||
-    lower.includes('stay safe') ||
-    text.includes('🫂')
-  ) {
-    // Keep Take Care calm and clean in English without an oversized flashing popup card
-    return null;
-  }
-  if (
-    lower.includes('valentine') ||
-    lower.includes('love') ||
-    text.includes('ஐ லவ் யூ') ||
-    text.includes('❤️') ||
-    text.includes('💖') ||
-    text.includes('💘') ||
-    text.includes('அன்பு')
-  ) {
-    return 'love';
-  }
-  if (
-    lower.includes('new year') ||
-    lower.includes('2027') ||
-    text.includes('புத்தாண்டு') ||
-    text.includes('🎆')
-  ) {
+  if (lower.includes('new year') || lower.includes('hny') || text.includes('புத்தாண்டு') || text.includes('新年快乐')) {
     return 'fireworks';
   }
-  if (lower.includes('birthday') || text.includes('பிறந்தநாள்') || text.includes('🎂')) {
+  if (lower.includes('birthday') || /\b(hbd|bday)\b/i.test(lower) || text.includes('பிறந்தநாள்') || text.includes('生日快乐')) {
     return 'birthday';
   }
-  if (lower.includes('morning') || text.includes('குட் மார்னிங்') || lower.includes('kaalai vanakkam')) {
-    // Handled cleanly by the 2-second 3D sunrise ambient display effect (no double-popup)
-    return null;
-  }
-  if (lower.includes('miss') || text.includes('மிஸ் யூ') || text.includes('நினைவு')) {
-    return 'miss';
-  }
-  if (
-    lower.includes('christmas') ||
-    lower.includes('xmas') ||
-    lower.includes('santa') ||
-    text.includes('கிறிஸ்துமஸ்') ||
-    text.includes('🎄') ||
-    text.includes('🎅')
-  ) {
+  if (lower.includes('christmas') || /\bxmas\b/i.test(lower) || text.includes('கிறிஸ்துமஸ்') || text.includes('圣诞快乐')) {
     return 'christmas';
-  }
-  if (lower.includes('cold') || text.includes('குளிர்') || text.includes('பனி')) {
-    return 'snow';
   }
   return null;
 }

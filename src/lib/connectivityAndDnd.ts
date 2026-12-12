@@ -14,6 +14,13 @@ export interface EmergencySirenAlertPayload {
   alertId: string;
   senderUid: string;
   senderName: string;
+  senderPhone?: string;
+  urgentMessage?: string;
+  timestampIso?: string;
+  chatId?: string;
+  relayStep?: number;
+  liveTrackingUrl?: string;
+  unreadAlarmPending?: boolean;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -298,6 +305,8 @@ const SOS_ACK_TAG = '[PK_SOS_ACK]';
 
 export function formatSosSirenChatPayload(payload: {
   senderName: string;
+  senderPhone?: string;
+  timestampIso?: string;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -306,27 +315,36 @@ export function formatSosSirenChatPayload(payload: {
   const latStr = typeof payload.latitude === 'number' ? payload.latitude.toFixed(5) : '';
   const lngStr = typeof payload.longitude === 'number' ? payload.longitude.toFixed(5) : '';
   const accStr = typeof payload.accuracyMeters === 'number' ? String(Math.round(payload.accuracyMeters)) : '';
-  return `${SOS_SIREN_TAG}|${payload.alertId}|${payload.senderName.replace(/\|/g, ' ')}|${latStr}|${lngStr}|${accStr}`;
+  const phoneStr = (payload.senderPhone || '').replace(/\|/g, ' ').trim();
+  const tsStr = (payload.timestampIso || new Date().toISOString()).replace(/\|/g, '');
+  return `${SOS_SIREN_TAG}|${payload.alertId}|${payload.senderName.replace(/\|/g, ' ')}|${latStr}|${lngStr}|${accStr}|${phoneStr}|${tsStr}`;
 }
 
 export function parseSosSirenChatPayload(text: string): {
   alertId: string;
   senderName: string;
+  senderPhone?: string;
+  timestampIso?: string;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
 } | null {
   if (!text || !text.startsWith(`${SOS_SIREN_TAG}|`)) return null;
-  const parts = text.split('|');
+  const firstLine = text.split('\n')[0] || text;
+  const parts = firstLine.split('|');
   if (parts.length < 4) return null;
   const alertId = parts[1] || `sos_${Date.now()}`;
   const senderName = parts[2] || 'PK Chat Contact';
   const lat = parts[3] ? Number(parts[3]) : NaN;
   const lng = parts[4] ? Number(parts[4]) : NaN;
   const acc = parts[5] ? Number(parts[5]) : NaN;
+  const senderPhone = parts[6] ? parts[6].trim() : undefined;
+  const timestampIso = parts[7] ? parts[7].trim() : undefined;
   return {
     alertId,
     senderName,
+    ...(senderPhone ? { senderPhone } : {}),
+    ...(timestampIso ? { timestampIso } : {}),
     latitude: Number.isFinite(lat) ? lat : undefined,
     longitude: Number.isFinite(lng) ? lng : undefined,
     accuracyMeters: Number.isFinite(acc) ? acc : undefined,

@@ -519,14 +519,14 @@ export function IncomingCallOverlay() {
       role="alertdialog"
       aria-modal="true"
       aria-label="Incoming PK Chat Call"
-      className="fixed inset-0 w-screen h-[100dvh] z-[95] bg-[#0B141A]/95 backdrop-blur-2xl flex flex-col items-center justify-between p-6 sm:p-8 text-white"
+      className="fixed inset-0 w-screen h-[100dvh] z-[95] bg-[#0B141A]/95 backdrop-blur-2xl flex flex-col items-center justify-between px-5 sm:px-8 pt-[calc(env(safe-area-inset-top,0px)+1.5rem)] pb-[calc(env(safe-area-inset-bottom,0px)+1.75rem)] text-white overflow-hidden"
       style={{
         backgroundImage:
           'radial-gradient(circle at 50% 25%, rgba(56, 189, 248, 0.28), rgba(11, 20, 26, 0.96) 65%)',
       }}
     >
       {/* Top Encryption & Call Type Header */}
-      <div className="w-full max-w-md pt-4 text-center space-y-1.5">
+      <div className="w-full max-w-md pt-2 text-center space-y-1.5">
         <p className="text-[11px] font-medium tracking-wide text-[#8696A0]">
           End-to-end encrypted · {activeIncoming.isGroup ? 'Group call' : 'PK Chat'}
         </p>
@@ -537,7 +537,7 @@ export function IncomingCallOverlay() {
       </div>
 
       {/* Center Caller Avatar, Name, Number & Quick Mute Ring */}
-      <div className="flex flex-col items-center text-center space-y-4 my-auto">
+      <div className="flex flex-col items-center text-center space-y-4 my-auto px-2">
         <div className="relative flex items-center justify-center">
           <span
             aria-hidden="true"
@@ -558,12 +558,12 @@ export function IncomingCallOverlay() {
           </div>
         </div>
 
-        <div className="space-y-1">
-          <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight">
+        <div className="space-y-1 max-w-xs">
+          <h2 className="text-2xl sm:text-3xl font-bold text-white tracking-tight truncate">
             {activeIncoming.callerName}
           </h2>
           {activeIncoming.callerPhone && (
-            <p className="text-sm font-mono text-[#AEBAC1]">
+            <p className="text-sm font-mono text-[#AEBAC1] truncate">
               {activeIncoming.callerPhone}
             </p>
           )}
@@ -576,7 +576,7 @@ export function IncomingCallOverlay() {
           type="button"
           onClick={handleToggleMuteRing}
           aria-label={mutedRing ? 'Unmute Ringtone' : 'Mute Ringtone'}
-          className="px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold inline-flex items-center gap-1.5 backdrop-blur-md"
+          className="min-h-[44px] px-4 py-2 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white text-xs font-semibold inline-flex items-center gap-1.5 backdrop-blur-md"
         >
           {mutedRing ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
           <span>{mutedRing ? 'Unmute Ring' : 'Mute Ring'}</span>
@@ -584,7 +584,7 @@ export function IncomingCallOverlay() {
       </div>
 
       {/* Bottom Red Decline (Left) & Luminous Light Sky-Blue Glass Accept (Right) */}
-      <div className="w-full max-w-xs pb-6 flex items-center justify-between gap-8">
+      <div className="w-full max-w-[280px] pb-3 flex items-center justify-between gap-8">
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"

@@ -498,13 +498,13 @@ const AppI18nContext = createContext<AppI18nContextValue>({
   t: (key, fallback) => fallback || BASE_UI_STRINGS[key] || key,
 });
 
-const FOUNDER_CANONICAL_NAME = 'Prashanth Keransiya';
+const FOUNDER_CANONICAL_NAME = 'PRASANTH KERANSIYA';
 
 export function enforceCanonicalFounderName(text: string): string {
   if (!text) return text;
   return text
     .replace(/பிரசாந்த்\s+கிரன்சியா|பிரசாத்\s+கிரன்சியா|பிரசாந்த்\s+கெரன்சியா|பிரஷாந்த்\s+கெரன்சியா/g, FOUNDER_CANONICAL_NAME)
-    .replace(/\b(?:Prashan?th|Prasanth)\s+keransiya\b/gi, FOUNDER_CANONICAL_NAME);
+    .replace(/\b(?:Prashan?th|Prasanth|Prasath)\s+(?:keransiya|kiransiya)\b/gi, FOUNDER_CANONICAL_NAME);
 }
 
 export function AppI18nProvider({

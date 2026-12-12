@@ -213,6 +213,8 @@ let soleDefaultMigrated = false;
 
 let activeRingInterval: ReturnType<typeof setInterval> | null = null;
 let ringingActive = false;
+let ringtoneContext: 'none' | 'incoming_call' | 'preview' = 'none';
+const activeVoiceNoteTokens = new Set<string>();
 let activeCustomAudioEl: HTMLAudioElement | null = null;
 let activeDefaultRingtoneEl: HTMLAudioElement | null = null;
 let preloadedDefaultRingtoneEl: HTMLAudioElement | null = null;
@@ -231,6 +233,44 @@ let ringbackMasterGain: GainNode | null = null;
 let activeSirenInterval: ReturnType<typeof setInterval> | null = null;
 let sosSirenActive = false;
 let sirenNodes: Array<{ stop?: (when?: number) => void; disconnect: () => void }> = [];
+
+const VOICE_EXCLUSIVE_PLAY_EVENT = 'pkchat-voice-note-exclusive-play';
+
+function pauseActiveVoiceNotesForCall(): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  try {
+    window.dispatchEvent(
+      new CustomEvent(VOICE_EXCLUSIVE_PLAY_EVENT, { detail: { id: '__pk_call_audio__' } })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function isVoiceNotePlaybackActive(): boolean {
+  return activeVoiceNoteTokens.size > 0;
+}
+
+/**
+ * Call whenever a chat voice note starts playing or replaying.
+ * Guarantees no call ringtone, ringback, or notification audio ever plays over voice note playback.
+ * Actual active incoming calls remain unaffected if one is genuinely ringing.
+ */
+export function beginVoiceNotePlayback(token: string): void {
+  if (token) activeVoiceNoteTokens.add(token);
+  stopNotificationAudioElement();
+  if (ringtoneContext !== 'incoming_call') {
+    pendingRingtoneAutoplayRetry = null;
+    stopRingingLoop();
+  }
+  if (!ringbackActive) {
+    pendingRingbackAutoplayRetry = null;
+  }
+}
+
+export function endVoiceNotePlayback(token: string): void {
+  if (token) activeVoiceNoteTokens.delete(token);
+}
 
 function emitRingtoneState(active: boolean): void {
   if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
@@ -544,12 +584,16 @@ function installAudioGestureUnlock(): void {
     if (pendingRingtoneAutoplayRetry) {
       const retry = pendingRingtoneAutoplayRetry;
       pendingRingtoneAutoplayRetry = null;
-      retry();
+      if (ringingActive && ringtoneContext === 'incoming_call' && activeVoiceNoteTokens.size === 0) {
+        retry();
+      }
     }
     if (pendingRingbackAutoplayRetry) {
       const retry = pendingRingbackAutoplayRetry;
       pendingRingbackAutoplayRetry = null;
-      retry();
+      if (ringbackActive && activeVoiceNoteTokens.size === 0) {
+        retry();
+      }
     }
   };
   window.addEventListener('pointerdown', unlock, { passive: true });
@@ -1131,6 +1175,7 @@ export function playRingtonePreview(
     const started = playCustomAudioFile(channel, { loop: shouldLoop, volume: 0.9 });
     if (started && shouldLoop) {
       ringingActive = true;
+      ringtoneContext = 'preview';
       emitRingtoneState(true);
     }
     return started;
@@ -1144,6 +1189,7 @@ export function playRingtonePreview(
     });
     if (started) {
       ringingActive = shouldLoop;
+      ringtoneContext = shouldLoop ? 'preview' : 'none';
       if (shouldLoop) {
         emitRingtoneState(true);
       }
@@ -1156,9 +1202,11 @@ export function playRingtonePreview(
   if (!graph) return false;
 
   ringingActive = shouldLoop;
+  ringtoneContext = shouldLoop ? 'preview' : 'none';
   const played = playRingtoneCycle(effective, channel, shouldLoop);
   if (!played) {
     ringingActive = false;
+    ringtoneContext = 'none';
     return false;
   }
 
@@ -1177,7 +1225,8 @@ export function startRingingLoop(
   channel: 'direct_call' | 'group_call' = 'direct_call',
   options?: { isSosOverride?: boolean }
 ): void {
-  // Always stop any prior incoming/outgoing call audio immediately so music never overlaps
+  // Always pause any playing voice notes and stop prior call audio so ringtones NEVER overlap
+  pauseActiveVoiceNotesForCall();
   stopOutgoingRingbackLoop();
   stopRingingLoop();
 
@@ -1194,8 +1243,10 @@ export function startRingingLoop(
 
   const startWebAudioLoop = (targetPreset: RingtonePresetId) => {
     ringingActive = true;
+    ringtoneContext = 'incoming_call';
     if (!playRingtoneCycle(targetPreset, channel, true)) {
       ringingActive = false;
+      ringtoneContext = 'none';
       return;
     }
     emitRingtoneState(true);
@@ -1209,6 +1260,7 @@ export function startRingingLoop(
     const started = playCustomAudioFile(channel, { loop: true, volume: 0.9 });
     if (started) {
       ringingActive = true;
+      ringtoneContext = 'incoming_call';
       emitRingtoneState(true);
       return;
     }
@@ -1219,6 +1271,7 @@ export function startRingingLoop(
     });
     if (startedPrimary) {
       ringingActive = true;
+      ringtoneContext = 'incoming_call';
       emitRingtoneState(true);
     }
     return;
@@ -1232,6 +1285,7 @@ export function startRingingLoop(
     });
     if (startedPrimary) {
       ringingActive = true;
+      ringtoneContext = 'incoming_call';
       emitRingtoneState(true);
     }
     return;
@@ -1251,6 +1305,7 @@ export function stopRingingLoop(): void {
     pkChatMirrorSound.isRinging ||
     pkSignatureAudio.isRinging;
   ringingActive = false;
+  ringtoneContext = 'none';
   pkSound.stopRingtone();
   pkChatMirrorSound.stopIncomingRingtone();
   pkSignatureAudio.stopIncomingRingtone();
@@ -1291,7 +1346,7 @@ export function setRingbackSpeakerMode(speakerOn: boolean): boolean {
   ringbackSpeakerOn = Boolean(speakerOn);
   if (activeRingbackAudioEl) {
     try {
-      activeRingbackAudioEl.volume = ringbackSpeakerOn ? 0.52 : 0.24;
+      activeRingbackAudioEl.volume = ringbackSpeakerOn ? 0.65 : 0.36;
     } catch {
       // ignore volume adjustment failure
     }
@@ -1299,9 +1354,9 @@ export function setRingbackSpeakerMode(speakerOn: boolean): boolean {
   if (sharedAudioCtx && ringbackMasterGain) {
     try {
       ringbackMasterGain.gain.setTargetAtTime(
-        ringbackSpeakerOn ? 0.24 : 0.11,
+        ringbackSpeakerOn ? 0.52 : 0.32,
         sharedAudioCtx.currentTime,
-        0.04
+        0.03
       );
     } catch {
       // ignore gain adjustment failure
@@ -1321,35 +1376,35 @@ function playOutgoingRingbackPulse(): void {
     if (!ringbackMasterGain) {
       ringbackMasterGain = ctx.createGain();
       ringbackMasterGain.gain.setValueAtTime(
-        ringbackSpeakerOn ? 0.24 : 0.11,
+        ringbackSpeakerOn ? 0.52 : 0.32,
         ctx.currentTime
       );
       ringbackMasterGain.connect(destination);
     }
 
-    const t0 = ctx.currentTime + 0.01;
-    const pulseDuration = 1.25; // Clean 1.25s telecom/WhatsApp-style ringback tone followed by 2.55s silence
+    const t0 = ctx.currentTime + 0.015;
+    const pulseDuration = 1.45; // Clear, unmistakable "tooo..." ringback tone (1.45s on, 2.05s pause)
 
     const oscA = ctx.createOscillator();
     const oscB = ctx.createOscillator();
     const warmthFilter = ctx.createBiquadFilter();
     const env = ctx.createGain();
 
-    // Classic gentle international dual-sine calling tone (440 Hz + 480 Hz)
+    // Standard international warm dual-sine ringback tone (440 Hz + 480 Hz)
     oscA.type = 'sine';
     oscB.type = 'sine';
     oscA.frequency.setValueAtTime(440, t0);
     oscB.frequency.setValueAtTime(480, t0);
 
-    // Subtle low-pass filter keeps the tone warm, clean, and non-fatiguing
+    // Gentle low-pass filter keeps the "tooo... tooo..." smooth, warm, and non-harsh
     warmthFilter.type = 'lowpass';
-    warmthFilter.frequency.setValueAtTime(1350, t0);
+    warmthFilter.frequency.setValueAtTime(1450, t0);
     warmthFilter.Q.setValueAtTime(0.7, t0);
 
-    // Click-free smooth fade-in / sustain / fade-out envelope
+    // Click-free smooth fade-in / steady sustain / clean fade-out envelope
     env.gain.setValueAtTime(0.0001, t0);
-    env.gain.linearRampToValueAtTime(0.32, t0 + 0.035);
-    env.gain.setValueAtTime(0.32, t0 + pulseDuration - 0.055);
+    env.gain.linearRampToValueAtTime(0.46, t0 + 0.04);
+    env.gain.setValueAtTime(0.46, t0 + pulseDuration - 0.06);
     env.gain.exponentialRampToValueAtTime(0.0001, t0 + pulseDuration);
 
     oscA.connect(warmthFilter);
@@ -1406,8 +1461,9 @@ function playOutgoingRingbackPulse(): void {
 
 export function startOutgoingRingbackLoop(options?: { speakerOn?: boolean }): void {
   // STRICT RECEIVER-ONLY RINGTONE RULE:
-  // Never play pk_full_ringtone.mp3 or any music on the caller's device.
-  // Instead play a subtle, clean synthesized calling/ringback tone while in Ringing/Calling state.
+  // Never play pk_full_ringtone.mp3 or music on the caller's device.
+  // Pause any active chat voice notes and play a crisp "tooo... tooo..." ringback while calling/ringing.
+  pauseActiveVoiceNotesForCall();
   stopRingingLoop();
   stopOutgoingRingbackLoop();
   if (typeof window === 'undefined') return;
@@ -1427,7 +1483,7 @@ export function startOutgoingRingbackLoop(options?: { speakerOn?: boolean }): vo
       return;
     }
     playOutgoingRingbackPulse();
-  }, 3800);
+  }, 3500);
 }
 
 export function stopOutgoingRingbackLoop(): void {
@@ -1588,8 +1644,12 @@ export function playNotificationTone(
     return false;
   }
 
-  // Interruption-free call protection: incoming message chimes MUST NOT interrupt or play over an active call ringtone
-  if ((ringingActive || ringbackActive || sosSirenActive) && !options?.allowDuringPreview) {
+  // Interruption-free call & voice note protection: never play ringtone/notification chimes
+  // during an active call or while a chat voice note is playing/replaying.
+  if (
+    (ringingActive || ringbackActive || sosSirenActive || activeVoiceNoteTokens.size > 0) &&
+    !options?.allowDuringPreview
+  ) {
     return false;
   }
   if (!isMasterSoundEnabled()) return false;

@@ -110,3 +110,55 @@ export class ErrorBoundary extends React.Component<
     );
   }
 }
+
+interface SafeRenderBoundaryProps {
+  children: React.ReactNode;
+  fallback?: React.ReactNode;
+  label?: string;
+}
+
+interface SafeRenderBoundaryState {
+  hasError: boolean;
+}
+
+export class SafeRenderBoundary extends React.Component<
+  SafeRenderBoundaryProps,
+  SafeRenderBoundaryState
+> {
+  constructor(props: SafeRenderBoundaryProps) {
+    super(props);
+    this.state = { hasError: false };
+  }
+
+  static getDerivedStateFromError(): SafeRenderBoundaryState {
+    return { hasError: true };
+  }
+
+  componentDidCatch(error: Error): void {
+    console.warn(`PK Chat SafeRenderBoundary (${this.props.label || 'section'}):`, error?.message);
+  }
+
+  render() {
+    if (!this.state.hasError) {
+      return this.props.children;
+    }
+    if (this.props.fallback !== undefined) {
+      return this.props.fallback;
+    }
+    return (
+      <div className="p-3 rounded-2xl bg-[#dff1ff]/90 dark:bg-slate-900/90 border border-[#7dd3fc]/80 dark:border-slate-700 text-xs text-[#000000] dark:text-slate-100 flex items-center justify-between gap-2 shadow-xs">
+        <span className="truncate font-medium">
+          {this.props.label ? `${this.props.label} paused safely.` : 'Section paused safely.'}
+        </span>
+        <button
+          type="button"
+          onClick={() => this.setState({ hasError: false })}
+          className="px-2.5 py-1 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold shrink-0"
+        >
+          Retry
+        </button>
+      </div>
+    );
+  }
+}
+

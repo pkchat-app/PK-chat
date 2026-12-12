@@ -67,7 +67,7 @@ export function buildEmergencySmsMessage(payload: OfflineSmsSosPayload): string 
         ? ` (±${Math.round(payload.accuracyMeters)}m)`
         : '';
     lines.push(`GPS: ${lat}, ${lng}${acc}`);
-    lines.push(`Map: https://maps.google.com/?q=${lat},${lng}`);
+    lines.push(`Map: https://www.google.com/maps?q=${lat},${lng}`);
   } else if (payload.locationLabel && payload.locationLabel.trim()) {
     lines.push(`Area: ${payload.locationLabel.trim()}`);
   } else {

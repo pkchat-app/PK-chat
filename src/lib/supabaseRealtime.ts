@@ -122,6 +122,8 @@ interface SupabaseMessageRow {
   media_mime_type?: string | null;
   reply_to_id?: string | null;
   reply_to_text?: string | null;
+  reply_to_sender?: string | null;
+  occasion_key?: string | null;
   delivered_to?: string[] | null;
   read_by?: string[] | null;
   expires_at?: string | null;
@@ -328,6 +330,7 @@ export interface SupabaseProfileRecord {
   dialCode?: string;
   preferredLanguage?: string;
   preferredLanguageName?: string;
+  dateOfBirth?: string;
   lastSeenIso?: string;
   updatedAtIso?: string;
 }
@@ -640,7 +643,15 @@ export async function saveProfileToSupabase(
     const cleanDetectedCountry = String(profile.detectedCountry || profile.country || '')
       .trim()
       .slice(0, 80);
-    const safeMetadata = stripBiometricsFromMetadata(profile.verificationMetadata);
+    const cleanDob =
+      typeof profile.dateOfBirth === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(profile.dateOfBirth.trim())
+        ? profile.dateOfBirth.trim()
+        : '';
+    const baseSafeMetadata = stripBiometricsFromMetadata(profile.verificationMetadata);
+    const safeMetadata =
+      cleanDob
+        ? { ...(baseSafeMetadata || {}), private_dob: cleanDob }
+        : baseSafeMetadata;
     const row: Record<string, unknown> = {
       id: safeUid,
       display_name: cleanName,
@@ -658,6 +669,7 @@ export async function saveProfileToSupabase(
           : {}),
       ...(profile.photoVerifiedAtIso ? { photo_verified_at: profile.photoVerifiedAtIso } : {}),
       ...(safeMetadata ? { verification_metadata: safeMetadata } : {}),
+      ...(cleanDob ? { date_of_birth: cleanDob } : {}),
       ...(profile.about !== undefined ? { about: String(profile.about).slice(0, 140) } : {}),
       ...(profile.bio !== undefined ? { bio: String(profile.bio).slice(0, 300) } : {}),
       ...(profile.statusMessage !== undefined
@@ -677,7 +689,16 @@ export async function saveProfileToSupabase(
     const { error } = await client.from('profiles').upsert(row, { onConflict: 'id' });
     if (!error) {
       synced = true;
-    } else {
+    } else if (cleanDob) {
+      // Graceful fallback if remote Supabase instance has not yet added `date_of_birth` column
+      const rowWithoutDobCol = { ...row };
+      delete rowWithoutDobCol.date_of_birth;
+      const { error: retryErr } = await client.from('profiles').upsert(rowWithoutDobCol, { onConflict: 'id' });
+      if (!retryErr) {
+        synced = true;
+      }
+    }
+    if (!synced && error) {
       const isUniqueConflict =
         error.code === '23505' || /duplicate key|already exists|unique constraint/i.test(error.message || '');
 
@@ -787,12 +808,24 @@ export async function fetchProfileFromSupabase(params: {
       const { data, error } = await client
         .from('profiles')
         .select(
-          'id, email, display_name, full_name, phone, phone_number, phone_country_code, detected_country, avatar_url, iris_verified, eye_verified, photo_verified_at, verification_metadata, about, bio, status_message, country, dial_code, preferred_language, preferred_language_name, last_seen, updated_at'
+          'id, email, display_name, full_name, phone, phone_number, phone_country_code, detected_country, avatar_url, iris_verified, eye_verified, photo_verified_at, verification_metadata, date_of_birth, about, bio, status_message, country, dial_code, preferred_language, preferred_language_name, last_seen, updated_at'
         )
         .eq('id', targetUid)
         .maybeSingle();
       if (!error && data) {
         row = data as Record<string, unknown>;
+      } else {
+        // Fallback for older Supabase schemas without `date_of_birth` column
+        const { data: legacyData, error: legacyErr } = await client
+          .from('profiles')
+          .select(
+            'id, email, display_name, full_name, phone, phone_number, phone_country_code, detected_country, avatar_url, iris_verified, eye_verified, photo_verified_at, verification_metadata, about, bio, status_message, country, dial_code, preferred_language, preferred_language_name, last_seen, updated_at'
+          )
+          .eq('id', targetUid)
+          .maybeSingle();
+        if (!legacyErr && legacyData) {
+          row = legacyData as Record<string, unknown>;
+        }
       }
     } else if (safeUid) {
       // Non-owner profile read: strictly use safe `public_profiles` view (NO email, phone, or eye_*)
@@ -865,6 +898,23 @@ export async function fetchProfileFromSupabase(params: {
           : {}),
         ...(typeof row.preferred_language_name === 'string' && row.preferred_language_name.trim()
           ? { preferredLanguageName: row.preferred_language_name.trim().slice(0, 64) }
+          : {}),
+        ...((isSelfUid || isSelfEmail)
+          ? (() => {
+              const directDob =
+                typeof row.date_of_birth === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(row.date_of_birth.trim())
+                  ? row.date_of_birth.trim()
+                  : '';
+              const metaDob =
+                row.verification_metadata &&
+                typeof row.verification_metadata === 'object' &&
+                typeof (row.verification_metadata as Record<string, unknown>).private_dob === 'string' &&
+                /^\d{4}-\d{2}-\d{2}$/.test(String((row.verification_metadata as Record<string, unknown>).private_dob).trim())
+                  ? String((row.verification_metadata as Record<string, unknown>).private_dob).trim()
+                  : '';
+              const resolvedDob = directDob || metaDob;
+              return resolvedDob ? { dateOfBirth: resolvedDob } : {};
+            })()
           : {}),
         ...(typeof row.last_seen === 'string' ? { lastSeenIso: row.last_seen } : {}),
         ...(typeof row.updated_at === 'string' ? { updatedAtIso: row.updated_at } : {}),
@@ -1384,6 +1434,8 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
     mediaPreviewData: safeMediaUrl,
     replyToId: row.reply_to_id ? String(row.reply_to_id).slice(0, 128) : undefined,
     replyToText: row.reply_to_text ? String(row.reply_to_text).slice(0, 300) : undefined,
+    replyToSender: row.reply_to_sender ? String(row.reply_to_sender).slice(0, 100) : undefined,
+    occasionKey: row.occasion_key ? String(row.occasion_key).slice(0, 64) : undefined,
     ...(typeof expiresAtMs === 'number' ? { expiresAtMs } : {}),
     deliveredTo: Array.isArray(row.delivered_to)
       ? row.delivered_to.filter((id): id is string => typeof id === 'string').slice(0, 100)
@@ -1479,6 +1531,7 @@ const activeBroadcastChannels = new Map<
   string,
   { promise: Promise<RealtimeChannel | null>; lastUsedMs: number; channel?: RealtimeChannel }
 >();
+const liveSubscribedBroadcastChannels = new Map<string, RealtimeChannel>();
 
 export function cleanupAllBroadcastChannels(): void {
   try {
@@ -1493,8 +1546,10 @@ export function cleanupAllBroadcastChannels(): void {
       }
       activeBroadcastChannels.delete(key);
     }
+    liveSubscribedBroadcastChannels.clear();
   } catch {
     activeBroadcastChannels.clear();
+    liveSubscribedBroadcastChannels.clear();
   }
 }
 
@@ -1527,6 +1582,13 @@ function evictLeastRecentlyUsedBroadcastChannel(): void {
 }
 
 function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel | null> {
+  // Reuse an already-subscribed listener channel on this exact topic so Supabase Realtime v2
+  // never opens a duplicate channel with the same topic and drops incoming messages/replies.
+  const liveSubscribed = liveSubscribedBroadcastChannels.get(channelName);
+  if (liveSubscribed) {
+    return Promise.resolve(liveSubscribed);
+  }
+
   const existing = activeBroadcastChannels.get(channelName);
   if (existing) {
     existing.lastUsedMs = Date.now();
@@ -1602,6 +1664,8 @@ export async function publishMessageToSupabase(msg: {
   mediaUrl?: string;
   replyToId?: string;
   replyToText?: string;
+  replyToSender?: string;
+  occasionKey?: string;
   expiresAtMs?: number;
 }): Promise<boolean> {
   const safeChatId = sanitizeSupabaseChannelKey(msg.chatId);
@@ -1628,6 +1692,8 @@ export async function publishMessageToSupabase(msg: {
     media_mime_type: msg.mediaMimeType ? msg.mediaMimeType.slice(0, 100) : null,
     reply_to_id: msg.replyToId ? msg.replyToId.slice(0, 128) : null,
     reply_to_text: msg.replyToText ? msg.replyToText.slice(0, 300) : null,
+    ...(msg.replyToSender ? { reply_to_sender: msg.replyToSender.slice(0, 100) } : {}),
+    ...(msg.occasionKey ? { occasion_key: msg.occasionKey.slice(0, 64) } : {}),
     delivered_to: [msg.senderId],
     read_by: [msg.senderId],
     ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
@@ -1677,10 +1743,12 @@ export async function publishMessageToSupabase(msg: {
     const { error } = await client.from('messages').insert(rowPayload);
     if (!error) {
       dbOk = true;
-    } else if (expiresAtIso && (error.code === '42703' || error.code === 'PGRST204')) {
-      // Fallback if expires_at column has not been applied yet on remote SQL
+    } else if (error.code === '42703' || error.code === 'PGRST204') {
+      // Backwards-compatible fallback if optional columns (reply_to_sender, occasion_key, expires_at) are not yet on remote SQL
       const fallbackRow = { ...rowPayload };
-      delete fallbackRow.expires_at;
+      delete fallbackRow.reply_to_sender;
+      delete fallbackRow.occasion_key;
+      if (expiresAtIso) delete fallbackRow.expires_at;
       const retry = await client.from('messages').insert(fallbackRow);
       if (!retry.error) dbOk = true;
     }
@@ -2475,7 +2543,14 @@ export function subscribeChatMessagesFromSupabase(
     })
     .subscribe();
 
+  liveSubscribedBroadcastChannels.set(sharedTopic, broadcastRoom);
+  // Evict any stale publish-only handle for the same topic so incoming listener stays authoritative
+  activeBroadcastChannels.delete(sharedTopic);
+
   return () => {
+    if (liveSubscribedBroadcastChannels.get(sharedTopic) === broadcastRoom) {
+      liveSubscribedBroadcastChannels.delete(sharedTopic);
+    }
     activeBroadcastChannels.delete(sharedTopic);
     try {
       void client.removeChannel(channel);
@@ -2648,7 +2723,13 @@ export function subscribeAllUserMessagesFromSupabase(
     })
     .subscribe();
 
+  liveSubscribedBroadcastChannels.set(inboxTopic, inboxRoom);
+  activeBroadcastChannels.delete(inboxTopic);
+
   return () => {
+    if (liveSubscribedBroadcastChannels.get(inboxTopic) === inboxRoom) {
+      liveSubscribedBroadcastChannels.delete(inboxTopic);
+    }
     activeBroadcastChannels.delete(inboxTopic);
     try {
       void client.removeChannel(pgChannel);
@@ -3669,6 +3750,7 @@ export async function saveSosAlertToSupabase(params: {
   alertId: string;
   userId: string;
   userName: string;
+  senderPhone?: string;
   latitude?: number;
   longitude?: number;
   accuracyMeters?: number;
@@ -3677,6 +3759,8 @@ export async function saveSosAlertToSupabase(params: {
   status?: 'active' | 'resolved' | 'cancelled';
   shareLiveLocation?: boolean;
   emergencyNumberDialed?: string | null;
+  relayChain?: unknown;
+  escalatedToCenter?: boolean;
   expiresAtMs?: number;
 }): Promise<{ saved: boolean; alertId: string }> {
   const safeAlertId = String(params.alertId || '').trim().slice(0, 128);
@@ -3698,7 +3782,7 @@ export async function saveSosAlertToSupabase(params: {
       ? new Date(params.expiresAtMs).toISOString()
       : new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
 
-  const payload = {
+  const corePayload = {
     id: safeAlertId,
     alert_id: safeAlertId,
     user_id: safeUserId,
@@ -3724,10 +3808,24 @@ export async function saveSosAlertToSupabase(params: {
     updated_at: nowIso,
   };
 
+  const extendedPayload = {
+    ...corePayload,
+    ...(params.senderPhone ? { sender_phone: String(params.senderPhone).trim().slice(0, 32) } : {}),
+    ...(params.relayChain !== undefined ? { relay_chain: params.relayChain } : {}),
+    ...(typeof params.escalatedToCenter === 'boolean'
+      ? { escalated_to_center: params.escalatedToCenter }
+      : {}),
+  };
+
   try {
     const client = getSupabaseClient();
-    const { error } = await client.from('sos_alerts').upsert(payload, { onConflict: 'id' });
-    return { saved: !error, alertId: safeAlertId };
+    const { error } = await client.from('sos_alerts').upsert(extendedPayload, { onConflict: 'id' });
+    if (!error) {
+      return { saved: true, alertId: safeAlertId };
+    }
+    // Graceful fallback if remote Supabase instance lacks extended columns
+    const { error: fallbackErr } = await client.from('sos_alerts').upsert(corePayload, { onConflict: 'id' });
+    return { saved: !fallbackErr, alertId: safeAlertId };
   } catch {
     return { saved: false, alertId: safeAlertId };
   }
@@ -3741,35 +3839,54 @@ export async function updateSosAlertInSupabase(
     longitude?: number;
     accuracyMeters?: number;
     note?: string;
+    relayChain?: unknown;
+    escalatedToCenter?: boolean;
+    acknowledgedBy?: string;
+    acknowledgedAtIso?: string;
   }
 ): Promise<boolean> {
   const safeAlertId = String(alertId || '').trim().slice(0, 128);
   if (!safeAlertId) return false;
 
-  const updateRow: Record<string, unknown> = {
+  const coreUpdateRow: Record<string, unknown> = {
     updated_at: new Date().toISOString(),
   };
-  if (patch.status) updateRow.status = patch.status;
+  if (patch.status) coreUpdateRow.status = patch.status;
   if (typeof patch.latitude === 'number' && Number.isFinite(patch.latitude)) {
-    updateRow.latitude = Number(patch.latitude.toFixed(6));
+    coreUpdateRow.latitude = Number(patch.latitude.toFixed(6));
   }
   if (typeof patch.longitude === 'number' && Number.isFinite(patch.longitude)) {
-    updateRow.longitude = Number(patch.longitude.toFixed(6));
+    coreUpdateRow.longitude = Number(patch.longitude.toFixed(6));
   }
   if (typeof patch.accuracyMeters === 'number' && Number.isFinite(patch.accuracyMeters)) {
-    updateRow.accuracy_meters = Math.max(0, Math.round(patch.accuracyMeters));
+    coreUpdateRow.accuracy_meters = Math.max(0, Math.round(patch.accuracyMeters));
   }
   if (typeof patch.note === 'string') {
-    updateRow.note = patch.note.trim().slice(0, 500);
+    coreUpdateRow.note = patch.note.trim().slice(0, 500);
   }
+
+  const extendedUpdateRow: Record<string, unknown> = {
+    ...coreUpdateRow,
+    ...(patch.relayChain !== undefined ? { relay_chain: patch.relayChain } : {}),
+    ...(typeof patch.escalatedToCenter === 'boolean'
+      ? { escalated_to_center: patch.escalatedToCenter }
+      : {}),
+    ...(patch.acknowledgedBy ? { acknowledged_by: patch.acknowledgedBy.trim().slice(0, 128) } : {}),
+    ...(patch.acknowledgedAtIso ? { acknowledged_at: patch.acknowledgedAtIso } : {}),
+  };
 
   try {
     const client = getSupabaseClient();
     const { error } = await client
       .from('sos_alerts')
-      .update(updateRow)
+      .update(extendedUpdateRow)
       .eq('alert_id', safeAlertId);
-    return !error;
+    if (!error) return true;
+    const { error: fallbackErr } = await client
+      .from('sos_alerts')
+      .update(coreUpdateRow)
+      .eq('alert_id', safeAlertId);
+    return !fallbackErr;
   } catch {
     return false;
   }

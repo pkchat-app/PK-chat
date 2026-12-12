@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  AudioLines,
   Ban,
   BarChart3,
   BellOff,
@@ -17,6 +18,7 @@ import {
   Delete,
   Download,
   Edit3,
+  ExternalLink,
   Eye,
   EyeOff,
   FileText,
@@ -37,8 +39,10 @@ import {
   Paperclip,
   Pause,
   Phone,
+  PhoneCall,
   Pin,
   Play,
+  Plus,
   QrCode,
   Radio,
   Reply,
@@ -89,13 +93,15 @@ import {
   CHAT_ANIMATION_META,
   ChatAnimationType,
   FESTIVAL_3D_CARDS,
-  detectChatKeywordAnimation,
   getUniversalBroadcastPresets,
 } from '../data/festivals';
 import { getFastAccurateGps } from '../lib/connectivityAndDnd';
+import { isTempTestChatId } from '../lib/tempTestChat';
+import { SafeRenderBoundary } from './ErrorBoundary';
 import { FestivalCanvasOverlay } from './FestivalCanvasOverlay';
 import { TajMahalTributeModal } from './TajMahalTributeModal';
-import { WazeNavigationModal } from './WazeNavigationModal';
+import { PkLiveLocationModal } from './PkLiveLocationModal';
+import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
 import {
   SupabaseLiveLocationRecord,
   fetchActiveLiveLocationsFromSupabase,
@@ -219,9 +225,10 @@ import {
   isSafeMediaUrl,
   sanitizeChatPayload,
 } from '../lib/securityShield';
-import { playNotificationTone } from '../lib/audioTones';
+import { beginVoiceNotePlayback, endVoiceNotePlayback } from '../lib/audioTones';
 import { UserAvatar, sanitizeUserAvatarUrl } from './UserAvatar';
 import { ChatAttachmentSheetModal, ChatAttachModalMode } from './ChatAttachmentSheetModal';
+import { PkEcgWaveform } from './PkEcgWaveform';
 import {
   BRAND_THEME_EVENT,
   LightBrandTheme,
@@ -238,11 +245,30 @@ import {
   markOfficialIdsRead,
 } from '../lib/officialInboxEngine';
 import {
+  SOS_URGENT_PROTECTION_MESSAGE,
+  formatSosTimestamp,
+  parseSosAcknowledgementChatMessage,
+  parseSosEmergencyChatMessage,
+} from '../lib/sosEmergencyEngine';
+import {
   HeartShowerParticle,
   PkzBlueGlassHeart,
   PkzHeartShowerOverlay,
   createBlueGlassHeartShower,
 } from './PkzBlueGlassHeart';
+import {
+  DetectedOccasion,
+  detectKeyOccasion,
+  extractSmallEmojiMessage,
+  hasPlayedMessageFx,
+  markMessageFxPlayed,
+} from '../lib/occasionStickersEngine';
+import {
+  PkMiniEmojiShowerOverlay,
+  PkOccasionAnimationOverlay,
+  PkOccasionStickerCard,
+  PkSettledEmojiBubble,
+} from './PkOccasionAnimationsAndStickers';
 import {
   VIBER_STYLE_STICKERS,
   YEAR_TIME_GREETING_EMOJIS,
@@ -504,22 +530,91 @@ function parsePkPollMessage(text: string): ParsedPkPoll | null {
   }
 }
 
-const VOICE_WAVEFORM_BARS = [
-  10, 18, 14, 24, 16, 28, 20, 12, 22, 26, 15, 19, 28, 17, 13, 25, 21, 16, 27, 14, 20, 24, 15, 18, 11, 16,
-];
-
 function formatVoiceSeconds(sec: number): string {
   const safe = Number.isFinite(sec) && sec > 0 ? Math.floor(sec) : 0;
   const m = Math.floor(safe / 60);
   const s = safe % 60;
-  return `${m}:${String(s).padStart(2, '0')}`;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+const EXTENDED_REACTION_EMOJIS = [
+  '🔥', '🎉', '🥰', '👏', '😍', '💯',
+  '✨', '🙌', '🤝', '💐', '🥳', '🥹',
+  '😎', '🫶', '👌', '💪', '🌟', '🤩',
+];
+
+const VOICE_DURATION_CACHE = new Map<string, number>();
+const VOICE_EXCLUSIVE_PLAY_EVENT = 'pkchat-voice-note-exclusive-play';
+
+async function resolveExactVoiceDurationSec(src: string): Promise<number | null> {
+  if (!src) return null;
+  const cached = VOICE_DURATION_CACHE.get(src);
+  if (typeof cached === 'number' && Number.isFinite(cached) && cached > 0) {
+    return cached;
+  }
+  if (typeof window === 'undefined') return null;
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) return null;
+
+  let ctx: AudioContext | null = null;
+  try {
+    let buf: ArrayBuffer;
+    if (src.startsWith('data:')) {
+      const commaIdx = src.indexOf(',');
+      if (commaIdx < 0) return null;
+      const b64 = src.slice(commaIdx + 1);
+      const bin = window.atob(b64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      buf = bytes.buffer;
+    } else {
+      const resp = await fetch(src);
+      if (!resp.ok) return null;
+      buf = await resp.arrayBuffer();
+    }
+    if (!buf || buf.byteLength === 0) return null;
+    ctx = new AudioCtx();
+    const decoded = await ctx.decodeAudioData(buf.slice(0));
+    const exact = decoded?.duration;
+    if (typeof exact === 'number' && Number.isFinite(exact) && exact > 0) {
+      VOICE_DURATION_CACHE.set(src, exact);
+      return exact;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (ctx && ctx.state !== 'closed') {
+      void ctx.close().catch(() => {});
+    }
+  }
+}
+
+function readAudioElementFiniteDuration(el: HTMLAudioElement | null): number {
+  if (!el) return 0;
+  if (Number.isFinite(el.duration) && el.duration > 0) {
+    return el.duration;
+  }
+  try {
+    if (el.seekable && el.seekable.length > 0) {
+      const end = el.seekable.end(el.seekable.length - 1);
+      if (Number.isFinite(end) && end > 0 && end < 86400) {
+        return end;
+      }
+    }
+  } catch {
+    // ignore seekable read error
+  }
+  return 0;
 }
 
 function WhatsAppVoiceNoteBubble({
   src,
   isMine,
-  senderName,
-  senderAvatar,
   targetLanguage = 'ta',
   targetLanguageName = 'Tamil / English',
   fallbackCaption,
@@ -528,34 +623,208 @@ function WhatsAppVoiceNoteBubble({
 }: {
   src: string;
   isMine: boolean;
-  senderName: string;
-  senderAvatar?: string;
   targetLanguage?: string;
   targetLanguageName?: string;
   fallbackCaption?: string;
   timestampLabel?: string;
   metaTrailing?: React.ReactNode;
 }) {
+  const safeSrc = typeof src === 'string' ? src.trim() : '';
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const instanceIdRef = useRef<string>(
+    `vn_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`
+  );
+  const rafRef = useRef<number | null>(null);
+  const endResetTimerRef = useRef<number | null>(null);
+  const durationRef = useRef<number>((safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0);
+
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
+  const [duration, setDuration] = useState<number>(() => (safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0);
+  const [completedAtEnd, setCompletedAtEnd] = useState(false);
   const [rate, setRate] = useState<1 | 1.5 | 2>(1);
-  const [playedOnce, setPlayedOnce] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
   const [transcriptText, setTranscriptText] = useState<string | null>(null);
   const [transcriptErr, setTranscriptErr] = useState<string | null>(null);
 
+  const updateResolvedDuration = useCallback(
+    (candidate: number) => {
+      if (!Number.isFinite(candidate) || candidate <= 0) return;
+      if (candidate > durationRef.current || durationRef.current <= 0) {
+        durationRef.current = candidate;
+        if (safeSrc) {
+          VOICE_DURATION_CACHE.set(safeSrc, candidate);
+        }
+        setDuration(candidate);
+      }
+    },
+    [safeSrc]
+  );
+
+  // Resolve exact finite duration up front (fixes Chrome/WebView WebM Infinity duration bug)
+  useEffect(() => {
+    let cancelled = false;
+    const cached = (safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0;
+    durationRef.current = cached;
+    setDuration(cached);
+    setCurrentTime(0);
+    setCompletedAtEnd(false);
+    setPlaying(false);
+
+    if (cached <= 0 && safeSrc) {
+      void resolveExactVoiceDurationSec(safeSrc)
+        .then((exact) => {
+          if (!cancelled && exact && exact > 0) {
+            updateResolvedDuration(exact);
+          }
+        })
+        .catch(() => {
+          // ignore duration probe errors
+        });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [safeSrc, updateResolvedDuration]);
+
+  // Pause this voice note cleanly if another voice note starts playing
+  useEffect(() => {
+    const myId = instanceIdRef.current;
+    const onExclusivePlay = (ev: Event) => {
+      const activeId = (ev as CustomEvent<{ id?: string }>).detail?.id;
+      if (activeId && activeId !== myId && audioRef.current && !audioRef.current.paused) {
+        audioRef.current.pause();
+      }
+    };
+    window.addEventListener(VOICE_EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
+    return () => {
+      window.removeEventListener(VOICE_EXCLUSIVE_PLAY_EVENT, onExclusivePlay);
+    };
+  }, []);
+
+  // Smooth 60fps progress animation while playing so ECG indicator reaches 100% fluidly
+  useEffect(() => {
+    if (!playing) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      return;
+    }
+
+    const tick = () => {
+      const el = audioRef.current;
+      if (el && !el.paused && !el.ended) {
+        const elDur = readAudioElementFiniteDuration(el);
+        if (elDur > 0) {
+          updateResolvedDuration(elDur);
+        }
+        setCurrentTime(el.currentTime);
+      }
+      rafRef.current = window.requestAnimationFrame(tick);
+    };
+
+    rafRef.current = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [playing, updateResolvedDuration]);
+
+  // Clean up timers, RAF, and voice-note ringtone guard on unmount
+  useEffect(() => {
+    const myId = instanceIdRef.current;
+    return () => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (endResetTimerRef.current !== null) {
+        window.clearTimeout(endResetTimerRef.current);
+        endResetTimerRef.current = null;
+      }
+      endVoiceNotePlayback(myId);
+    };
+  }, []);
+
   const togglePlay = () => {
     const el = audioRef.current;
-    if (!el) return;
-    if (playing) {
-      el.pause();
-    } else {
-      setPlayedOnce(true);
-      el.playbackRate = rate;
-      void el.play().catch(() => {});
+    if (!el || !safeSrc) return;
+
+    if (endResetTimerRef.current !== null) {
+      window.clearTimeout(endResetTimerRef.current);
+      endResetTimerRef.current = null;
     }
+
+    if (playing && !el.paused) {
+      el.pause();
+      return;
+    }
+
+    // Silence any non-call ringtone/notification audio before starting voice playback
+    beginVoiceNotePlayback(instanceIdRef.current);
+    try {
+      window.dispatchEvent(
+        new CustomEvent(VOICE_EXCLUSIVE_PLAY_EVENT, { detail: { id: instanceIdRef.current } })
+      );
+    } catch {
+      // ignore CustomEvent errors in restricted webviews
+    }
+
+    const knownDur = Math.max(durationRef.current, readAudioElementFiniteDuration(el));
+    const atEnd =
+      el.ended ||
+      completedAtEnd ||
+      (knownDur > 0 && el.currentTime >= Math.max(0, knownDur - 0.08));
+
+    if (atEnd) {
+      setCompletedAtEnd(false);
+      setCurrentTime(0);
+      try {
+        el.currentTime = 0;
+      } catch {
+        // ignore seek before readyState
+      }
+      // Chromium MediaRecorder WebM blobs without Cues can refuse to rewind via currentTime = 0
+      // after reaching ended; reloading the local/cached source guarantees a clean byte-0 replay.
+      if (el.ended || el.currentTime > 0.05) {
+        try {
+          el.load();
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    el.playbackRate = rate;
+    void el
+      .play()
+      .then(() => {
+        setPlaying(true);
+      })
+      .catch(() => {
+        // Single clean recovery if browser evicted buffer after previous completion on replay
+        try {
+          el.load();
+          el.currentTime = 0;
+          el.playbackRate = rate;
+          void el
+            .play()
+            .then(() => {
+              setPlaying(true);
+            })
+            .catch(() => {
+              endVoiceNotePlayback(instanceIdRef.current);
+              setPlaying(false);
+            });
+        } catch {
+          endVoiceNotePlayback(instanceIdRef.current);
+          setPlaying(false);
+        }
+      });
   };
 
   const cycleRate = () => {
@@ -565,19 +834,19 @@ function WhatsAppVoiceNoteBubble({
   };
 
   const handleTranscribeVoiceNote = async () => {
-    if (transcribing) return;
+    if (transcribing || !safeSrc) return;
     setTranscribing(true);
     setTranscriptErr(null);
     try {
       let audioBase64 = '';
       let mimeType = 'audio/webm';
-      if (src.startsWith('data:')) {
-        const commaIdx = src.indexOf(',');
-        const header = src.slice(5, commaIdx);
+      if (safeSrc.startsWith('data:')) {
+        const commaIdx = safeSrc.indexOf(',');
+        const header = safeSrc.slice(5, commaIdx);
         mimeType = header.split(';')[0] || 'audio/webm';
-        audioBase64 = src.slice(commaIdx + 1);
+        audioBase64 = safeSrc.slice(commaIdx + 1);
       } else {
-        const resp = await fetch(src);
+        const resp = await fetch(safeSrc);
         const blob = await resp.blob();
         mimeType = blob.type || 'audio/webm';
         audioBase64 = await new Promise<string>((resolve, reject) => {
@@ -611,180 +880,226 @@ function WhatsAppVoiceNoteBubble({
       } else if (fallbackCaption && !fallbackCaption.startsWith('Voice note')) {
         setTranscriptText(fallbackCaption);
       } else {
-        setTranscriptText('Voice message transcribed (no clear speech detected).');
+        setTranscriptText('No speech detected.');
       }
     } catch {
       if (fallbackCaption && !fallbackCaption.startsWith('Voice note')) {
         setTranscriptText(fallbackCaption);
       } else {
-        setTranscriptErr('Unable to transcribe right now. Check connection and retry.');
+        setTranscriptErr('Unable to transcribe right now.');
       }
     } finally {
       setTranscribing(false);
     }
   };
 
-  const progressRatio = duration > 0 ? Math.min(1, currentTime / duration) : 0;
-
-  const avatarNode = (
-    <div className="relative shrink-0">
-      <UserAvatar
-        src={senderAvatar}
-        name={senderName}
-        size="sm"
-        className="!w-[40px] !h-[40px] ring-1 ring-sky-200/80 dark:ring-sky-700/60"
-      />
-      <span
-        aria-hidden="true"
-        className={`absolute -bottom-0.5 ${isMine ? '-left-1' : '-right-1'} w-[17px] h-[17px] rounded-full flex items-center justify-center ring-2 ${
-          isMine
-            ? 'ring-[#D1ECFF] dark:ring-[#0C4A6E]'
-            : 'ring-white dark:ring-[#182632]'
-        } ${playedOnce ? 'bg-[#0369A1] text-white' : 'bg-[#0284C7] text-white'}`}
-      >
-        <Mic className="w-2.5 h-2.5" />
-      </span>
-    </div>
-  );
+  const progressRatio = completedAtEnd
+    ? 1
+    : duration > 0
+      ? Math.max(0, Math.min(1, currentTime / duration))
+      : playing && currentTime > 0
+        ? Math.min(0.95, 1 - Math.exp(-currentTime / 6))
+        : 0;
 
   return (
-    <div className="w-[260px] sm:w-[292px] max-w-full py-0.5 select-none space-y-1.5">
-      <div className="flex items-center gap-2.5">
+    <div className="w-full min-w-[184px] max-w-[252px] select-none">
+      <div className="flex items-center gap-2 sm:gap-2.5">
         <audio
           ref={audioRef}
-          src={src}
+          src={safeSrc || undefined}
           preload="metadata"
           onLoadedMetadata={(e) => {
-            const d = e.currentTarget.duration;
-            if (Number.isFinite(d) && d > 0) setDuration(d);
+            const d = readAudioElementFiniteDuration(e.currentTarget);
+            if (d > 0) updateResolvedDuration(d);
           }}
-          onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-          onPlay={() => setPlaying(true)}
-          onPause={() => setPlaying(false)}
-          onEnded={() => {
+          onDurationChange={(e) => {
+            const d = readAudioElementFiniteDuration(e.currentTarget);
+            if (d > 0) updateResolvedDuration(d);
+          }}
+          onCanPlay={(e) => {
+            const d = readAudioElementFiniteDuration(e.currentTarget);
+            if (d > 0) updateResolvedDuration(d);
+          }}
+          onTimeUpdate={(e) => {
+            const el = e.currentTarget;
+            const d = readAudioElementFiniteDuration(el);
+            if (d > 0) updateResolvedDuration(d);
+            if (!completedAtEnd) {
+              setCurrentTime(el.currentTime);
+            }
+          }}
+          onPlay={() => {
+            beginVoiceNotePlayback(instanceIdRef.current);
+            setCompletedAtEnd(false);
+            setPlaying(true);
+          }}
+          onPause={(e) => {
+            if (!e.currentTarget.ended) {
+              endVoiceNotePlayback(instanceIdRef.current);
+              setPlaying(false);
+            }
+          }}
+          onEnded={(e) => {
+            const el = e.currentTarget;
+            const actualEndTime =
+              Number.isFinite(el.currentTime) && el.currentTime > 0.1 ? el.currentTime : 0;
+            const finalDur =
+              actualEndTime > 0
+                ? actualEndTime
+                : Math.max(durationRef.current, readAudioElementFiniteDuration(el));
+            if (finalDur > 0) {
+              durationRef.current = finalDur;
+              if (safeSrc) {
+                VOICE_DURATION_CACHE.set(safeSrc, finalDur);
+              }
+              setDuration(finalDur);
+              setCurrentTime(finalDur);
+            }
+            setCompletedAtEnd(true);
             setPlaying(false);
-            setCurrentTime(0);
+            endVoiceNotePlayback(instanceIdRef.current);
+
+            if (endResetTimerRef.current !== null) {
+              window.clearTimeout(endResetTimerRef.current);
+            }
+            // Show crisp 100% completion cleanly, then reset to 0:00 ready for next replay
+            endResetTimerRef.current = window.setTimeout(() => {
+              endResetTimerRef.current = null;
+              setCompletedAtEnd(false);
+              setCurrentTime(0);
+              if (audioRef.current && audioRef.current.paused) {
+                try {
+                  audioRef.current.currentTime = 0;
+                } catch {
+                  // ignore
+                }
+              }
+            }, 240);
           }}
           className="hidden"
         />
 
-        {!isMine && avatarNode}
-
-        {/* Play / Pause Button */}
+        {/* Compact Play / Pause Control */}
         <button
           type="button"
-          onClick={togglePlay}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            togglePlay();
+          }}
           aria-label={playing ? 'Pause voice note' : 'Play voice note'}
-          className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0284C7] ${
+          className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0284C7] ${
             isMine
-              ? 'bg-[#0284C7] hover:bg-[#0369A1] text-white shadow-xs'
-              : 'bg-sky-100 hover:bg-sky-200/80 dark:bg-sky-900/65 dark:hover:bg-sky-800/80 text-[#0369A1] dark:text-[#7DD3FC]'
+              ? 'bg-[#0284C7] hover:bg-[#0369A1] text-white shadow-[0_2px_8px_rgba(2,132,199,0.28)]'
+              : 'bg-[#0284C7]/15 hover:bg-[#0284C7]/25 dark:bg-[#38BDF8]/20 dark:hover:bg-[#38BDF8]/30 text-[#0284C7] dark:text-[#7DD3FC]'
           }`}
         >
           {playing ? (
-            <Pause className="w-[18px] h-[18px] fill-current" />
+            <Pause className="w-4 h-4 fill-current" />
           ) : (
-            <Play className="w-[18px] h-[18px] fill-current ml-0.5" />
+            <Play className="w-4 h-4 fill-current ml-0.5" />
           )}
         </button>
 
-        {/* Waveform + Interactive Seek Slider + Aligned Duration / Timestamp / Ticks Row */}
-        <div className="flex-1 min-w-0 space-y-1.5">
-          <div className="relative h-7 flex items-center gap-[2.5px]">
-            {VOICE_WAVEFORM_BARS.map((barH, idx) => {
-              const barPct = idx / VOICE_WAVEFORM_BARS.length;
-              const active = barPct <= progressRatio && progressRatio > 0;
-              return (
-                <span
-                  key={idx}
-                  className={`flex-1 rounded-full transition-colors ${
-                    active
-                      ? 'bg-[#0284C7] dark:bg-[#38BDF8]'
-                      : isMine
-                        ? 'bg-[#0369A1]/35 dark:bg-sky-200/40'
-                        : 'bg-slate-400/55 dark:bg-slate-500/65'
-                  }`}
-                  style={{ height: `${Math.max(4, Math.round(barH * 0.82))}px` }}
-                />
-              );
-            })}
+        {/* Sleek ECG Heartbeat Waveform / Progress Scrubber + Compact Duration & Timestamp Row */}
+        <div className="flex-1 min-w-0">
+          <div className="relative h-7 flex items-center">
+            <PkEcgWaveform
+              variant="playback"
+              progressRatio={progressRatio}
+              active={playing}
+              seed={src}
+              isMine={isMine}
+            />
             <input
               type="range"
               min={0}
               max={duration > 0 ? duration : 1}
-              step={0.05}
-              value={Math.min(currentTime, duration > 0 ? duration : 1)}
+              step={0.01}
+              value={completedAtEnd ? (duration > 0 ? duration : 1) : Math.min(currentTime, duration > 0 ? duration : 1)}
+              onClick={(ev) => ev.stopPropagation()}
               onChange={(e) => {
+                if (endResetTimerRef.current !== null) {
+                  window.clearTimeout(endResetTimerRef.current);
+                  endResetTimerRef.current = null;
+                }
                 const t = Number(e.target.value);
+                setCompletedAtEnd(false);
                 setCurrentTime(t);
                 if (audioRef.current && duration > 0) {
-                  audioRef.current.currentTime = t;
+                  try {
+                    audioRef.current.currentTime = t;
+                  } catch {
+                    // ignore seek error
+                  }
                 }
               }}
               aria-label="Seek voice message"
               className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
             />
           </div>
-          <div className="flex items-center justify-between gap-2 text-[11px] leading-none text-[#475569] dark:text-sky-200/85 tabular-nums">
+
+          <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] leading-none text-[#334155] dark:text-sky-200/85 tabular-nums">
             <div className="flex items-center gap-1.5 shrink-0">
-              <span className="font-medium">
+              <AudioLines
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  playing
+                    ? 'text-[#0284C7] dark:text-[#38BDF8] animate-pulse'
+                    : 'text-[#0284C7]/85 dark:text-[#7DD3FC]'
+                }`}
+                aria-hidden="true"
+              />
+              <span className="font-semibold text-[#000000]/85 dark:text-sky-100">
                 {playing || currentTime > 0 ? formatVoiceSeconds(currentTime) : formatVoiceSeconds(duration)}
               </span>
               <button
                 type="button"
-                onClick={cycleRate}
-                className="px-1.5 py-0.5 rounded-md bg-sky-600/12 dark:bg-white/12 text-[10px] font-bold text-[#0369A1] dark:text-[#7DD3FC] hover:bg-sky-600/20 transition-colors"
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  cycleRate();
+                }}
+                className="px-1 py-0.5 rounded bg-[#0284C7]/12 dark:bg-white/12 text-[9.5px] font-bold text-[#0369A1] dark:text-[#7DD3FC] hover:bg-[#0284C7]/20 transition-colors"
                 title="Playback speed"
+                aria-label={`Playback speed ${rate}x`}
               >
                 {rate}x
               </button>
+              <button
+                type="button"
+                disabled={transcribing}
+                onClick={(ev) => {
+                  ev.stopPropagation();
+                  if (transcriptText) {
+                    setTranscriptText(null);
+                  } else {
+                    void handleTranscribeVoiceNote();
+                  }
+                }}
+                className="p-0.5 rounded text-[#0369A1]/80 dark:text-[#7DD3FC]/85 hover:text-[#0284C7] dark:hover:text-white transition-colors disabled:opacity-50"
+                title={transcriptText ? 'Hide transcript' : 'Transcribe voice note'}
+                aria-label={transcriptText ? 'Hide transcript' : 'Transcribe voice note'}
+              >
+                <FileText className="w-3 h-3" />
+              </button>
             </div>
             {(timestampLabel || metaTrailing) && (
-              <div className="flex items-center gap-1 shrink-0 text-[11px] text-[#475569] dark:text-sky-200/80">
+              <div className="flex items-center gap-1 shrink-0 text-[10.5px] text-[#475569] dark:text-sky-200/80">
                 {timestampLabel && <span>{timestampLabel}</span>}
                 {metaTrailing}
               </div>
             )}
           </div>
         </div>
-
-        {isMine && avatarNode}
       </div>
 
-      {/* Built-in Voice Note Transcription Button (Tamil / English Speech-to-Text) */}
-      <div className="pt-0.5">
-        {!transcriptText ? (
-          <button
-            type="button"
-            disabled={transcribing}
-            onClick={() => void handleTranscribeVoiceNote()}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white/75 dark:bg-sky-950/60 hover:bg-white dark:hover:bg-sky-900/75 border border-sky-300/70 dark:border-sky-700/60 text-[11px] font-semibold text-[#0369A1] dark:text-[#7DD3FC] transition-colors disabled:opacity-60"
-            aria-label="Transcribe voice note"
-          >
-            <FileText className="w-3 h-3 shrink-0" />
-            <span>{transcribing ? 'Transcribing Tamil/English...' : 'Transcribe'}</span>
-          </button>
-        ) : (
-          <div className="p-2 rounded-xl bg-white/85 dark:bg-slate-900/80 border border-sky-200/80 dark:border-sky-800/60 text-[12px] leading-snug text-slate-800 dark:text-sky-100 whitespace-pre-wrap">
-            <div className="flex items-center justify-between gap-2 mb-0.5">
-              <span className="text-[10px] font-bold uppercase tracking-wide text-[#0284C7] dark:text-[#38BDF8]">
-                Transcript (Tamil/English)
-              </span>
-              <button
-                type="button"
-                onClick={() => setTranscriptText(null)}
-                className="text-[10px] text-slate-500 hover:text-slate-800 dark:hover:text-white"
-              >
-                Hide
-              </button>
-            </div>
-            <p>{transcriptText}</p>
-          </div>
-        )}
-        {transcriptErr && (
-          <p className="mt-1 text-[11px] text-rose-600 dark:text-rose-300">{transcriptErr}</p>
-        )}
-      </div>
+      {/* Expandable Inline Transcript (Only shown when explicitly requested by user) */}
+      {(transcriptText || transcriptErr) && (
+        <div className="mt-1.5 pt-1.5 border-t border-sky-900/10 dark:border-white/10 text-[11.5px] leading-snug text-[#000000] dark:text-sky-100 whitespace-pre-wrap">
+          {transcriptText && <p>{transcriptText}</p>}
+          {transcriptErr && (
+            <p className="text-[11px] text-rose-600 dark:text-rose-300">{transcriptErr}</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -1036,6 +1351,8 @@ export function ChatWorkspace() {
     sharePhotoToManyContacts,
     intentionalDataOff,
     appLanguage,
+    userDob: contextUserDob,
+    acknowledgeSosEmergencyMessage,
   } = usePkChat();
 
   const [lightBrandTheme, setLightBrandThemeState] = useState<LightBrandTheme>(() =>
@@ -1365,7 +1682,26 @@ export function ChatWorkspace() {
   const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [editingMsgText, setEditingMsgText] = useState('');
   const [swipeState, setSwipeState] = useState<{ msgId: string; offsetX: number } | null>(null);
-  const swipeStartXRef = useRef<{ msgId: string; x: number } | null>(null);
+  const swipeStartXRef = useRef<{
+    msgId: string;
+    x: number;
+    y: number;
+    lockedAxis: 'x' | 'y' | null;
+    thresholdNotified: boolean;
+  } | null>(null);
+  const [highlightedReplyMsgId, setHighlightedReplyMsgId] = useState<string | null>(null);
+  const highlightReplyTimerRef = useRef<number | null>(null);
+  const [activeOccasionOverlay, setActiveOccasionOverlay] = useState<{
+    id: string;
+    occasion: DetectedOccasion;
+  } | null>(null);
+  const occasionOverlayTimerRef = useRef<number | null>(null);
+  const [miniEmojiShower, setMiniEmojiShower] = useState<{
+    id: string;
+    emojis: string[];
+    mode: 'sender_top_down' | 'recipient_rise_then_fall';
+  } | null>(null);
+  const miniEmojiTimerRef = useRef<number | null>(null);
   const [deleteDialogMsg, setDeleteDialogMsg] = useState<ChatMessage | null>(null);
   const [showTanglishCards, setShowTanglishCards] = useState(false);
   const [showTajTributeModal, setShowTajTributeModal] = useState(false);
@@ -1407,9 +1743,12 @@ export function ChatWorkspace() {
   const voicePreviewAudioRef = useRef<HTMLAudioElement | null>(null);
   const [voicePlaybackSpeed, setVoicePlaybackSpeed] = useState<1 | 1.5 | 2>(1);
   const [voicePreviewPlaying, setVoicePreviewPlaying] = useState(false);
+  const [voicePreviewProgress, setVoicePreviewProgress] = useState(0);
   const [voiceBusy, setVoiceBusy] = useState(false);
   const [longPressMsgId, setLongPressMsgId] = useState<string | null>(null);
+  const [expandedReactionPickerMsgId, setExpandedReactionPickerMsgId] = useState<string | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
+  const longPressTriggeredRef = useRef<boolean>(false);
   const micStreamRef = useRef<MediaStream | null>(null);
   const [burnAfterSeconds, setBurnAfterSeconds] = useState<0 | 30 | 300 | 3600>(0);
 
@@ -1436,10 +1775,34 @@ export function ChatWorkspace() {
 
   useEffect(() => {
     setVoicePreviewPlaying(false);
+    setVoicePreviewProgress(0);
+    endVoiceNotePlayback('pk_voice_preview');
   }, [pendingVoiceNote]);
+
+  // Smooth 60fps ECG progress for pre-send voice note preview (handles WebM Infinity duration cleanly)
+  useEffect(() => {
+    if (!voicePreviewPlaying) return;
+    let rafId: number | null = null;
+    const tick = () => {
+      const el = voicePreviewAudioRef.current;
+      if (el && !el.paused && !el.ended) {
+        const elDur = readAudioElementFiniteDuration(el);
+        const totalDur = elDur > 0 ? elDur : Math.max(0.5, pendingVoiceNote?.durationSec || 0);
+        if (totalDur > 0) {
+          setVoicePreviewProgress(Math.max(0, Math.min(1, el.currentTime / totalDur)));
+        }
+      }
+      rafId = window.requestAnimationFrame(tick);
+    };
+    rafId = window.requestAnimationFrame(tick);
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [voicePreviewPlaying, pendingVoiceNote?.durationSec]);
 
   useEffect(() => {
     return () => {
+      endVoiceNotePlayback('pk_voice_preview');
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
       }
@@ -1473,11 +1836,6 @@ export function ChatWorkspace() {
   const [newGroupName, setNewGroupName] = useState('');
   const [newGroupDesc, setNewGroupDesc] = useState('');
   const [selectedGroupMembers, setSelectedGroupMembers] = useState<string[]>([]);
-
-  // Simulated cross-language partner reply helper inside active thread
-  const [partnerLangCode, setPartnerLangCode] = useState('ta');
-  const [partnerReplyText, setPartnerReplyText] = useState('');
-  const [showPartnerTester, setShowPartnerTester] = useState(false);
 
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const cameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -1661,12 +2019,12 @@ export function ChatWorkspace() {
       return [];
     }
   });
-  const [wazeModalState, setWazeModalState] = useState<{
+  const [liveLocationModalState, setLiveLocationModalState] = useState<{
     open: boolean;
     initialLat?: number;
     initialLng?: number;
-    initialDestinationName?: string;
-    initialMode?: 'current' | 'live_8h' | 'route';
+    initialLabel?: string;
+    initialMode?: 'current' | 'live_8h' | 'sos';
   }>({ open: false });
 
   // Active Supabase `live_locations` for current chat (auto-hides immediately when `expires_at` passes)
@@ -1674,6 +2032,7 @@ export function ChatWorkspace() {
   const [liveLocNowMs, setLiveLocNowMs] = useState<number>(() => Date.now());
 
   const [userDob, setUserDob] = useState<string>(() => {
+    if (contextUserDob && /^\d{4}-\d{2}-\d{2}$/.test(contextUserDob)) return contextUserDob;
     try {
       return window.localStorage.getItem('pk_user_dob') || '';
     } catch {
@@ -1681,11 +2040,24 @@ export function ChatWorkspace() {
     }
   });
   const [officialReadVersion, setOfficialReadVersion] = useState<number>(0);
+  const [officialClockTick, setOfficialClockTick] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (contextUserDob && /^\d{4}-\d{2}-\d{2}$/.test(contextUserDob)) {
+      setUserDob(contextUserDob);
+    }
+  }, [contextUserDob]);
 
   useEffect(() => {
     const bump = () => setOfficialReadVersion((v) => v + 1);
     window.addEventListener(OFFICIAL_READ_CHANGED_EVENT, bump);
-    return () => window.removeEventListener(OFFICIAL_READ_CHANGED_EVENT, bump);
+    const clockInterval = window.setInterval(() => {
+      setOfficialClockTick(Date.now());
+    }, 60_000);
+    return () => {
+      window.removeEventListener(OFFICIAL_READ_CHANGED_EVENT, bump);
+      window.clearInterval(clockInterval);
+    };
   }, []);
 
   const officialGreetings = useMemo(
@@ -1693,8 +2065,21 @@ export function ChatWorkspace() {
       buildOfficialInboxGreetings({
         fullName: userProfile?.fullName,
         dob: userDob,
+        gpsCountryCode: consentedLocation?.countryCode,
+        gpsCountryName: consentedLocation?.country,
+        profileCountryCode: userProfile?.countryCode,
+        profileCountryName: userProfile?.country,
+        now: new Date(officialClockTick),
       }),
-    [userDob, userProfile?.fullName]
+    [
+      consentedLocation?.country,
+      consentedLocation?.countryCode,
+      officialClockTick,
+      userDob,
+      userProfile?.country,
+      userProfile?.countryCode,
+      userProfile?.fullName,
+    ]
   );
 
   const activeCountryName = consentedLocation?.country || userProfile?.country || 'Global';
@@ -1878,7 +2263,8 @@ export function ChatWorkspace() {
   }, []);
 
   useEffect(() => {
-    const onOpenWaze = () => setWazeModalState({ open: true, initialMode: 'route' });
+    const onOpenLiveLocationMap = () =>
+      setLiveLocationModalState({ open: true, initialMode: 'live_8h' });
     const onOpenSchedule = () => {
       setSchedError(null);
       setShowScheduleModal(true);
@@ -1923,7 +2309,7 @@ export function ChatWorkspace() {
       pendingConsentPresetRef.current = false;
       cameraInputRef.current?.click();
     };
-    window.addEventListener('pkchat-open-waze', onOpenWaze);
+    window.addEventListener('pkchat-open-live-location', onOpenLiveLocationMap);
     window.addEventListener('pkchat-open-schedule', onOpenSchedule);
     window.addEventListener('pkchat-focus-search', onFocusSearch);
     window.addEventListener('pkchat-dob-updated', onDobUpdated);
@@ -1934,7 +2320,7 @@ export function ChatWorkspace() {
     window.addEventListener(BRAND_THEME_EVENT, onBrandTheme);
     window.addEventListener(WALLPAPER_FIT_EVENT, onWallpaperFit);
     return () => {
-      window.removeEventListener('pkchat-open-waze', onOpenWaze);
+      window.removeEventListener('pkchat-open-live-location', onOpenLiveLocationMap);
       window.removeEventListener('pkchat-open-schedule', onOpenSchedule);
       window.removeEventListener('pkchat-focus-search', onFocusSearch);
       window.removeEventListener('pkchat-dob-updated', onDobUpdated);
@@ -2037,12 +2423,18 @@ export function ChatWorkspace() {
   const activeMessages = useMemo(() => {
     if (!currentChatId) return [];
     const myUid = userProfile?.uid || '';
-    return messages.filter(
-      (m) =>
-        m.chatId === currentChatId &&
-        !deletedForMeIds.includes(m.messageId) &&
-        !(myUid && m.deletedForUserIds?.includes(myUid))
-    );
+    return messages
+      .filter(
+        (m) =>
+          m.chatId === currentChatId &&
+          !deletedForMeIds.includes(m.messageId) &&
+          !(myUid && m.deletedForUserIds?.includes(myUid))
+      )
+      .sort((a, b) => {
+        const ta = typeof a.createdAt === 'string' ? Date.parse(a.createdAt) || 0 : 0;
+        const tb = typeof b.createdAt === 'string' ? Date.parse(b.createdAt) || 0 : 0;
+        return ta - tb;
+      });
   }, [messages, currentChatId, deletedForMeIds, userProfile?.uid]);
 
   const activeWallpaper = useMemo(() => {
@@ -2067,10 +2459,17 @@ export function ChatWorkspace() {
         presenceLabel: undefined as string | undefined,
       };
     }
+    const participants = Array.isArray(chat.participantIds) ? chat.participantIds : [];
     const partnerUid =
-      chat.participantIds.find((id) => id !== userProfile?.uid) || userProfile?.uid || '';
-    const prof = directoryProfiles.find((p) => p.uid === partnerUid);
-    const blockedIds = profileMedia?.blockedUserIds ?? userProfile?.blockedUserIds ?? [];
+      participants.find((id) => id && id !== userProfile?.uid) || userProfile?.uid || '';
+    const prof = (Array.isArray(directoryProfiles) ? directoryProfiles : []).find(
+      (p) => p && p.uid === partnerUid
+    );
+    const blockedIds = Array.isArray(profileMedia?.blockedUserIds)
+      ? profileMedia.blockedUserIds
+      : Array.isArray(userProfile?.blockedUserIds)
+        ? userProfile.blockedUserIds
+        : [];
     const blocked = blockedIds.includes(partnerUid);
     const cachedMedia = partnerUid ? profileMediaCache[partnerUid] : null;
     const rawAvatar =
@@ -2080,7 +2479,9 @@ export function ChatWorkspace() {
 
     const showLastSeen = userSettings?.lastSeenVisible !== false;
     const isSelf = partnerUid === userProfile?.uid;
-    const livePresenceOnline = Boolean(partnerUid && onlineUserIds.includes(partnerUid));
+    const livePresenceOnline = Boolean(
+      partnerUid && Array.isArray(onlineUserIds) && onlineUserIds.includes(partnerUid)
+    );
     const isOnline =
       !blocked &&
       showLastSeen &&
@@ -2242,6 +2643,56 @@ export function ChatWorkspace() {
     [triggerChatBoxWaterEffect, triggerPlaneFlightEffect]
   );
 
+  const launchOccasionOverlay = useCallback((occasion: DetectedOccasion) => {
+    setChatAnimation(null);
+    setAnimatedGreetingText(null);
+    setActiveEffectOverlay(null);
+    setMiniEmojiShower(null);
+    const id = `occ_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    setActiveOccasionOverlay({ id, occasion });
+    if (occasionOverlayTimerRef.current !== null) {
+      window.clearTimeout(occasionOverlayTimerRef.current);
+    }
+    const durationMs = occasion.type === 'good_morning' ? 2900 : 2750;
+    occasionOverlayTimerRef.current = window.setTimeout(() => {
+      setActiveOccasionOverlay(null);
+      occasionOverlayTimerRef.current = null;
+    }, durationMs);
+  }, []);
+
+  const launchMiniEmojiShower = useCallback(
+    (emojis: string[], mode: 'sender_top_down' | 'recipient_rise_then_fall') => {
+      const id = `mesh_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      setMiniEmojiShower({ id, emojis, mode });
+      if (miniEmojiTimerRef.current !== null) {
+        window.clearTimeout(miniEmojiTimerRef.current);
+      }
+      const durationMs = mode === 'recipient_rise_then_fall' ? 2250 : 1750;
+      miniEmojiTimerRef.current = window.setTimeout(() => {
+        setMiniEmojiShower(null);
+        miniEmojiTimerRef.current = null;
+      }, durationMs);
+    },
+    []
+  );
+
+  const jumpToRepliedMessage = useCallback((targetMessageId?: string) => {
+    if (!targetMessageId) return;
+    const container = messagesScrollRef.current;
+    if (!container) return;
+    const el = container.querySelector<HTMLElement>(`[data-pk-message-id="${CSS.escape(targetMessageId)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    setHighlightedReplyMsgId(targetMessageId);
+    if (highlightReplyTimerRef.current !== null) {
+      window.clearTimeout(highlightReplyTimerRef.current);
+    }
+    highlightReplyTimerRef.current = window.setTimeout(() => {
+      setHighlightedReplyMsgId(null);
+      highlightReplyTimerRef.current = null;
+    }, 1500);
+  }, []);
+
   // Live RTDB subscriptions for Shared Chat Theme, Reactions/Edits/Polls, Pin/Disappearing, and Full-Screen Emoji Effects
   useEffect(() => {
     if (!currentChatId) {
@@ -2343,8 +2794,8 @@ export function ChatWorkspace() {
     });
   }, [activeMessages, activeScreen, currentChatId, markMessageRead, userProfile?.uid]);
 
-  // Auto-play realistic ~2s 3D receiver ambient display effects (Water/Rain inside chat box,
-  // Lifelike Plane arriving & landing and remaining landed, Sunrise, Good Night) once on open.
+  // Auto-play receiver occasion reveals, directional mini emoji showers (bottom-to-top -> top-to-bottom),
+  // and special ambient effects once when received live via Supabase Realtime or when opening a chat later.
   useEffect(() => {
     if (
       (activeScreen !== 'individual_chat' && activeScreen !== 'group_chat') ||
@@ -2355,21 +2806,57 @@ export function ChatWorkspace() {
       return;
     }
     const myUid = userProfile.uid;
+
+    // Mark our own outgoing messages as seen so re-opening the thread never re-triggers transient animations
+    activeMessages.slice(-10).forEach((msg) => {
+      if (msg && msg.senderId === myUid && !hasPlayedMessageFx(msg.messageId)) {
+        markMessageFxPlayed(msg.messageId);
+      }
+    });
+
     const recentIncoming = [...activeMessages]
-      .slice(-8)
+      .slice(-10)
       .reverse()
       .find((msg) => {
         if (!msg || msg.senderId === myUid) return false;
-        if (messageMetaMap[msg.messageId]?.deletedForEveryone) return false;
-        if (playedReceiverAmbientIdsRef.current.has(msg.messageId)) return false;
+        if (msg.deleted || messageMetaMap[msg.messageId]?.deletedForEveryone) return false;
+        if (hasPlayedMessageFx(msg.messageId) || playedReceiverAmbientIdsRef.current.has(msg.messageId)) {
+          return false;
+        }
         const candidateText = `${msg.originalText || ''}`.trim();
         if (!candidateText) return false;
-        return Boolean(detectReceiverAmbientEffect(candidateText));
+        return Boolean(
+          extractSmallEmojiMessage(candidateText) ||
+            detectKeyOccasion(candidateText, msg.occasionKey) ||
+            detectReceiverAmbientEffect(candidateText)
+        );
       });
 
     if (!recentIncoming) return;
-    const effect = detectReceiverAmbientEffect(recentIncoming.originalText || '');
+    const candidateText = `${recentIncoming.originalText || ''}`.trim();
+
+    // 1) Small standalone emoji -> Recipient directional shower (bottom-to-top, then top-to-bottom), NO occasion animation
+    const smallEmojiInfo = extractSmallEmojiMessage(candidateText);
+    if (smallEmojiInfo) {
+      markMessageFxPlayed(recentIncoming.messageId);
+      playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
+      launchMiniEmojiShower(smallEmojiInfo.emojis, 'recipient_rise_then_fall');
+      return;
+    }
+
+    // 2) Key occasion ONLY (Morning, Afternoon, Night, Birthday, Christmas, New Year, Festivals)
+    const detectedOccasion = detectKeyOccasion(candidateText, recentIncoming.occasionKey);
+    if (detectedOccasion) {
+      markMessageFxPlayed(recentIncoming.messageId);
+      playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
+      launchOccasionOverlay(detectedOccasion);
+      return;
+    }
+
+    // 3) Preserved non-occasion special ambient effects (rain / plane)
+    const effect = detectReceiverAmbientEffect(candidateText);
     if (!effect || effect === 'sunrise' || effect === 'night') return;
+    markMessageFxPlayed(recentIncoming.messageId);
     playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
     try {
       window.sessionStorage.setItem(
@@ -2381,12 +2868,21 @@ export function ChatWorkspace() {
     }
     launchFullScreenEffectOverlay(
       effect,
-      (recentIncoming.originalText || '').trim().slice(0, 4),
+      candidateText.slice(0, 4),
       undefined,
       effect === 'plane' ? 'recipient_landing' : 'sender_takeoff',
       recentIncoming.messageId
     );
-  }, [activeMessages, activeScreen, currentChatId, launchFullScreenEffectOverlay, messageMetaMap, userProfile?.uid]);
+  }, [
+    activeMessages,
+    activeScreen,
+    currentChatId,
+    launchFullScreenEffectOverlay,
+    launchMiniEmojiShower,
+    launchOccasionOverlay,
+    messageMetaMap,
+    userProfile?.uid,
+  ]);
 
   useEffect(() => {
     if (activeScreen === 'individual_chat' || activeScreen === 'group_chat') {
@@ -2411,13 +2907,21 @@ export function ChatWorkspace() {
       if (planeOverlayTimerRef.current !== null) {
         window.clearTimeout(planeOverlayTimerRef.current);
       }
+      if (occasionOverlayTimerRef.current !== null) {
+        window.clearTimeout(occasionOverlayTimerRef.current);
+      }
+      if (miniEmojiTimerRef.current !== null) {
+        window.clearTimeout(miniEmojiTimerRef.current);
+      }
+      if (highlightReplyTimerRef.current !== null) {
+        window.clearTimeout(highlightReplyTimerRef.current);
+      }
     };
   }, []);
 
   const triggerAnimationEffect = useCallback(
     (_text: string, _forced?: Exclude<ChatAnimationType, null>, _manual = false) => {
-      // All greetings (Christmas, New Year, festivals, Good Morning, Good Night) render strictly
-      // as compact, normal short chat text message bubbles — never as pop-up banners or overlays.
+      // Handled exclusively by PkOccasionAnimationOverlay for key occasions ONLY
       return;
     },
     []
@@ -2428,6 +2932,10 @@ export function ChatWorkspace() {
     autoOpenedChatRef.current = null;
     setChatAnimation(null);
     setAnimatedGreetingText(null);
+    setActiveOccasionOverlay(null);
+    setMiniEmojiShower(null);
+    setSwipeState(null);
+    swipeStartXRef.current = null;
   }, [currentChatId]);
 
   const publishCleanMediaToStatus = useCallback(
@@ -2519,12 +3027,21 @@ export function ChatWorkspace() {
       setTypingStatus(currentChatId, false);
     }
 
-    if (rawText) {
+    const smallEmojiInfo = !attachmentToSend && rawText ? extractSmallEmojiMessage(rawText) : null;
+    const detectedOccasion =
+      !attachmentToSend && rawText && !smallEmojiInfo ? detectKeyOccasion(rawText) : null;
+
+    if (smallEmojiInfo) {
+      // Small emojis NEVER trigger full occasion animations; play sender top-to-bottom mini shower
+      launchMiniEmojiShower(smallEmojiInfo.emojis, 'sender_top_down');
+    } else if (detectedOccasion) {
+      // Key occasions ONLY (Morning, Afternoon, Night, Birthday, Christmas, New Year, Festivals)
+      launchOccasionOverlay(detectedOccasion);
+    } else if (rawText) {
       const detectedEffect = detectFullScreenEmojiEffect(rawText);
       if (
         detectedEffect &&
-        detectedEffect !== 'sunrise' &&
-        detectedEffect !== 'night' &&
+        (detectedEffect === 'rain' || detectedEffect === 'plane' || detectedEffect === 'arrive') &&
         userProfile?.uid
       ) {
         launchFullScreenEffectOverlay(detectedEffect, rawText.slice(0, 4), undefined, 'sender_takeoff');
@@ -2561,6 +3078,22 @@ export function ChatWorkspace() {
                 ? 7776000
                 : undefined;
 
+      const replyToSenderName = replyTarget
+        ? replyTarget.senderName ||
+          (replyTarget.senderId === userProfile?.uid ? userProfile?.fullName : '') ||
+          'Message'
+        : undefined;
+      const replyPreviewText = replyTarget
+        ? replyTarget.messageType === 'voice'
+          ? `🎙️ ${formatVoiceSeconds(VOICE_DURATION_CACHE.get(replyTarget.mediaPreviewData || '') || 0)}`
+          : replyTarget.originalText ||
+            (replyTarget.messageType === 'image'
+              ? 'Photo'
+              : replyTarget.messageType === 'video'
+                ? 'Video'
+                : 'Media message')
+        : undefined;
+
       await sendMessage({
         chatId: currentChatId,
         chatType: activeScreen === 'group_chat' ? 'group' : 'direct',
@@ -2575,7 +3108,9 @@ export function ChatWorkspace() {
             ? Boolean(activeDirectChat?.e2eeEnabled)
             : false,
         replyToId: replyTarget?.messageId,
-        replyToText: replyTarget?.originalText,
+        replyToText: replyPreviewText,
+        replyToSender: replyToSenderName,
+        occasionKey: detectedOccasion?.occasionKey,
         burnAfterSeconds: disappearingSeconds,
       });
 
@@ -2617,18 +3152,32 @@ export function ChatWorkspace() {
       setRecentEmojis(recordRecentEmoji(sticker.trim()));
     }
 
-    const detectedEffect = explicitEffect || detectFullScreenEmojiEffect(sticker);
     if (soundmojiId) {
       playSoundmojiAudio(soundmojiId);
     }
-    if (detectedEffect && userProfile?.uid) {
-      launchFullScreenEffectOverlay(detectedEffect, sticker, soundmojiId);
-      void triggerChatEffectInRtdb(currentChatId, {
-        effectType: detectedEffect,
-        emoji: sticker,
-        soundmojiId,
-        senderUid: userProfile.uid,
-      });
+
+    const smallEmojiInfo = extractSmallEmojiMessage(sticker);
+    const detectedOccasion = !smallEmojiInfo ? detectKeyOccasion(sticker) : null;
+
+    if (smallEmojiInfo) {
+      launchMiniEmojiShower(smallEmojiInfo.emojis, 'sender_top_down');
+    } else if (detectedOccasion) {
+      launchOccasionOverlay(detectedOccasion);
+    } else {
+      const detectedEffect = explicitEffect || detectFullScreenEmojiEffect(sticker);
+      if (
+        detectedEffect &&
+        (detectedEffect === 'rain' || detectedEffect === 'plane' || detectedEffect === 'arrive' || detectedEffect === 'hearts') &&
+        userProfile?.uid
+      ) {
+        launchFullScreenEffectOverlay(detectedEffect, sticker, soundmojiId);
+        void triggerChatEffectInRtdb(currentChatId, {
+          effectType: detectedEffect,
+          emoji: sticker,
+          soundmojiId,
+          senderUid: userProfile.uid,
+        });
+      }
     }
 
     try {
@@ -2638,6 +3187,7 @@ export function ChatWorkspace() {
         participantIds,
         text: sticker,
         messageType: 'sticker',
+        occasionKey: detectedOccasion?.occasionKey,
         e2eeEnabled: false,
       });
     } catch (err) {
@@ -2823,8 +3373,23 @@ export function ChatWorkspace() {
     if (nextEmoji) {
       spawnViberEmoji(nextEmoji);
     }
-    await toggleMessageReactionInRtdb(currentChatId, messageId, userProfile.uid, nextEmoji);
+    // Optimistically apply reaction right away so UI updates instantaneously
+    setMessageMetaMap((prev) => {
+      const cur = prev[messageId] || {};
+      const nextReactions = { ...(cur.reactions || {}) };
+      if (!nextEmoji) {
+        delete nextReactions[safeUidKey];
+      } else {
+        nextReactions[safeUidKey] = nextEmoji;
+      }
+      return {
+        ...prev,
+        [messageId]: { ...cur, reactions: nextReactions },
+      };
+    });
     setLongPressMsgId(null);
+    setExpandedReactionPickerMsgId(null);
+    await toggleMessageReactionInRtdb(currentChatId, messageId, userProfile.uid, nextEmoji);
   };
 
   const handleSaveEditedMessage = async (e: React.FormEvent) => {
@@ -2912,11 +3477,11 @@ export function ChatWorkspace() {
       });
 
       if (mode === 'live_8h' && !override) {
-        setWazeModalState({
+        setLiveLocationModalState({
           open: true,
           initialLat: coords.lat,
           initialLng: coords.lng,
-          initialDestinationName: cleanLabel,
+          initialLabel: cleanLabel,
           initialMode: 'live_8h',
         });
       }
@@ -3188,15 +3753,37 @@ export function ChatWorkspace() {
     const el = voicePreviewAudioRef.current;
     if (!el) return;
     if (el.paused) {
+      beginVoiceNotePlayback('pk_voice_preview');
+      window.dispatchEvent(
+        new CustomEvent(VOICE_EXCLUSIVE_PLAY_EVENT, { detail: { id: 'pk_voice_preview' } })
+      );
+      const totalDur = readAudioElementFiniteDuration(el) || pendingVoiceNote?.durationSec || 0;
+      if (el.ended || voicePreviewProgress >= 0.99 || (totalDur > 0 && el.currentTime >= totalDur - 0.08)) {
+        try {
+          el.currentTime = 0;
+        } catch {
+          // ignore
+        }
+        if (el.ended || el.currentTime > 0.05) {
+          try {
+            el.load();
+          } catch {
+            // ignore
+          }
+        }
+        setVoicePreviewProgress(0);
+      }
       el.playbackRate = voicePlaybackSpeed;
       try {
         await el.play();
         setVoicePreviewPlaying(true);
       } catch {
+        endVoiceNotePlayback('pk_voice_preview');
         setVoicePreviewPlaying(false);
       }
     } else {
       el.pause();
+      endVoiceNotePlayback('pk_voice_preview');
       setVoicePreviewPlaying(false);
     }
   };
@@ -3259,10 +3846,8 @@ export function ChatWorkspace() {
         reader.onerror = () => reject(new Error('Unable to read recorded audio.'));
         reader.readAsDataURL(blob);
       });
-      const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-
       let audioPreviewUrl: string | undefined;
-      if (userProfile?.uid) {
+      if (userProfile?.uid && !isTempTestChatId(currentChatId)) {
         try {
           const uploaded = await uploadChatMediaFile({
             uid: userProfile.uid,
@@ -3288,21 +3873,6 @@ export function ChatWorkspace() {
         return;
       }
 
-      let transcriptText = '[Voice message]';
-      try {
-        const transcribed = await transcribeAndTranslateAudio({
-          audioBase64: base64,
-          mimeType: blob.type || 'audio/webm',
-          targetLanguage: userProfile?.preferredLanguage || 'en',
-          targetLanguageName: userProfile?.preferredLanguageName || 'English',
-        });
-        if (transcribed.transcript) {
-          transcriptText = transcribed.transcript;
-        }
-      } catch {
-        // Keep playable voice bubble even if live transcription API is unreachable
-      }
-
       const participantIds =
         activeScreen === 'group_chat'
           ? activeGroupChat?.memberIds || [userProfile?.uid || '']
@@ -3311,9 +3881,9 @@ export function ChatWorkspace() {
         chatId: currentChatId,
         chatType: activeScreen === 'group_chat' ? 'group' : 'direct',
         participantIds,
-        text: transcriptText,
+        text: '',
         messageType: 'voice',
-        mediaName: 'Voice Note',
+        mediaName: '',
         mediaMimeType: blob.type || 'audio/webm',
         mediaPreviewData: audioPreviewUrl,
         burnAfterSeconds: burnAfterSeconds > 0 ? burnAfterSeconds : undefined,
@@ -3322,7 +3892,8 @@ export function ChatWorkspace() {
         secureShredMediaObjectUrl(previewUrlToRevoke);
       }
       setPendingVoiceNote(null);
-      playNotificationTone(activeScreen === 'group_chat' ? 'group_message' : 'direct_message');
+      setVoicePreviewProgress(0);
+      endVoiceNotePlayback('pk_voice_preview');
     } catch (err) {
       setChatActionError(
         err instanceof Error ? err.message : 'Unable to send voice message.'
@@ -3573,57 +4144,6 @@ export function ChatWorkspace() {
       setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: plain }));
     } catch {
       setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: msg.originalText }));
-    }
-  };
-
-  const handleSendSimulatedPartnerMessage = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!partnerReplyText.trim() || !currentChatId) return;
-    setChatActionError(null);
-    const lang = LANGUAGES.find((l) => l.code === partnerLangCode) || LANGUAGES[1];
-    const participantIds =
-      activeScreen === 'group_chat'
-        ? activeGroupChat?.memberIds || [userProfile?.uid || '']
-        : activeDirectChat?.participantIds || [userProfile?.uid || ''];
-    const text = partnerReplyText.trim();
-    setPartnerReplyText('');
-    triggerAnimationEffect(text);
-    try {
-      await sendMessage({
-        chatId: currentChatId,
-        chatType: activeScreen === 'group_chat' ? 'group' : 'direct',
-        participantIds,
-        text,
-        messageType: 'text',
-        simulateIncomingReplyFrom: {
-          uid: `partner_${lang.code}`,
-          name: lang.name === 'Tamil' ? 'Kavitha (Colombo)' : `${lang.name} Partner`,
-          languageCode: lang.code,
-          languageName: lang.name,
-        },
-      });
-      if (autoReplyEnabled && autoReplyMsg.trim()) {
-        const replyBody = autoReplyMsg.trim();
-        window.setTimeout(() => {
-          void sendMessage({
-            chatId: currentChatId,
-            chatType: activeScreen === 'group_chat' ? 'group' : 'direct',
-            participantIds,
-            text: `💬 [Auto-Reply]: ${replyBody}`,
-            messageType: 'text',
-            e2eeEnabled: Boolean(activeDirectChat?.e2eeEnabled),
-          })
-            .then(() => {
-              setChatSecurityToast(`💬 Custom Auto-Reply sent: "${replyBody}"`);
-            })
-            .catch(() => {});
-        }, 550);
-      }
-    } catch (err) {
-      setPartnerReplyText(text);
-      setChatActionError(
-        err instanceof Error ? err.message : 'Unable to simulate incoming partner message.'
-      );
     }
   };
 
@@ -4169,18 +4689,9 @@ export function ChatWorkspace() {
             {directChats.length === 0 && groupChats.length === 0 ? (
               <div className="py-8 text-center space-y-3">
                 <p className="text-sm text-slate-500 dark:text-slate-400">
-                  No conversations yet. Start a 1-to-1 chat or a bilingual sandbox thread from Contacts.
+                  No conversations yet. Start a 1-to-1 chat from Contacts.
                 </p>
                 <div className="flex flex-wrap justify-center gap-2">
-                  <button
-                    onClick={async () => {
-                      if (!userProfile) return;
-                      await startDirectChat(userProfile);
-                    }}
-                    className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold"
-                  >
-                    Open Personal Translation Sandbox Chat
-                  </button>
                   <button
                     onClick={() => setActiveScreen('contacts')}
                     className="px-4 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold"
@@ -4933,7 +5444,7 @@ export function ChatWorkspace() {
           : null;
 
       return (
-        <div className="flex h-[calc(100dvh-7.5rem-env(safe-area-inset-bottom,0px))] lg:h-[calc(100dvh-3.5rem)] overflow-hidden">
+        <div className="flex w-full min-w-0 min-h-[360px] h-[calc(100dvh-7.5rem-env(safe-area-inset-bottom,0px))] lg:h-[calc(100dvh-3.5rem)] overflow-hidden">
           {/* Desktop Chats Sidebar (Normal Chat Box Layout — Zero Modals) */}
           <aside className="hidden lg:flex flex-col w-72 xl:w-80 shrink-0 border-r border-slate-200 dark:border-[#222E35] bg-white/92 dark:bg-[#111B21]">
             <div className="px-4 py-3 border-b border-slate-200 dark:border-[#222E35] bg-sky-50/80 dark:bg-[#202C33] flex items-center justify-between gap-2">
@@ -4967,7 +5478,7 @@ export function ChatWorkspace() {
                   <p className="text-[11px] text-[#000000]/75 dark:text-[#8696A0] truncate">
                     {officialChannelNotifications[0]?.title ||
                       officialGreetings[0]?.title ||
-                      'App Greetings & Prashanth keransiya Updates'}
+                      'App Greetings & PRASANTH KERANSIYA Updates'}
                   </p>
                 </div>
               </button>
@@ -5078,7 +5589,7 @@ export function ChatWorkspace() {
                         ? isFounderGlobalAlerts
                           ? `Worldwide Founder Feed · ${globalEmergencyAlerts.length} Verified Alert${globalEmergencyAlerts.length === 1 ? '' : 's'}`
                           : `GPS Area (${activeCountryName}) · Official Disaster, Health & Weather Warnings`
-                        : 'App Greetings, Birthday & Festival Wishes · Prashanth keransiya Updates'}
+                        : 'App Greetings, Birthday & Festival Wishes · PRASANTH KERANSIYA'}
                     </p>
                   </div>
                 </div>
@@ -5158,17 +5669,15 @@ export function ChatWorkspace() {
                         hour: '2-digit',
                         minute: '2-digit',
                       })}`;
-                      const conciseBody =
-                        g.body.length > 180 ? `${g.body.slice(0, 177).trimEnd()}...` : g.body;
+                      const formattedBody = g.body.trim();
                       return (
                         <div key={g.id} className="flex flex-col items-start gap-1">
-                          <div className="w-fit max-w-[82%] rounded-[14px] rounded-tl-[4px] px-3 py-2 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef]">
-                            <p className="text-[13px] font-semibold leading-snug break-words">
+                          <div className="w-fit max-w-[88%] sm:max-w-[82%] rounded-[14px] rounded-tl-[4px] px-3.5 py-2.5 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef]">
+                            <p className="text-[13px] font-bold leading-snug break-words">
                               {g.title}
-                              {g.founderName ? ` — ${g.founderName}` : ''}
                             </p>
-                            <p className="text-[12.5px] leading-snug mt-0.5 break-words">
-                              {conciseBody}
+                            <p className="text-[12.5px] leading-relaxed mt-1 whitespace-pre-line break-words">
+                              {formattedBody}
                             </p>
                             <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3">
                               <div className="flex items-center gap-2 text-[10.5px]">
@@ -5227,7 +5736,7 @@ export function ChatWorkspace() {
               <span className="truncate font-medium">
                 {isGlobalAlertChannel
                   ? 'Verified Official Government, WHO, NASA & Meteorological Feeds Only'
-                  : 'PK Chat Official (com.pkset.app) · Greetings, Wishes, App News & Prashanth keransiya Updates'}
+                  : 'PK Chat Official (com.pkset.app) · Greetings, Wishes & Updates — PRASANTH KERANSIYA'}
               </span>
               {isGlobalAlertChannel && (
                 <button
@@ -5516,12 +6025,13 @@ export function ChatWorkspace() {
 
             const unifiedEntries: UnifiedChatEntry[] = [];
 
-            // 1) PK Chat Official (com.pkset.app official channel) — official PK CHAT brand logo avatar; greetings, birthday, Christmas & New Year wishes, app news, and Prashanth keransiya updates ONLY
+            // 1) PK Chat Official (com.pkset.app official channel) — official PK CHAT brand logo avatar; greetings, birthday, Independence Day, and festival wishes
             if (
               chatFilter !== 'groups' &&
               (chatFilter !== 'unread' || unreadOfficialCount > 0) &&
               (!q ||
                 'pk chat official'.includes(q) ||
+                'prasanth keransiya'.includes(q) ||
                 'prashanth keransiya'.includes(q) ||
                 (officialGreetings[0]?.title || '').toLowerCase().includes(q) ||
                 (officialChannelNotifications[0]?.title || '').toLowerCase().includes(q))
@@ -5556,7 +6066,7 @@ export function ChatWorkspace() {
                             {officialChannelNotifications[0]?.title
                               ? `${officialChannelNotifications[0].title}${officialChannelNotifications[0].body ? ` — ${officialChannelNotifications[0].body}` : ''}`
                               : officialGreetings[0]?.title ||
-                                'App Greetings, Birthday & Festival Wishes · Prashanth keransiya'}
+                                'App Greetings, Birthday & Festival Wishes — PRASANTH KERANSIYA'}
                           </span>
                         </p>
                       </div>
@@ -5653,14 +6163,17 @@ export function ChatWorkspace() {
 
             // 3) Direct Chats — sorted by latest message / chat updatedAt timestamp
             if (chatFilter !== 'groups') {
-              directChats.forEach((chat) => {
+              const safeMessages = Array.isArray(messages) ? messages : [];
+              (Array.isArray(directChats) ? directChats : []).forEach((chat) => {
+                if (!chat || !chat.chatId) return;
                 const partner = resolveDirectChatPartner(chat);
-                const unreadCount = messages.filter(
+                const unreadCount = safeMessages.filter(
                   (m) =>
+                    m &&
                     m.chatId === chat.chatId &&
                     !m.deleted &&
                     m.senderId !== myUid &&
-                    !(m.readBy || []).includes(myUid)
+                    !(Array.isArray(m.readBy) ? m.readBy : []).includes(myUid)
                 ).length;
                 const isLocked = lockedChatIds.includes(chat.chatId);
                 if (isLocked && !showLockedChatsFolder) return;
@@ -5676,23 +6189,24 @@ export function ChatWorkspace() {
                 const isChatMuted = mutedChatIds.includes(chat.chatId);
                 const latestOutgoing =
                   chat.lastSenderId === userProfile?.uid
-                    ? messages
-                        .filter((m) => m.chatId === chat.chatId && m.senderId === userProfile?.uid)
+                    ? safeMessages
+                        .filter((m) => m && m.chatId === chat.chatId && m.senderId === userProfile?.uid)
                         .slice(-1)[0]
                     : null;
-                const latestChatMessage = messages
-                  .filter((m) => m.chatId === chat.chatId && !m.deleted)
+                const latestChatMessage = safeMessages
+                  .filter((m) => m && m.chatId === chat.chatId && !m.deleted)
                   .slice(-1)[0];
                 const isSensitiveLastMessage =
                   Boolean(chat.lastMessage?.includes(CONSENT_BLUR_PREFIX)) ||
                   Boolean(latestChatMessage?.originalText?.includes(CONSENT_BLUR_PREFIX));
-                const isSafeScannedMedia =
-                  !isSensitiveLastMessage &&
-                  Boolean(latestChatMessage) &&
-                  (latestChatMessage.messageType === 'image' ||
-                    latestChatMessage.messageType === 'video' ||
-                    latestChatMessage.messageType === 'document' ||
-                    latestChatMessage.messageType === 'voice');
+                const isLatestVoiceMessage =
+                  !isSensitiveLastMessage && latestChatMessage?.messageType === 'voice';
+                const isSafeScannedPhoto =
+                  !isSensitiveLastMessage && latestChatMessage?.messageType === 'image';
+                const isSafeScannedVideo =
+                  !isSensitiveLastMessage && latestChatMessage?.messageType === 'video';
+                const isSafeScannedDocument =
+                  !isSensitiveLastMessage && latestChatMessage?.messageType === 'document';
                 const previewDelivered = Boolean(
                   latestOutgoing?.deliveredTo?.some((id) => id !== latestOutgoing.senderId)
                 );
@@ -5745,6 +6259,11 @@ export function ChatWorkspace() {
                         <div className="min-w-0 flex-1">
                           <p className="text-[16px] font-semibold text-[#111B21] dark:text-[#E9EDEF] truncate leading-snug flex items-center gap-1.5">
                             <span className="truncate">{partner.name}</span>
+                            {partner.isOnline && (
+                              <span className="text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] shrink-0">
+                                · Online
+                              </span>
+                            )}
                             {isLocked && <Lock className="w-3.5 h-3.5 text-[#0284C7] shrink-0" />}
                             {isChatMuted && <BellOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
                           </p>
@@ -5763,8 +6282,25 @@ export function ChatWorkspace() {
                                 </span>
                               ) : isSensitiveLastMessage ? (
                                 '⬛ Sensitive Media (Tap with Age Verification)'
-                              ) : isSafeScannedMedia ? (
+                              ) : isLatestVoiceMessage ? (
+                                <span className="inline-flex items-center gap-1.5 text-[#0284C7] dark:text-[#38BDF8]">
+                                  <AudioLines className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                                  <span className="tabular-nums font-medium text-[#334155] dark:text-sky-200">
+                                    {formatVoiceSeconds(
+                                      VOICE_DURATION_CACHE.get(latestChatMessage?.mediaPreviewData || '') || 0
+                                    )}
+                                  </span>
+                                </span>
+                              ) : isSafeScannedPhoto ? (
                                 `📷 Photo${chat.lastMessage ? ` · ${chat.lastMessage}` : ''}`
+                              ) : isSafeScannedVideo ? (
+                                `🎬 Video${chat.lastMessage ? ` · ${chat.lastMessage}` : ''}`
+                              ) : isSafeScannedDocument ? (
+                                `📄 ${latestChatMessage?.mediaName || 'Document'}`
+                              ) : chat.lastMessage === 'Online' && partner.isOnline ? (
+                                <span className="font-medium text-[#0284C7] dark:text-[#38BDF8]">
+                                  Online
+                                </span>
                               ) : (
                                 chat.lastMessage || 'Ready for encrypted messaging'
                               )}
@@ -5988,13 +6524,13 @@ export function ChatWorkspace() {
         {scheduleModalNode}
         {tajTributeModalNode}
 
-        <WazeNavigationModal
-          open={wazeModalState.open}
-          onClose={() => setWazeModalState({ open: false })}
-          initialLat={wazeModalState.initialLat}
-          initialLng={wazeModalState.initialLng}
-          initialDestinationName={wazeModalState.initialDestinationName}
-          initialMode={wazeModalState.initialMode}
+        <PkLiveLocationModal
+          open={liveLocationModalState.open}
+          onClose={() => setLiveLocationModalState({ open: false })}
+          initialLat={liveLocationModalState.initialLat}
+          initialLng={liveLocationModalState.initialLng}
+          initialLabel={liveLocationModalState.initialLabel}
+          initialMode={liveLocationModalState.initialMode}
           chatId={currentChatId || undefined}
           sharedWith={
             (
@@ -6038,7 +6574,7 @@ export function ChatWorkspace() {
   }
 
   return (
-    <div className="flex h-[100dvh] lg:h-[calc(100dvh-3.5rem)] overflow-hidden">
+    <div className="flex w-full min-w-0 min-h-[360px] h-[100dvh] lg:h-[calc(100dvh-3.5rem)] overflow-hidden">
       {/* WhatsApp Conversation List Sidebar */}
       <aside className="hidden lg:flex flex-col w-72 xl:w-80 shrink-0 border-r border-slate-200 dark:border-[#222E35] bg-white dark:bg-[#111B21]">
         <div className="px-4 py-3 border-b border-slate-200 dark:border-[#222E35] bg-sky-50/70 dark:bg-[#202C33] flex items-center justify-between gap-2">
@@ -6516,18 +7052,6 @@ export function ChatWorkspace() {
                     <BellPlus className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#38BDF8]" />
                     <span>Set Remember Alert</span>
                   </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setShowPartnerTester((v) => !v);
-                      setShowChatHeaderMenu(false);
-                    }}
-                    className="w-full px-4 py-2 text-left hover:bg-sky-50 dark:hover:bg-sky-950/60 flex items-center gap-2.5 font-medium"
-                  >
-                    <MessageSquarePlus className="w-3.5 h-3.5 text-[#0284C7] dark:text-[#38BDF8]" />
-                    <span>{showPartnerTester ? 'Hide Foreign Reply Tester' : 'Test Foreign Reply'}</span>
-                  </button>
                 </div>
               )}
             </div>
@@ -6639,54 +7163,6 @@ export function ChatWorkspace() {
               Retry Now
             </button>
           </div>
-        )}
-
-        {/* Optional Foreign-Language Incoming Reply Tester */}
-        {showPartnerTester && (
-          <form
-            onSubmit={handleSendSimulatedPartnerMessage}
-            className="px-4 py-3 bg-blue-50 dark:bg-blue-950/40 border-b border-blue-200 dark:border-blue-900 flex flex-wrap items-center gap-2 shrink-0"
-          >
-            <span className="text-xs font-semibold text-blue-800 dark:text-blue-200">
-              Simulate Partner Message:
-            </span>
-            <select
-              value={partnerLangCode}
-              onChange={(e) => setPartnerLangCode(e.target.value)}
-              className="px-2.5 py-1.5 rounded-lg bg-[#eef8ff]/90 dark:bg-slate-900 border border-[#7dd3fc]/75 dark:border-blue-800 text-xs"
-            >
-              {LANGUAGES.filter((l) => l.supported).map((l) => (
-                <option key={l.code} value={l.code}>
-                  {l.name} ({l.nativeName})
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              value={partnerReplyText}
-              onChange={(e) => setPartnerReplyText(e.target.value)}
-              placeholder="e.g. வணக்கம்! நீங்கள் எப்படி இருக்கிறீர்கள்?"
-              className="flex-1 min-w-[200px] px-3 py-1.5 rounded-lg bg-[#eef8ff]/90 dark:bg-slate-900 border border-[#7dd3fc]/75 dark:border-blue-800 text-xs"
-            />
-            <button
-              type="submit"
-              className="px-3 py-1.5 rounded-lg bg-blue-700 text-white text-xs font-semibold"
-            >
-              Receive &amp; Translate
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveScreen('profile')}
-              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-semibold border ${
-                autoReplyEnabled
-                  ? 'bg-sky-100 dark:bg-sky-950/60 border-[#38bdf8] dark:border-sky-700 text-[#0284c7] dark:text-[#38bdf8]'
-                  : 'bg-[#eef8ff]/90 dark:bg-slate-900 border-[#7dd3fc]/75 dark:border-blue-800 text-slate-700 dark:text-slate-300'
-              }`}
-              title="Configure PK Chat Auto-Reply in Profile"
-            >
-              💬 Auto-Reply: {autoReplyEnabled ? 'ON' : 'OFF'}
-            </button>
-          </form>
         )}
 
         {/* Clean, Calm Classic Blue Frosted-Glass Chat Canvas (Zero Visual Clutter) */}
@@ -6906,7 +7382,24 @@ export function ChatWorkspace() {
                 </div>
               )}
 
-              {/* Synchronized ~2-Second Realistic 3D Ambient Display Effects (Sunrise, Good Night Moon & Stars, Glossy Blue Glass Hearts, On the way) */}
+              {/* PK Exclusive Key Occasion Reveal Overlay (Morning Dawn, Afternoon, Night Moon, Birthday, Christmas, New Year, Festivals) */}
+              {activeOccasionOverlay && (
+                <PkOccasionAnimationOverlay
+                  id={activeOccasionOverlay.id}
+                  occasion={activeOccasionOverlay.occasion}
+                />
+              )}
+
+              {/* Directional Mini Emoji Shower Overlay (Sender Top-Down; Recipient Rise-Then-Fall) */}
+              {miniEmojiShower && (
+                <PkMiniEmojiShowerOverlay
+                  id={miniEmojiShower.id}
+                  emojis={miniEmojiShower.emojis}
+                  mode={miniEmojiShower.mode}
+                />
+              )}
+
+              {/* Synchronized ~2-Second Realistic 3D Ambient Display Effects */}
               {activeEffectOverlay && (
                 <div
                   key={activeEffectOverlay.id}
@@ -7193,22 +7686,31 @@ export function ChatWorkspace() {
                       </p>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                     <button
                       type="button"
                       onClick={() =>
-                        setWazeModalState({
+                        setLiveLocationModalState({
                           open: true,
                           initialLat: loc.latitude,
                           initialLng: loc.longitude,
-                          initialDestinationName: loc.label || `Live Location (${loc.userName})`,
+                          initialLabel: loc.label || `Live Location (${loc.userName})`,
                           initialMode: 'live_8h',
                         })
                       }
-                      className="px-2.5 py-1.5 rounded-lg bg-[#0084ff] hover:bg-blue-600 text-white text-[11px] font-bold"
+                      className="px-2.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold"
                     >
-                      Track
+                      Live Map
                     </button>
+                    <a
+                      href={buildGoogleMapsUrl(loc.latitude, loc.longitude)}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-2.5 py-1.5 rounded-lg bg-[#202c33] hover:bg-[#2a3942] border border-[#38bdf8]/40 text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                    >
+                      <span>Open in Google Maps</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
                     {loc.userId === userProfile?.uid && (
                       <button
                         type="button"
@@ -7247,11 +7749,8 @@ export function ChatWorkspace() {
                 const isDeleted = Boolean(
                   msg.deleted || msg.deletedForEveryone || msgMeta?.deletedForEveryone
                 );
-                const isMine =
-                  msg.senderId === userProfile?.uid && !msg.senderName.includes('Cross-Language Partner');
-                const prevIsMine = prevMsg
-                  ? prevMsg.senderId === userProfile?.uid && !prevMsg.senderName.includes('Cross-Language Partner')
-                  : null;
+                const isMine = msg.senderId === userProfile?.uid;
+                const prevIsMine = prevMsg ? prevMsg.senderId === userProfile?.uid : null;
                 const isSameSenderRun =
                   Boolean(prevMsg) &&
                   !showDateSeparator &&
@@ -7324,19 +7823,23 @@ export function ChatWorkspace() {
                     : null;
                 const isStarred = starredMessageIds.includes(msg.messageId);
                 const isPinned = chatSettings.pinnedMessageId === msg.messageId;
-                const reactionEntries = Object.entries(msgMeta?.reactions || {});
+                const reactionsMap =
+                  msgMeta?.reactions && typeof msgMeta.reactions === 'object'
+                    ? msgMeta.reactions
+                    : {};
+                const reactionEntries = Object.entries(reactionsMap);
                 const groupedReactions = reactionEntries.reduce<Record<string, number>>((acc, [, em]) => {
-                  if (em) acc[em] = (acc[em] || 0) + 1;
+                  if (typeof em === 'string' && em) acc[em] = (acc[em] || 0) + 1;
                   return acc;
                 }, {});
                 const swipeOffset = swipeState?.msgId === msg.messageId ? swipeState.offsetX : 0;
+                const isSwipeReady = swipeOffset >= 44;
                 const isVoiceBubbleWithIntegratedMeta = Boolean(
                   msg.messageType === 'voice' && msg.mediaPreviewData && !isDeleted
                 );
-                const isDefaultVoicePlaceholderText =
-                  isVoiceBubbleWithIntegratedMeta &&
-                  /^(\uD83C\uDFA4\s*)?voice\s*(note|message)(\s*\([^)]*\))?$/i.test(displayedText.trim());
-                const isStandaloneEmojiBubble =
+                // Strictly suppress any "Voice message" / "[Voice message]" text line below voice notes
+                const isDefaultVoicePlaceholderText = isVoiceBubbleWithIntegratedMeta;
+                const smallEmojiBubbleInfo =
                   !isDeleted &&
                   !pollPayload &&
                   !msg.mediaPreviewData &&
@@ -7344,18 +7847,48 @@ export function ChatWorkspace() {
                   msg.messageType !== 'image' &&
                   msg.messageType !== 'video' &&
                   msg.messageType !== 'document' &&
-                  !msg.replyToText &&
-                  !msg.forwardedFrom &&
-                  !detectChatKeywordAnimation(baseOriginal) &&
-                  !parsePkLocationPayload(baseOriginal) &&
-                  isLarge3DEmojiMessage(displayedText);
+                  !parsePkLocationPayload(baseOriginal)
+                    ? extractSmallEmojiMessage(displayedText) || extractSmallEmojiMessage(baseOriginal)
+                    : null;
+                const detectedOccasionForBubble =
+                  !isDeleted &&
+                  !pollPayload &&
+                  !smallEmojiBubbleInfo &&
+                  !msg.mediaPreviewData &&
+                  msg.messageType !== 'voice' &&
+                  msg.messageType !== 'image' &&
+                  msg.messageType !== 'video' &&
+                  msg.messageType !== 'document' &&
+                  !parsePkLocationPayload(baseOriginal)
+                    ? detectKeyOccasion(baseOriginal, msg.occasionKey) ||
+                      detectKeyOccasion(displayedText, msg.occasionKey)
+                    : null;
+                const isStandaloneEmojiBubble = Boolean(
+                  smallEmojiBubbleInfo && !msg.replyToText && !msg.forwardedFrom
+                );
+                const isOccasionStickerOnlyBubble = Boolean(
+                  detectedOccasionForBubble && !msg.replyToText && !msg.forwardedFrom
+                );
+                const isFramelessCardBubble = isStandaloneEmojiBubble || isOccasionStickerOnlyBubble;
+                const matchedRepliedMsg = msg.replyToId
+                  ? activeMessages.find((candidate) => candidate.messageId === msg.replyToId)
+                  : undefined;
+                const resolvedReplySender = matchedRepliedMsg
+                  ? matchedRepliedMsg.senderId === userProfile?.uid
+                    ? 'You'
+                    : matchedRepliedMsg.senderName || msg.replyToSender || 'Message'
+                  : msg.replyToSender
+                    ? msg.replyToSender === 'You' && !isMine
+                      ? msg.senderName || 'Message'
+                      : msg.replyToSender
+                    : 'Replied message';
 
                 const showUnreadDividerHere =
                   Boolean(unreadDividerInfo) &&
                   unreadDividerInfo?.chatId === currentChatId &&
                   unreadDividerInfo?.firstUnreadMsgId === msg.messageId;
 
-                const showBubbleTail = !isStandaloneEmojiBubble && !isSameSenderRun;
+                const showBubbleTail = !isFramelessCardBubble && !isSameSenderRun;
                 const receiptNode = isMine ? (
                   msg.pendingOfflineSync ? (
                     <span
@@ -7393,36 +7926,124 @@ export function ChatWorkspace() {
                       </div>
                     )}
                     <div
-                      className={`flex flex-col ${isSameSenderRun ? 'mt-1' : 'mt-2.5'} ${
+                      data-pk-message-id={msg.messageId}
+                      className={`relative flex flex-col ${isSameSenderRun ? 'mt-1' : 'mt-2.5'} ${
                         isMine ? 'items-end pl-8 sm:pl-14' : 'items-start pr-8 sm:pr-14'
+                      } ${
+                        highlightedReplyMsgId === msg.messageId
+                          ? 'rounded-2xl bg-[#0284c7]/14 dark:bg-[#38bdf8]/16 transition-colors duration-300'
+                          : ''
                       }`}
                     >
+                    {/* Smooth WhatsApp-Style Swipe-Right Reply Indicator */}
+                    {swipeOffset > 6 && (
+                      <div
+                        aria-hidden="true"
+                        className="pointer-events-none absolute left-1.5 top-1/2 -translate-y-1/2 z-10 flex items-center justify-center"
+                        style={{
+                          opacity: Math.min(1, swipeOffset / 40),
+                          transform: `translateY(-50%) scale(${isSwipeReady ? 1.08 : 0.72 + Math.min(0.28, swipeOffset / 150)})`,
+                          transition: 'transform 120ms ease-out',
+                        }}
+                      >
+                        <span
+                          className={`w-9 h-9 rounded-full flex items-center justify-center shadow-md backdrop-blur-md border transition-colors ${
+                            isSwipeReady
+                              ? 'bg-[#0284C7] text-white border-white/70'
+                              : 'bg-white/90 dark:bg-[#152431]/90 text-[#0284C7] dark:text-[#38BDF8] border-sky-200/80 dark:border-sky-700/60'
+                          }`}
+                        >
+                          <Reply className="w-4 h-4" />
+                        </span>
+                      </div>
+                    )}
                     <div
                       onClick={(ev) => {
                         if (isDeleted) return;
+                        if (longPressTriggeredRef.current) {
+                          longPressTriggeredRef.current = false;
+                          return;
+                        }
                         const targetEl = ev.target as HTMLElement | null;
                         if (targetEl?.closest('button, a, audio, video, input')) return;
-                        setLongPressMsgId((prev) => (prev === msg.messageId ? null : msg.messageId));
+                        if (longPressMsgId === msg.messageId) {
+                          setLongPressMsgId(null);
+                          setExpandedReactionPickerMsgId(null);
+                        }
+                      }}
+                      onContextMenu={(ev) => {
+                        if (isDeleted) return;
+                        const targetEl = ev.target as HTMLElement | null;
+                        if (targetEl?.closest('a, input')) return;
+                        ev.preventDefault();
+                        setLongPressMsgId(msg.messageId);
+                        setExpandedReactionPickerMsgId(null);
                       }}
                       onPointerDown={(ev) => {
                         if (isDeleted) return;
-                        swipeStartXRef.current = { msgId: msg.messageId, x: ev.clientX };
+                        if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+                        longPressTriggeredRef.current = false;
+                        swipeStartXRef.current = {
+                          msgId: msg.messageId,
+                          x: ev.clientX,
+                          y: ev.clientY,
+                          lockedAxis: null,
+                          thresholdNotified: false,
+                        };
                         if (longPressTimerRef.current !== null) {
                           window.clearTimeout(longPressTimerRef.current);
                         }
                         longPressTimerRef.current = window.setTimeout(() => {
+                          longPressTriggeredRef.current = true;
+                          try {
+                            navigator.vibrate?.(15);
+                          } catch {
+                            // Ignore if vibrate unsupported
+                          }
                           setLongPressMsgId(msg.messageId);
-                        }, 450);
+                          setExpandedReactionPickerMsgId(null);
+                        }, 420);
                       }}
                       onPointerMove={(ev) => {
-                        if (!swipeStartXRef.current || swipeStartXRef.current.msgId !== msg.messageId) return;
-                        const dx = ev.clientX - swipeStartXRef.current.x;
-                        if (dx > 12) {
-                          if (longPressTimerRef.current !== null) {
-                            window.clearTimeout(longPressTimerRef.current);
-                            longPressTimerRef.current = null;
+                        const start = swipeStartXRef.current;
+                        if (!start || start.msgId !== msg.messageId) return;
+                        const dx = ev.clientX - start.x;
+                        const dy = ev.clientY - start.y;
+
+                        if (!start.lockedAxis) {
+                          if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) {
+                            start.lockedAxis = 'y';
+                            if (longPressTimerRef.current !== null) {
+                              window.clearTimeout(longPressTimerRef.current);
+                              longPressTimerRef.current = null;
+                            }
+                            return;
                           }
-                          setSwipeState({ msgId: msg.messageId, offsetX: Math.min(64, dx) });
+                          if (dx > 10 && dx > Math.abs(dy) * 1.35) {
+                            start.lockedAxis = 'x';
+                            if (longPressTimerRef.current !== null) {
+                              window.clearTimeout(longPressTimerRef.current);
+                              longPressTimerRef.current = null;
+                            }
+                          }
+                        }
+
+                        if (start.lockedAxis === 'x') {
+                          const clamped =
+                            dx <= 0
+                              ? 0
+                              : dx <= 64
+                                ? dx
+                                : Math.min(76, 64 + (dx - 64) * 0.22);
+                          if (clamped >= 44 && !start.thresholdNotified) {
+                            start.thresholdNotified = true;
+                            try {
+                              navigator.vibrate?.(12);
+                            } catch {
+                              // Ignore if vibrate unsupported
+                            }
+                          }
+                          setSwipeState({ msgId: msg.messageId, offsetX: clamped });
                         }
                       }}
                       onPointerUp={() => {
@@ -7432,6 +8053,7 @@ export function ChatWorkspace() {
                         }
                         if (swipeState?.msgId === msg.messageId && swipeState.offsetX >= 44) {
                           setReplyTarget(msg);
+                          window.setTimeout(() => messageInputRef.current?.focus(), 40);
                         }
                         swipeStartXRef.current = null;
                         setSwipeState(null);
@@ -7444,14 +8066,20 @@ export function ChatWorkspace() {
                         swipeStartXRef.current = null;
                         setSwipeState(null);
                       }}
-                      style={swipeOffset > 0 ? { transform: `translateX(${swipeOffset}px)` } : undefined}
+                      style={{
+                        transform: swipeOffset > 0 ? `translateX(${swipeOffset}px)` : undefined,
+                        transition: swipeOffset > 0 ? 'none' : 'transform 200ms cubic-bezier(0.22, 1, 0.36, 1)',
+                      }}
                       data-standalone-emoji={isStandaloneEmojiBubble ? 'true' : undefined}
+                      data-occasion-card={isOccasionStickerOnlyBubble ? 'true' : undefined}
                       className={
-                        isStandaloneEmojiBubble
-                          ? `relative w-fit max-w-[82%] sm:max-w-[68%] bg-transparent border-0 shadow-none px-1 py-0.5 cursor-pointer transition-transform ${
-                              longPressMsgId === msg.messageId ? 'scale-105' : ''
+                        isFramelessCardBubble
+                          ? `touch-pan-y relative w-fit max-w-[82%] sm:max-w-[68%] bg-transparent border-0 shadow-none px-0 py-0 cursor-pointer ${
+                              longPressMsgId === msg.messageId ? 'scale-[1.03]' : ''
                             }`
-                          : `relative w-fit max-w-[82%] sm:max-w-[68%] rounded-[14px] px-[12px] py-[7px] cursor-pointer transition-shadow ${
+                          : `touch-pan-y relative w-fit max-w-[82%] sm:max-w-[68%] ${
+                              isVoiceBubbleWithIntegratedMeta ? 'rounded-[16px] px-2.5 py-2' : 'rounded-[14px] px-[12px] py-[7px]'
+                            } cursor-pointer transition-shadow ${
                               isMine
                                 ? `pk-sent-bubble-glass text-[#000000] dark:text-[#F0F9FF] ${showBubbleTail ? 'rounded-tr-[3px]' : ''}`
                                 : `pk-received-bubble-glass text-[#000000] dark:text-[#F1F5F9] ${showBubbleTail ? 'rounded-tl-[3px]' : ''}`
@@ -7482,7 +8110,7 @@ export function ChatWorkspace() {
                         </span>
                       )}
                       {((isGroup && !isMine && !isStandaloneEmojiBubble) ||
-                        (!isMine && !isStandaloneEmojiBubble && msg.senderLanguage !== myTargetLang)) && (
+                        (!isMine && !isFramelessCardBubble && msg.senderLanguage !== myTargetLang)) && (
                         <div className="flex items-center justify-between gap-3 text-[11px] mb-1">
                           {isGroup && !isMine && (
                             <span className="font-bold text-[#0369a1] dark:text-[#38bdf8] truncate">
@@ -7498,13 +8126,22 @@ export function ChatWorkspace() {
                       )}
 
                       {msg.replyToText && (
-                        <div className="mb-1.5 px-2.5 py-1.5 rounded-xl bg-sky-950/[0.06] dark:bg-white/[0.08] border border-sky-200/70 dark:border-white/10 text-[12px] leading-snug">
-                          <p className="text-[10px] font-bold text-[#0284c7] dark:text-[#38bdf8] flex items-center gap-1 mb-0.5">
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            jumpToRepliedMessage(msg.replyToId);
+                          }}
+                          className="w-full text-left mb-1.5 px-2.5 py-1.5 rounded-xl bg-sky-950/[0.06] dark:bg-white/[0.08] hover:bg-sky-950/[0.1] dark:hover:bg-white/[0.12] border border-sky-300/50 dark:border-sky-400/20 text-[12px] leading-snug transition-colors"
+                        >
+                          <p className="text-[10.5px] font-bold text-[#0284c7] dark:text-[#38bdf8] flex items-center gap-1 mb-0.5 truncate">
                             <Reply className="w-3 h-3 shrink-0" />
-                            <span>Replied message</span>
+                            <span className="truncate">{resolvedReplySender}</span>
                           </p>
-                          <p className="opacity-85 line-clamp-2 break-words">{msg.replyToText}</p>
-                        </div>
+                          <p className="opacity-85 line-clamp-2 break-words text-[#0f172a] dark:text-sky-100/90">
+                            {msg.replyToText}
+                          </p>
+                        </button>
                       )}
 
                       {msg.forwardedFrom && (
@@ -7794,16 +8431,21 @@ export function ChatWorkspace() {
                       )}
 
                       {isVoiceBubbleWithIntegratedMeta && (
-                        <div>
+                        <SafeRenderBoundary
+                          label="Voice note"
+                          fallback={
+                            <div className="w-full min-w-[180px] max-w-[240px] px-2.5 py-2 rounded-xl bg-sky-50/80 dark:bg-sky-950/50 border border-sky-200/80 dark:border-sky-800/60 flex items-center justify-between gap-2 text-[11px] font-semibold text-[#0369A1] dark:text-sky-200">
+                              <span className="inline-flex items-center gap-1.5">
+                                <AudioLines className="w-3.5 h-3.5 shrink-0" />
+                                <span>00:00</span>
+                              </span>
+                              <span className="opacity-80">{formatMsgTime(msg.createdAt)}</span>
+                            </div>
+                          }
+                        >
                           <WhatsAppVoiceNoteBubble
-                            src={msg.mediaPreviewData!}
+                            src={typeof msg.mediaPreviewData === 'string' ? msg.mediaPreviewData : ''}
                             isMine={isMine}
-                            senderName={msg.senderName}
-                            senderAvatar={
-                              isMine
-                                ? profileMedia?.avatarDataUrl || userProfile?.avatarUrl
-                                : activePartner?.avatar
-                            }
                             targetLanguage={myTargetLang}
                             targetLanguageName={userProfile?.preferredLanguageName || 'Tamil / English'}
                             fallbackCaption={displayedText}
@@ -7816,7 +8458,7 @@ export function ChatWorkspace() {
                               </>
                             }
                           />
-                        </div>
+                        </SafeRenderBoundary>
                       )}
 
                       {(() => {
@@ -7877,6 +8519,106 @@ export function ChatWorkspace() {
                             </div>
                           );
                         }
+                        const sosEmergencyPayload = parseSosEmergencyChatMessage(rawOriginal);
+                        if (sosEmergencyPayload) {
+                          return (
+                            <div className="min-w-[235px] max-w-[320px] rounded-xl bg-rose-50/95 dark:bg-rose-950/70 border border-rose-300 dark:border-rose-700 p-3 space-y-2 text-[#000000] dark:text-white">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-extrabold uppercase tracking-wider text-rose-700 dark:text-rose-300 flex items-center gap-1">
+                                  <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                  <span>SOS EMERGENCY</span>
+                                </span>
+                                {sosEmergencyPayload.relayStep && (
+                                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-rose-600 text-white">
+                                    Relay #{sosEmergencyPayload.relayStep}
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-[13.5px] font-extrabold text-rose-800 dark:text-rose-100 leading-snug">
+                                {sosEmergencyPayload.urgentMessage || SOS_URGENT_PROTECTION_MESSAGE}
+                              </p>
+                              <div className="text-[11.5px] space-y-1 text-[#000000] dark:text-slate-100">
+                                <p>
+                                  <span className="font-semibold">From:</span> {sosEmergencyPayload.senderName}
+                                </p>
+                                <p className="font-mono">
+                                  <span className="font-sans font-semibold">Phone:</span>{' '}
+                                  {sosEmergencyPayload.senderPhone || 'Not provided'}
+                                </p>
+                                <p className="tabular-nums text-[11px] opacity-90">
+                                  <span className="font-semibold">Time:</span>{' '}
+                                  {formatSosTimestamp(sosEmergencyPayload.timestampIso)}
+                                </p>
+                                {sosEmergencyPayload.lat !== null && sosEmergencyPayload.lng !== null && (
+                                  <div className="space-y-1.5 pt-1">
+                                    <p className="font-mono text-[11px]">
+                                      GPS: {sosEmergencyPayload.lat.toFixed(5)}, {sosEmergencyPayload.lng.toFixed(5)}
+                                    </p>
+                                    <PkOsmMap
+                                      lat={sosEmergencyPayload.lat}
+                                      lng={sosEmergencyPayload.lng}
+                                      mode="sos"
+                                      heightClass="h-32"
+                                      interactive={false}
+                                    />
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex flex-wrap gap-2 pt-1">
+                                {sosEmergencyPayload.telHref && (
+                                  <a
+                                    href={sosEmergencyPayload.telHref}
+                                    onClick={() => {
+                                      if (!isMine) {
+                                        void acknowledgeSosEmergencyMessage({
+                                          alertId: sosEmergencyPayload.alertId,
+                                          senderUid: msg.senderId,
+                                          chatId: msg.chatId,
+                                          action: 'direct_call',
+                                        });
+                                      }
+                                    }}
+                                    className="flex-1 min-h-[44px] px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold inline-flex items-center justify-center gap-1.5 shadow-sm"
+                                  >
+                                    <PhoneCall className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Call {sosEmergencyPayload.senderPhone}</span>
+                                  </a>
+                                )}
+                                {sosEmergencyPayload.lat !== null && sosEmergencyPayload.lng !== null && (
+                                  <a
+                                    href={buildGoogleMapsUrl(
+                                      sosEmergencyPayload.lat,
+                                      sosEmergencyPayload.lng
+                                    )}
+                                    target="_blank"
+                                    rel="noopener noreferrer"
+                                    className="min-h-[44px] px-3 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center justify-center gap-1"
+                                  >
+                                    <MapPin className="w-3.5 h-3.5 shrink-0" />
+                                    <span>Open in Google Maps</span>
+                                    <ExternalLink className="w-3 h-3 shrink-0" />
+                                  </a>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        }
+                        const sosAckPayload = parseSosAcknowledgementChatMessage(rawOriginal);
+                        if (sosAckPayload) {
+                          return (
+                            <div className="rounded-xl bg-sky-50/95 dark:bg-sky-950/60 border border-[#7dd3fc] dark:border-sky-800 px-3 py-2 text-[12px] text-[#000000] dark:text-sky-100 space-y-0.5">
+                              <p className="font-bold text-[#0369a1] dark:text-sky-300">
+                                SOS Receipt Acknowledged
+                              </p>
+                              <p>
+                                <strong>{sosAckPayload.responderName}</strong> opened and confirmed your SOS alert.
+                              </p>
+                              <p className="text-[10.5px] opacity-80 tabular-nums">
+                                {formatSosTimestamp(sosAckPayload.timestampIso)}
+                              </p>
+                            </div>
+                          );
+                        }
                         const locPayload = parsePkLocationPayload(baseOriginal);
                         if (locPayload) {
                           const effectiveLiveExpiryMs =
@@ -7895,7 +8637,7 @@ export function ChatWorkspace() {
                             return null;
                           }
                           return (
-                            <div className="p-3 rounded-xl bg-[#0b141a] text-white border border-[#38bdf8]/60 space-y-2">
+                            <div className="min-w-[235px] max-w-[310px] p-3 rounded-xl bg-[#0b141a] text-white border border-[#38bdf8]/60 space-y-2">
                               <div className="flex items-center justify-between gap-2">
                                 <span className="text-xs font-bold flex items-center gap-1.5 text-[#38bdf8]">
                                   {locPayload.mode === 'live_8h' ? (
@@ -7905,8 +8647,8 @@ export function ChatWorkspace() {
                                   )}
                                   <span>
                                     {locPayload.mode === 'live_8h'
-                                      ? 'Live Location · Route Tracking (8h)'
-                                      : 'Current GPS Location Pin'}
+                                      ? 'Live Location (8h)'
+                                      : 'Shared GPS Location'}
                                   </span>
                                 </span>
                                 {locPayload.mode === 'live_8h' && effectiveLiveExpiryMs && (
@@ -7915,6 +8657,13 @@ export function ChatWorkspace() {
                                   </span>
                                 )}
                               </div>
+                              <PkOsmMap
+                                lat={locPayload.lat}
+                                lng={locPayload.lng}
+                                mode={locPayload.mode === 'live_8h' ? 'live' : 'pin'}
+                                heightClass="h-36"
+                                interactive={false}
+                              />
                               <p className="text-xs text-slate-200">{locPayload.label}</p>
                               <p className="text-[11px] font-mono text-[#8696a0] tabular-nums">
                                 Lat {locPayload.lat.toFixed(5)} · Lng {locPayload.lng.toFixed(5)}
@@ -7923,26 +8672,27 @@ export function ChatWorkspace() {
                                 <button
                                   type="button"
                                   onClick={() =>
-                                    setWazeModalState({
+                                    setLiveLocationModalState({
                                       open: true,
                                       initialLat: locPayload.lat,
                                       initialLng: locPayload.lng,
-                                      initialDestinationName: locPayload.label,
+                                      initialLabel: locPayload.label,
                                       initialMode: locPayload.mode,
                                     })
                                   }
-                                  className="px-3 py-1.5 rounded-lg bg-[#0084ff] hover:bg-blue-600 text-white text-[11px] font-bold inline-flex items-center gap-1.5"
+                                  className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1.5"
                                 >
                                   <Navigation className="w-3.5 h-3.5" />
-                                  <span>Open Route &amp; Turn-by-Turn</span>
+                                  <span>Live Map</span>
                                 </button>
                                 <a
-                                  href={`https://www.openstreetmap.org/?mlat=${locPayload.lat}&mlon=${locPayload.lng}#map=16/${locPayload.lat}/${locPayload.lng}`}
+                                  href={buildGoogleMapsUrl(locPayload.lat, locPayload.lng)}
                                   target="_blank"
-                                  rel="noreferrer"
-                                  className="px-2.5 py-1.5 rounded-lg bg-[#202c33] hover:bg-[#2a3942] text-sky-300 text-[11px] font-semibold"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#202c33] hover:bg-[#2a3942] border border-[#38bdf8]/40 text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1"
                                 >
-                                  View Map Pin
+                                  <span>Open in Google Maps</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
                                 </a>
                               </div>
                             </div>
@@ -8043,43 +8793,41 @@ export function ChatWorkspace() {
                           );
                         }
 
-                        const matchingAmbient =
-                          detectFullScreenEmojiEffect(displayedText) ||
-                          detectFullScreenEmojiEffect(baseOriginal);
-                        const isLarge3D = isLarge3DEmojiMessage(displayedText);
-                        const matchingSoundmoji = SOUNDMOJIS.find((sm) => displayedText.trim() === sm.emoji);
-                        if (isLarge3D) {
+                        if (smallEmojiBubbleInfo) {
+                          const matchingSoundmoji = SOUNDMOJIS.find((sm) => displayedText.trim() === sm.emoji);
                           return (
-                            <div className="py-0.5 flex items-center">
-                              <span
-                                onClick={() => {
-                                  if (matchingAmbient && matchingAmbient !== 'sunrise' && matchingAmbient !== 'night') {
-                                    launchFullScreenEffectOverlay(matchingAmbient, displayedText.trim());
-                                  } else if (matchingSoundmoji && msg.messageType === 'sticker') {
+                            <div className={`py-0.5 flex items-center ${isMine ? 'justify-end' : 'justify-start'}`}>
+                              <PkSettledEmojiBubble
+                                emojis={smallEmojiBubbleInfo.emojis}
+                                isMine={isMine}
+                                onReplay={() => {
+                                  launchMiniEmojiShower(
+                                    smallEmojiBubbleInfo.emojis,
+                                    isMine ? 'sender_top_down' : 'recipient_rise_then_fall'
+                                  );
+                                  if (matchingSoundmoji && msg.messageType === 'sticker') {
                                     playSoundmojiAudio(matchingSoundmoji.id);
                                   }
                                 }}
-                                className={`pk-emoji-glyph inline-block text-[54px] sm:text-[60px] leading-none select-none cursor-pointer transition-transform active:scale-95 ${
-                                  matchingAmbient && matchingAmbient !== 'sunrise' && matchingAmbient !== 'night'
-                                    ? 'animate-pk-3d-emoji'
-                                    : ''
-                                }`}
-                                title={
-                                  matchingAmbient && matchingAmbient !== 'sunrise' && matchingAmbient !== 'night'
-                                    ? 'Tap to replay 3D effect'
-                                    : undefined
-                                }
-                              >
-                                {displayedText.trim()}
-                              </span>
+                              />
                             </div>
                           );
                         }
                         if (isDefaultVoicePlaceholderText) {
                           return null;
                         }
-                        // All greetings (Christmas, New Year, Good Morning, Good Night, and all others)
-                        // render strictly as compact, normal short chat text message bubbles.
+                        if (detectedOccasionForBubble) {
+                          return (
+                            <div className={`flex items-center ${isMine ? 'justify-end' : 'justify-start'}`}>
+                              <PkOccasionStickerCard
+                                occasion={detectedOccasionForBubble}
+                                rawText={displayedText || baseOriginal}
+                                isMine={isMine}
+                                onReplay={() => launchOccasionOverlay(detectedOccasionForBubble)}
+                              />
+                            </div>
+                          );
+                        }
                         return (
                           <div className={isVoiceBubbleWithIntegratedMeta ? 'mt-1.5 pt-1 border-t border-sky-900/10 dark:border-white/10 space-y-1' : 'space-y-1'}>
                             <p className="text-[14.5px] leading-[1.42] whitespace-pre-wrap break-words">
@@ -8089,7 +8837,7 @@ export function ChatWorkspace() {
                         );
                       })()}
 
-                      {!isDeleted && !isStandaloneEmojiBubble && translatedObj && !pollPayload && (
+                      {!isDeleted && !isFramelessCardBubble && !isDefaultVoicePlaceholderText && translatedObj && !pollPayload && (
                         <div className="mt-2 pt-1.5 border-t border-black/10 dark:border-white/15 flex flex-wrap items-center justify-between gap-3 text-[11px]">
                           <button
                             type="button"
@@ -8133,14 +8881,14 @@ export function ChatWorkspace() {
                       {!isVoiceBubbleWithIntegratedMeta && (
                       <div
                         className={
-                          isStandaloneEmojiBubble
+                          isFramelessCardBubble
                             ? `mt-1 flex items-center ${isMine ? 'justify-end' : 'justify-start'}`
                             : 'mt-1 flex items-center justify-end gap-1 text-[11px] leading-none text-[#475569] dark:text-sky-200/80 tabular-nums'
                         }
                       >
                         <div
                           className={
-                            isStandaloneEmojiBubble
+                            isFramelessCardBubble
                               ? 'inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white/85 dark:bg-[#0B141A]/85 backdrop-blur-md text-[11px] leading-none text-[#475569] dark:text-[#CBD5E1] tabular-nums shadow-xs'
                               : 'inline-flex items-center gap-1'
                           }
@@ -8174,44 +8922,121 @@ export function ChatWorkspace() {
                       )}
                     </div>
 
-                    {/* Aggregated Emoji Reactions Pill Row (Synced via RTDB) */}
-                    {!isDeleted && Object.keys(groupedReactions).length > 0 && (
-                      <div className="mt-1 flex flex-wrap items-center gap-1">
-                        {Object.entries(groupedReactions).map(([emoji, count]) => (
-                          <button
-                            key={emoji}
-                            type="button"
-                            onClick={() => void handleToggleReaction(msg.messageId, emoji)}
-                            className="animate-pk-reaction-burst px-2 py-0.5 rounded-full bg-white/90 dark:bg-[#1E2C36] border border-sky-200/80 dark:border-sky-800/70 shadow-xs text-xs flex items-center gap-1 hover:scale-105 transition-transform"
-                          >
-                            <span>{emoji}</span>
-                            {count > 1 && (
-                              <span className="text-[10px] font-bold text-[#0284C7] dark:text-[#38BDF8] tabular-nums">
-                                {count}
-                              </span>
-                            )}
-                          </button>
-                        ))}
-                      </div>
-                    )}
-
-                    {/* Long-Press / Tap Floating Emoji Reaction Bar + Modern WhatsApp Action Menu */}
-                    {!isDeleted && longPressMsgId === msg.messageId && (
-                      <div className="mt-1.5 space-y-1.5 max-w-full">
-                        <div className="inline-flex items-center gap-1 px-2 py-1 rounded-full bg-white/95 dark:bg-[#1B2A34]/95 backdrop-blur-xl border border-sky-200/80 dark:border-sky-800/70 shadow-lg">
-                          {QUICK_REACTION_EMOJIS.map((emoji) => (
-                            <button
-                              key={emoji}
-                              type="button"
-                              onClick={() => void handleToggleReaction(msg.messageId, emoji)}
-                              className="w-9 h-9 rounded-full hover:bg-sky-100 dark:hover:bg-sky-900/50 text-[20px] flex items-center justify-center transition-transform hover:scale-125 active:scale-95"
-                              aria-label={`React with ${emoji}`}
-                            >
-                              {emoji}
-                            </button>
-                          ))}
+                    {/* WhatsApp-Style Reaction Badge Row Anchored Cleanly on Message */}
+                    {!isDeleted && Object.keys(groupedReactions).length > 0 && (() => {
+                      const safeUidKey = (userProfile?.uid || '').replace(/[.#$/[\]\s]/g, '_');
+                      const mySelectedEmoji = msgMeta?.reactions?.[safeUidKey];
+                      return (
+                        <div
+                          className={`-mt-2 relative z-10 flex flex-wrap items-center gap-1 ${
+                            isMine ? 'justify-end pr-2' : 'justify-start pl-2'
+                          }`}
+                        >
+                          {Object.entries(groupedReactions).map(([emoji, count]) => {
+                            const isMineReaction = mySelectedEmoji === emoji;
+                            return (
+                              <button
+                                key={emoji}
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  void handleToggleReaction(msg.messageId, emoji);
+                                }}
+                                title={isMineReaction ? 'Tap to remove reaction' : `React with ${emoji}`}
+                                className={`animate-pk-reaction-burst px-2 py-0.5 rounded-full backdrop-blur-md border shadow-sm text-[13px] leading-none flex items-center gap-1 hover:scale-110 active:scale-95 transition-transform ${
+                                  isMineReaction
+                                    ? 'bg-sky-50/95 dark:bg-sky-900/90 border-[#0284C7] dark:border-[#38BDF8]'
+                                    : 'bg-white/95 dark:bg-[#1E2C36]/95 border-sky-200/80 dark:border-sky-800/70'
+                                }`}
+                              >
+                                <span className="pk-emoji-glyph">{emoji}</span>
+                                {count > 1 && (
+                                  <span className="text-[10px] font-bold text-[#0284C7] dark:text-[#38BDF8] tabular-nums">
+                                    {count}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
                         </div>
-                        <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border border-[#7dd3fc]/75 dark:border-slate-700 shadow-lg text-[12px] font-semibold text-slate-800 dark:text-slate-100">
+                      );
+                    })()}
+
+                    {/* WhatsApp-Style Long-Press Floating Emoji Reaction Bar (+ Preferred Emoji Picker) & Action Menu */}
+                    {!isDeleted && longPressMsgId === msg.messageId && (() => {
+                      const safeUidKey = (userProfile?.uid || '').replace(/[.#$/[\]\s]/g, '_');
+                      const mySelectedEmoji =
+                        msgMeta?.reactions && typeof msgMeta.reactions === 'object'
+                          ? msgMeta.reactions[safeUidKey]
+                          : undefined;
+                      const isExpandedPicker = expandedReactionPickerMsgId === msg.messageId;
+                      return (
+                        <div
+                          onClick={(ev) => ev.stopPropagation()}
+                          className="mt-1.5 space-y-1.5 max-w-[calc(100vw-2rem)] relative z-20"
+                        >
+                          <div className="inline-flex flex-wrap items-center gap-0.5 px-1.5 sm:px-2 py-1 rounded-2xl sm:rounded-full max-w-[calc(100vw-2rem)] bg-white/95 dark:bg-[#1B2A34]/95 backdrop-blur-xl border border-sky-200/90 dark:border-sky-700/80 shadow-lg">
+                            {QUICK_REACTION_EMOJIS.map((emoji) => {
+                              const isSelected = mySelectedEmoji === emoji;
+                              return (
+                                <button
+                                  key={emoji}
+                                  type="button"
+                                  onClick={() => void handleToggleReaction(msg.messageId, emoji)}
+                                  className={`w-8 h-8 sm:w-9 sm:h-9 rounded-full text-[18px] sm:text-[20px] flex items-center justify-center transition-transform hover:scale-125 active:scale-95 ${
+                                    isSelected
+                                      ? 'bg-sky-100 dark:bg-sky-800/70 ring-1 ring-[#0284C7]'
+                                      : 'hover:bg-sky-50 dark:hover:bg-sky-900/50'
+                                  }`}
+                                  aria-label={`React with ${emoji}`}
+                                >
+                                  <span className="pk-emoji-glyph">{emoji}</span>
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedReactionPickerMsgId((prev) =>
+                                  prev === msg.messageId ? null : msg.messageId
+                                )
+                              }
+                              aria-label="Pick more reaction emojis"
+                              title="More emojis"
+                              className={`w-8 h-8 ml-0.5 rounded-full flex items-center justify-center transition-colors ${
+                                isExpandedPicker
+                                  ? 'bg-[#0284C7] text-white'
+                                  : 'bg-sky-100/80 dark:bg-white/10 text-[#0369A1] dark:text-sky-200 hover:bg-sky-200/80'
+                              }`}
+                            >
+                              <Plus className={`w-4 h-4 transition-transform ${isExpandedPicker ? 'rotate-45' : ''}`} />
+                            </button>
+                          </div>
+
+                          {isExpandedPicker && (
+                            <div className="p-2 rounded-2xl bg-white/95 dark:bg-[#152431]/95 backdrop-blur-xl border border-sky-200/90 dark:border-sky-700/80 shadow-xl grid grid-cols-5 sm:grid-cols-6 gap-1 max-w-[min(264px,calc(100vw-2rem))]">
+                              {EXTENDED_REACTION_EMOJIS.map((emoji) => {
+                                const isSelected = mySelectedEmoji === emoji;
+                                return (
+                                  <button
+                                    key={emoji}
+                                    type="button"
+                                    onClick={() => void handleToggleReaction(msg.messageId, emoji)}
+                                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl text-[18px] sm:text-[20px] flex items-center justify-center transition-transform hover:scale-120 active:scale-95 ${
+                                      isSelected
+                                        ? 'bg-sky-100 dark:bg-sky-800/70 ring-1 ring-[#0284C7]'
+                                        : 'hover:bg-sky-50 dark:hover:bg-white/10'
+                                    }`}
+                                    aria-label={`React with ${emoji}`}
+                                  >
+                                    <span className="pk-emoji-glyph">{emoji}</span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          )}
+
+                          <div className="flex flex-wrap items-center gap-1 px-2 py-1.5 rounded-2xl bg-white/95 dark:bg-slate-900/95 backdrop-blur-xl border border-[#7dd3fc]/75 dark:border-slate-700 shadow-lg text-[12px] font-semibold text-slate-800 dark:text-slate-100">
                           <button
                             type="button"
                             onClick={() => {
@@ -8306,7 +9131,10 @@ export function ChatWorkspace() {
                           </button>
                           <button
                             type="button"
-                            onClick={() => setLongPressMsgId(null)}
+                            onClick={() => {
+                              setLongPressMsgId(null);
+                              setExpandedReactionPickerMsgId(null);
+                            }}
                             aria-label="Close message actions"
                             className="w-9 h-9 rounded-xl flex items-center justify-center text-slate-500 hover:bg-slate-100 dark:hover:bg-white/10 hover:text-slate-800 dark:hover:text-white transition-colors"
                           >
@@ -8314,7 +9142,8 @@ export function ChatWorkspace() {
                           </button>
                         </div>
                       </div>
-                    )}
+                      );
+                    })()}
                     </div>
                   </React.Fragment>
                 );
@@ -8362,21 +9191,24 @@ export function ChatWorkspace() {
             </div>
           )}
 
-          {/* Active Hold-to-Record Bar (Slide Left to Cancel | Slide Up to Lock) */}
+          {/* Active Hold-to-Record Bar (Live ECG Waveform | Slide Left to Cancel | Slide Up to Lock) */}
           {recording && !recordLocked && (
             <div className="max-w-4xl mx-auto mb-2 px-3 py-2 rounded-full bg-white/95 dark:bg-[#202C33]/95 border border-sky-200/80 dark:border-white/10 shadow-sm flex items-center justify-between gap-2.5 text-xs">
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
                 <span className="inline-flex items-center justify-center w-8 h-8 rounded-full bg-red-50 dark:bg-red-950/50 text-[#EA0038] animate-pulse shrink-0">
                   <Mic className="w-4 h-4" />
                 </span>
-                <span className="font-mono font-bold tabular-nums text-[15px] text-[#111B21] dark:text-[#E9EDEF]">
+                <span className="font-mono font-bold tabular-nums text-[14px] text-[#111B21] dark:text-[#E9EDEF] shrink-0">
                   {Math.floor(recordElapsedSec / 60)}:{String(recordElapsedSec % 60).padStart(2, '0')}
                 </span>
+                <div className="flex-1 min-w-[72px] max-w-[160px]">
+                  <PkEcgWaveform variant="recording" active compact />
+                </div>
                 <span
-                  className="text-xs text-[#667781] dark:text-[#8696A0] truncate transition-transform"
+                  className="hidden sm:inline text-xs text-[#667781] dark:text-[#8696A0] truncate transition-transform"
                   style={{ transform: `translateX(${Math.max(-60, micDragOffsetX)}px)` }}
                 >
-                  &lt; Slide to cancel · ↑ Slide up to lock
+                  &lt; Slide to cancel · ↑ Lock
                 </span>
               </div>
               <button
@@ -8391,7 +9223,7 @@ export function ChatWorkspace() {
             </div>
           )}
 
-          {/* Full WhatsApp Locked Hands-Free Voice Recorder (Timer + Live Waveform + Delete + Pause/Resume + Send) */}
+          {/* Full Locked Hands-Free Voice Recorder (Timer + Live ECG Heartbeat Waveform + Delete + Pause/Resume + Send) */}
           {recording && recordLocked && (
             <div className="max-w-4xl mx-auto p-3 rounded-3xl bg-white/95 dark:bg-[#202C33]/95 border border-sky-200/80 dark:border-sky-400/20 shadow-md space-y-3">
               <div className="flex items-center gap-3">
@@ -8403,23 +9235,12 @@ export function ChatWorkspace() {
                 <span className="font-mono font-bold tabular-nums text-[15px] text-[#111B21] dark:text-[#E9EDEF] shrink-0">
                   {Math.floor(recordElapsedSec / 60)}:{String(recordElapsedSec % 60).padStart(2, '0')}
                 </span>
-                <div className="flex-1 flex items-center justify-center gap-[3px] h-7 overflow-hidden" aria-hidden="true">
-                  {[12, 22, 16, 26, 18, 24, 14, 28, 20, 15, 25, 19, 27, 16, 22, 13, 24, 17].map(
-                    (h, idx) => (
-                      <span
-                        key={idx}
-                        className={`w-[3px] rounded-full transition-all ${
-                          recordingPaused
-                            ? 'bg-slate-300 dark:bg-slate-600'
-                            : 'bg-[#0EA5E9] dark:bg-[#38BDF8] animate-pulse'
-                        }`}
-                        style={{
-                          height: `${recordingPaused ? Math.max(6, Math.round(h * 0.45)) : h}px`,
-                          animationDelay: `${(idx % 6) * 110}ms`,
-                        }}
-                      />
-                    )
-                  )}
+                <div className="flex-1 min-w-0">
+                  <PkEcgWaveform
+                    variant="recording"
+                    active={!recordingPaused}
+                    paused={recordingPaused}
+                  />
                 </div>
                 <span className="text-[11px] font-semibold text-[#0284C7] dark:text-[#38BDF8] shrink-0">
                   {recordingPaused ? 'Paused' : 'Hands-free'}
@@ -8465,9 +9286,40 @@ export function ChatWorkspace() {
               <audio
                 ref={voicePreviewAudioRef}
                 src={pendingVoiceNote.url}
-                onEnded={() => setVoicePreviewPlaying(false)}
-                onPause={() => setVoicePreviewPlaying(false)}
-                onPlay={() => setVoicePreviewPlaying(true)}
+                onTimeUpdate={(e) => {
+                  const el = e.currentTarget;
+                  const totalDur =
+                    readAudioElementFiniteDuration(el) || Math.max(0.5, pendingVoiceNote.durationSec || 0);
+                  if (totalDur > 0) {
+                    setVoicePreviewProgress(Math.max(0, Math.min(1, el.currentTime / totalDur)));
+                  }
+                }}
+                onEnded={(e) => {
+                  const el = e.currentTarget;
+                  setVoicePreviewProgress(1);
+                  setVoicePreviewPlaying(false);
+                  endVoiceNotePlayback('pk_voice_preview');
+                  window.setTimeout(() => {
+                    if (voicePreviewAudioRef.current === el && el.paused) {
+                      try {
+                        el.currentTime = 0;
+                      } catch {
+                        // ignore
+                      }
+                      setVoicePreviewProgress(0);
+                    }
+                  }, 240);
+                }}
+                onPause={(e) => {
+                  if (!e.currentTarget.ended) {
+                    endVoiceNotePlayback('pk_voice_preview');
+                    setVoicePreviewPlaying(false);
+                  }
+                }}
+                onPlay={() => {
+                  beginVoiceNotePlayback('pk_voice_preview');
+                  setVoicePreviewPlaying(true);
+                }}
                 className="hidden"
               />
               <div className="flex items-center gap-2 min-w-0 flex-1">
@@ -8501,29 +9353,14 @@ export function ChatWorkspace() {
                       {String(pendingVoiceNote.durationSec % 60).padStart(2, '0')}
                     </span>
                   </div>
-                  <div className="flex items-center justify-between gap-1 h-6" aria-hidden="true">
-                    {Array.from({ length: 18 }).map((_, idx) => (
-                      <span
-                        key={idx}
-                        className={`w-[3px] rounded-full transition-all ${
-                          voicePreviewPlaying ? 'bg-[#0EA5E9]' : 'bg-[#38BDF8]/80'
-                        }`}
-                        style={{
-                          height: `${
-                            voicePreviewPlaying
-                              ? idx % 2 === 0
-                                ? 22
-                                : 10
-                              : idx % 3 === 0
-                              ? 20
-                              : idx % 2 === 0
-                              ? 14
-                              : 8
-                          }px`,
-                        }}
-                      />
-                    ))}
-                  </div>
+                  <PkEcgWaveform
+                    variant="playback"
+                    progressRatio={voicePreviewProgress}
+                    active={voicePreviewPlaying}
+                    seed={pendingVoiceNote.url}
+                    compact
+                    isMine
+                  />
                 </div>
               </div>
 
@@ -8561,21 +9398,33 @@ export function ChatWorkspace() {
           )}
 
           {replyTarget && (
-            <div className="max-w-4xl mx-auto mb-2 px-3 py-2 rounded-2xl bg-white/90 dark:bg-[#202C33]/95 backdrop-blur-md border border-sky-200/80 dark:border-white/10 flex items-center justify-between gap-2.5 shadow-xs">
+            <div className="max-w-4xl mx-auto mb-2 px-3 py-2 rounded-2xl bg-white/92 dark:bg-[#152431]/95 backdrop-blur-md border border-sky-300/70 dark:border-sky-500/30 flex items-center justify-between gap-2.5 shadow-sm">
               <div className="min-w-0 flex-1">
                 <p className="text-[11px] font-bold text-[#0284c7] dark:text-[#38bdf8] flex items-center gap-1 leading-tight">
-                  <Reply className="w-3 h-3 shrink-0" />
-                  <span className="truncate">Replying to {replyTarget.senderName || 'Message'}</span>
+                  <Reply className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">
+                    Replying to{' '}
+                    {replyTarget.senderId === userProfile?.uid
+                      ? 'You'
+                      : replyTarget.senderName || 'Message'}
+                  </span>
                 </p>
-                <p className="text-[12px] text-slate-600 dark:text-slate-300 truncate mt-0.5">
-                  {replyTarget.originalText || (replyTarget.messageType === 'voice' ? 'Voice message' : 'Media message')}
+                <p className="text-[12px] text-[#000000]/80 dark:text-sky-100/90 truncate mt-0.5">
+                  {replyTarget.messageType === 'voice'
+                    ? `🎙️ ${formatVoiceSeconds(VOICE_DURATION_CACHE.get(replyTarget.mediaPreviewData || '') || 0)}`
+                    : replyTarget.originalText ||
+                      (replyTarget.messageType === 'image'
+                        ? 'Photo'
+                        : replyTarget.messageType === 'video'
+                          ? 'Video'
+                          : 'Media message')}
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setReplyTarget(null)}
                 aria-label="Cancel reply"
-                className="w-9 h-9 rounded-full flex items-center justify-center text-slate-500 hover:bg-sky-50 dark:hover:bg-white/10 shrink-0 transition-colors"
+                className="min-w-[44px] min-h-[44px] -mr-1 rounded-full flex items-center justify-center text-[#0284c7] dark:text-[#38bdf8] hover:bg-sky-50 dark:hover:bg-white/10 shrink-0 transition-colors"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -8826,7 +9675,7 @@ export function ChatWorkspace() {
                 type="button"
                 onClick={() => {
                   setShowAttachMenu(false);
-                  void sendLocationToChat('current');
+                  setLiveLocationModalState({ open: true, initialMode: 'live_8h' });
                 }}
                 className="flex flex-col items-center gap-1.5 group"
               >
@@ -10292,13 +11141,13 @@ export function ChatWorkspace() {
       {scheduleModalNode}
       {tajTributeModalNode}
 
-      <WazeNavigationModal
-        open={wazeModalState.open}
-        onClose={() => setWazeModalState({ open: false })}
-        initialLat={wazeModalState.initialLat}
-        initialLng={wazeModalState.initialLng}
-        initialDestinationName={wazeModalState.initialDestinationName}
-        initialMode={wazeModalState.initialMode}
+      <PkLiveLocationModal
+        open={liveLocationModalState.open}
+        onClose={() => setLiveLocationModalState({ open: false })}
+        initialLat={liveLocationModalState.initialLat}
+        initialLng={liveLocationModalState.initialLng}
+        initialLabel={liveLocationModalState.initialLabel}
+        initialMode={liveLocationModalState.initialMode}
         chatId={currentChatId || undefined}
         sharedWith={
           (

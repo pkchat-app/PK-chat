@@ -312,107 +312,308 @@ export function markOfficialIdsRead(uid: string | undefined, ids: string[]): str
   return merged;
 }
 
+export const OFFICIAL_OWNER_NAME = 'PRASANTH KERANSIYA';
+export const OFFICIAL_OWNER_SIGN_OFF = `— ${OFFICIAL_OWNER_NAME}`;
+
+interface CountryIndependenceEntry {
+  countryCode: string;
+  countryName: string;
+  month: number;
+  day: number;
+  timeZone: string;
+  occasionName?: string;
+}
+
+export const COUNTRY_INDEPENDENCE_DAYS: readonly CountryIndependenceEntry[] = [
+  { countryCode: 'LK', countryName: 'Sri Lanka', month: 2, day: 4, timeZone: 'Asia/Colombo' },
+  { countryCode: 'IN', countryName: 'India', month: 8, day: 15, timeZone: 'Asia/Kolkata' },
+  { countryCode: 'US', countryName: 'United States', month: 7, day: 4, timeZone: 'America/New_York' },
+  { countryCode: 'CA', countryName: 'Canada', month: 7, day: 1, timeZone: 'America/Toronto', occasionName: 'Canada Day' },
+  { countryCode: 'AU', countryName: 'Australia', month: 1, day: 26, timeZone: 'Australia/Sydney', occasionName: 'Australia Day' },
+  { countryCode: 'NZ', countryName: 'New Zealand', month: 2, day: 6, timeZone: 'Pacific/Auckland', occasionName: 'Waitangi Day' },
+  { countryCode: 'SG', countryName: 'Singapore', month: 8, day: 9, timeZone: 'Asia/Singapore', occasionName: 'National Day' },
+  { countryCode: 'MY', countryName: 'Malaysia', month: 8, day: 31, timeZone: 'Asia/Kuala_Lumpur' },
+  { countryCode: 'AE', countryName: 'United Arab Emirates', month: 12, day: 2, timeZone: 'Asia/Dubai', occasionName: 'National Day' },
+  { countryCode: 'SA', countryName: 'Saudi Arabia', month: 9, day: 23, timeZone: 'Asia/Riyadh', occasionName: 'National Day' },
+  { countryCode: 'QA', countryName: 'Qatar', month: 12, day: 18, timeZone: 'Asia/Qatar', occasionName: 'National Day' },
+  { countryCode: 'KW', countryName: 'Kuwait', month: 2, day: 25, timeZone: 'Asia/Kuwait', occasionName: 'National Day' },
+  { countryCode: 'OM', countryName: 'Oman', month: 11, day: 18, timeZone: 'Asia/Muscat', occasionName: 'National Day' },
+  { countryCode: 'BH', countryName: 'Bahrain', month: 12, day: 16, timeZone: 'Asia/Bahrain', occasionName: 'National Day' },
+  { countryCode: 'PK', countryName: 'Pakistan', month: 8, day: 14, timeZone: 'Asia/Karachi' },
+  { countryCode: 'BD', countryName: 'Bangladesh', month: 3, day: 26, timeZone: 'Asia/Dhaka' },
+  { countryCode: 'MV', countryName: 'Maldives', month: 7, day: 26, timeZone: 'Indian/Maldives' },
+  { countryCode: 'NP', countryName: 'Nepal', month: 9, day: 20, timeZone: 'Asia/Kathmandu', occasionName: 'Constitution & National Day' },
+  { countryCode: 'PH', countryName: 'Philippines', month: 6, day: 12, timeZone: 'Asia/Manila' },
+  { countryCode: 'ID', countryName: 'Indonesia', month: 8, day: 17, timeZone: 'Asia/Jakarta' },
+  { countryCode: 'VN', countryName: 'Vietnam', month: 9, day: 2, timeZone: 'Asia/Ho_Chi_Minh' },
+  { countryCode: 'KR', countryName: 'South Korea', month: 8, day: 15, timeZone: 'Asia/Seoul', occasionName: 'Liberation Day' },
+  { countryCode: 'JP', countryName: 'Japan', month: 2, day: 11, timeZone: 'Asia/Tokyo', occasionName: 'National Foundation Day' },
+  { countryCode: 'CN', countryName: 'China', month: 10, day: 1, timeZone: 'Asia/Shanghai', occasionName: 'National Day' },
+  { countryCode: 'FR', countryName: 'France', month: 7, day: 14, timeZone: 'Europe/Paris', occasionName: 'Bastille Day' },
+  { countryCode: 'DE', countryName: 'Germany', month: 10, day: 3, timeZone: 'Europe/Berlin', occasionName: 'German Unity Day' },
+  { countryCode: 'IT', countryName: 'Italy', month: 6, day: 2, timeZone: 'Europe/Rome', occasionName: 'Republic Day' },
+  { countryCode: 'ES', countryName: 'Spain', month: 10, day: 12, timeZone: 'Europe/Madrid', occasionName: 'National Day' },
+  { countryCode: 'CH', countryName: 'Switzerland', month: 8, day: 1, timeZone: 'Europe/Zurich', occasionName: 'Swiss National Day' },
+  { countryCode: 'NO', countryName: 'Norway', month: 5, day: 17, timeZone: 'Europe/Oslo', occasionName: 'Constitution Day' },
+  { countryCode: 'SE', countryName: 'Sweden', month: 6, day: 6, timeZone: 'Europe/Stockholm', occasionName: 'National Day' },
+  { countryCode: 'IE', countryName: 'Ireland', month: 3, day: 17, timeZone: 'Europe/Dublin', occasionName: 'National Day' },
+  { countryCode: 'PL', countryName: 'Poland', month: 11, day: 11, timeZone: 'Europe/Warsaw' },
+  { countryCode: 'UA', countryName: 'Ukraine', month: 8, day: 24, timeZone: 'Europe/Kyiv' },
+  { countryCode: 'GR', countryName: 'Greece', month: 3, day: 25, timeZone: 'Europe/Athens' },
+  { countryCode: 'TR', countryName: 'Turkey', month: 10, day: 29, timeZone: 'Europe/Istanbul', occasionName: 'Republic Day' },
+  { countryCode: 'EG', countryName: 'Egypt', month: 7, day: 23, timeZone: 'Africa/Cairo', occasionName: 'National Day' },
+  { countryCode: 'ZA', countryName: 'South Africa', month: 4, day: 27, timeZone: 'Africa/Johannesburg', occasionName: 'Freedom Day' },
+  { countryCode: 'NG', countryName: 'Nigeria', month: 10, day: 1, timeZone: 'Africa/Lagos' },
+  { countryCode: 'KE', countryName: 'Kenya', month: 12, day: 12, timeZone: 'Africa/Nairobi', occasionName: 'Jamhuri Independence Day' },
+  { countryCode: 'GH', countryName: 'Ghana', month: 3, day: 6, timeZone: 'Africa/Accra' },
+  { countryCode: 'BR', countryName: 'Brazil', month: 9, day: 7, timeZone: 'America/Sao_Paulo' },
+  { countryCode: 'MX', countryName: 'Mexico', month: 9, day: 16, timeZone: 'America/Mexico_City' },
+  { countryCode: 'AR', countryName: 'Argentina', month: 7, day: 9, timeZone: 'America/Argentina/Buenos_Aires' },
+  { countryCode: 'CO', countryName: 'Colombia', month: 7, day: 20, timeZone: 'America/Bogota' },
+  { countryCode: 'PE', countryName: 'Peru', month: 7, day: 28, timeZone: 'America/Lima' },
+  { countryCode: 'CL', countryName: 'Chile', month: 9, day: 18, timeZone: 'America/Santiago' },
+  { countryCode: 'JM', countryName: 'Jamaica', month: 8, day: 6, timeZone: 'America/Jamaica' },
+  { countryCode: 'TT', countryName: 'Trinidad and Tobago', month: 8, day: 31, timeZone: 'America/Port_of_Spain' },
+  { countryCode: 'FJ', countryName: 'Fiji', month: 10, day: 10, timeZone: 'Pacific/Fiji' },
+  { countryCode: 'MM', countryName: 'Myanmar', month: 1, day: 4, timeZone: 'Asia/Yangon' },
+  { countryCode: 'TH', countryName: 'Thailand', month: 12, day: 5, timeZone: 'Asia/Bangkok', occasionName: 'National Day' },
+  { countryCode: 'KH', countryName: 'Cambodia', month: 11, day: 9, timeZone: 'Asia/Phnom_Penh' },
+  { countryCode: 'JO', countryName: 'Jordan', month: 5, day: 25, timeZone: 'Asia/Amman' },
+  { countryCode: 'LB', countryName: 'Lebanon', month: 11, day: 22, timeZone: 'Asia/Beirut' },
+  { countryCode: 'MA', countryName: 'Morocco', month: 11, day: 18, timeZone: 'Africa/Casablanca' },
+  { countryCode: 'DZ', countryName: 'Algeria', month: 7, day: 5, timeZone: 'Africa/Algiers' },
+  { countryCode: 'TN', countryName: 'Tunisia', month: 3, day: 20, timeZone: 'Africa/Tunis' },
+  { countryCode: 'ET', countryName: 'Ethiopia', month: 5, day: 28, timeZone: 'Africa/Addis_Ababa', occasionName: 'National Day' },
+  { countryCode: 'TZ', countryName: 'Tanzania', month: 12, day: 9, timeZone: 'Africa/Dar_es_Salaam' },
+  { countryCode: 'UG', countryName: 'Uganda', month: 10, day: 9, timeZone: 'Africa/Kampala' },
+  { countryCode: 'ZM', countryName: 'Zambia', month: 10, day: 24, timeZone: 'Africa/Lusaka' },
+  { countryCode: 'ZW', countryName: 'Zimbabwe', month: 4, day: 18, timeZone: 'Africa/Harare' },
+  { countryCode: 'RW', countryName: 'Rwanda', month: 7, day: 1, timeZone: 'Africa/Kigali' },
+  { countryCode: 'SN', countryName: 'Senegal', month: 4, day: 4, timeZone: 'Africa/Dakar' },
+  { countryCode: 'FI', countryName: 'Finland', month: 12, day: 6, timeZone: 'Europe/Helsinki' },
+  { countryCode: 'AT', countryName: 'Austria', month: 10, day: 26, timeZone: 'Europe/Vienna', occasionName: 'National Day' },
+  { countryCode: 'BE', countryName: 'Belgium', month: 7, day: 21, timeZone: 'Europe/Brussels', occasionName: 'National Day' },
+  { countryCode: 'PT', countryName: 'Portugal', month: 6, day: 10, timeZone: 'Europe/Lisbon', occasionName: 'Portugal Day' },
+  { countryCode: 'RO', countryName: 'Romania', month: 12, day: 1, timeZone: 'Europe/Bucharest', occasionName: 'National Day' },
+  { countryCode: 'CZ', countryName: 'Czech Republic', month: 10, day: 28, timeZone: 'Europe/Prague' },
+  { countryCode: 'HR', countryName: 'Croatia', month: 5, day: 30, timeZone: 'Europe/Zagreb', occasionName: 'Statehood Day' },
+  { countryCode: 'IS', countryName: 'Iceland', month: 6, day: 17, timeZone: 'Atlantic/Reykjavik', occasionName: 'National Day' },
+  { countryCode: 'MT', countryName: 'Malta', month: 9, day: 21, timeZone: 'Europe/Malta' },
+  { countryCode: 'CY', countryName: 'Cyprus', month: 10, day: 1, timeZone: 'Asia/Nicosia' },
+  { countryCode: 'IL', countryName: 'Israel', month: 5, day: 14, timeZone: 'Asia/Jerusalem' },
+  { countryCode: 'AZ', countryName: 'Azerbaijan', month: 5, day: 28, timeZone: 'Asia/Baku' },
+  { countryCode: 'KZ', countryName: 'Kazakhstan', month: 12, day: 16, timeZone: 'Asia/Almaty' },
+  { countryCode: 'UZ', countryName: 'Uzbekistan', month: 9, day: 1, timeZone: 'Asia/Tashkent' },
+  { countryCode: 'GE', countryName: 'Georgia', month: 5, day: 26, timeZone: 'Asia/Tbilisi' },
+];
+
+export function resolveLocalDatePartsForTimeZone(
+  now: Date,
+  timeZone?: string
+): { year: number; month: number; day: number; mmdd: string; localDateObj: Date } {
+  if (timeZone) {
+    try {
+      const formatter = new Intl.DateTimeFormat('en-CA', {
+        timeZone,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const parts = formatter.formatToParts(now);
+      const getNum = (type: string) => Number(parts.find((p) => p.type === type)?.value || '0');
+      const year = getNum('year');
+      const month = getNum('month');
+      const day = getNum('day');
+      const hour = getNum('hour');
+      const minute = getNum('minute');
+      if (year > 2000 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        return {
+          year,
+          month,
+          day,
+          mmdd: `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+          localDateObj: new Date(year, month - 1, day, hour, minute),
+        };
+      }
+    } catch {
+      // Fallback to device local clock below
+    }
+  }
+  const year = now.getFullYear();
+  const month = now.getMonth() + 1;
+  const day = now.getDate();
+  return {
+    year,
+    month,
+    day,
+    mmdd: `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+    localDateObj: now,
+  };
+}
+
+function findCountryIndependenceEntry(params: {
+  countryCode?: string | null;
+  countryName?: string | null;
+}): CountryIndependenceEntry | null {
+  const code = (params.countryCode || '').trim().toUpperCase();
+  const name = (params.countryName || '').trim().toLowerCase();
+  if (code) {
+    const byCode = COUNTRY_INDEPENDENCE_DAYS.find((c) => c.countryCode === code);
+    if (byCode) return byCode;
+  }
+  if (name) {
+    const byName = COUNTRY_INDEPENDENCE_DAYS.find(
+      (c) =>
+        c.countryName.toLowerCase() === name ||
+        name.includes(c.countryName.toLowerCase()) ||
+        c.countryName.toLowerCase().includes(name)
+    );
+    if (byName) return byName;
+  }
+  return null;
+}
+
+function formatOwnerBody(bodyWithoutSignOff: string): string {
+  const cleaned = bodyWithoutSignOff
+    .replace(/\s*—\s*(?:Prashan?th|Prasanth|PRASANTH)\s+(?:Keransiya|keransiya|KERANSIYA)(?:\s+Family)?\s*$/i, '')
+    .trim();
+  return `${cleaned} ${OFFICIAL_OWNER_SIGN_OFF}`;
+}
+
 export function buildOfficialInboxGreetings(params: {
   fullName?: string;
   dob?: string;
+  gpsCountryCode?: string | null;
+  gpsCountryName?: string | null;
+  profileCountryCode?: string | null;
+  profileCountryName?: string | null;
   now?: Date;
 }): OfficialGreetingMessage[] {
   const now = params.now || new Date();
-  const month = now.getMonth() + 1;
-  const day = now.getDate();
-  const mmdd = `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  const isBirthday = Boolean(params.dob && params.dob.length >= 10 && params.dob.slice(5, 10) === mmdd);
-  const isChristmas = month === 12 && day >= 24 && day <= 26;
-  const isNewYear = (month === 12 && day === 31) || (month === 1 && day <= 2);
-  const nameSuffix = params.fullName ? `, ${params.fullName}` : '';
+  const cleanUserName = (params.fullName || '').trim();
+  const familyGreeting = cleanUserName ? `Dear ${cleanUserName} and family` : 'Dear friend and family';
 
-  const yearStamp = `${now.getFullYear()}`;
+  // Prefer GPS-detected country when location permission is granted; safely fall back to profile region
+  const gpsCountryEntry = findCountryIndependenceEntry({
+    countryCode: params.gpsCountryCode,
+    countryName: params.gpsCountryName,
+  });
+  const profileCountryEntry = findCountryIndependenceEntry({
+    countryCode: params.profileCountryCode,
+    countryName: params.profileCountryName,
+  });
+  const activeCountryEntry = gpsCountryEntry || profileCountryEntry;
+  const localParts = resolveLocalDatePartsForTimeZone(now, activeCountryEntry?.timeZone);
+
+  const yearStamp = `${localParts.year}`;
+  const mmdd = localParts.mmdd;
+  const normalizedDob = (params.dob || '').trim();
+  const isBirthday = Boolean(
+    /^\d{4}-\d{2}-\d{2}$/.test(normalizedDob) && normalizedDob.slice(5, 10) === mmdd
+  );
+
   const items: OfficialGreetingMessage[] = [];
 
+  // 1) Exact Date of Birth Birthday Wish (triggers on saved DOB in local time, even if entered wrong so user notices and can edit in Settings)
   if (isBirthday) {
     items.push({
       id: `greeting_birthday_${yearStamp}_${mmdd}`,
       occasion: 'birthday',
       badge: '🎂 Happy Birthday',
-      emoji: '🥳🎂',
-      title: `Happy Birthday${nameSuffix}!`,
-      founderName: 'Prashanth Keransiya',
-      body: `Warm birthday wishes! May God's abundant blessings bring you and your family lasting happiness, good health, and peace throughout the year ahead. — Prashanth Keransiya Family`,
+      emoji: '🎂✨',
+      title: cleanUserName ? `Happy Birthday, ${cleanUserName}!` : 'Happy Birthday!',
+      body: formatOwnerBody(
+        `${familyGreeting}, wishing you a truly joyful birthday! May the year ahead fill your home with good health, laughter, comfort, and every heartfelt blessing.`
+      ),
       activeToday: true,
     });
   }
 
+  // 2) GPS Country & Local-Time Independence Day Wish (sent ONLY on that country's Independence Day in that country's local time)
+  if (
+    activeCountryEntry &&
+    localParts.month === activeCountryEntry.month &&
+    localParts.day === activeCountryEntry.day
+  ) {
+    const occasionTitle = activeCountryEntry.occasionName
+      ? `Happy ${activeCountryEntry.countryName} ${activeCountryEntry.occasionName}!`
+      : `Happy ${activeCountryEntry.countryName} Independence Day!`;
+    items.push({
+      id: `greeting_independence_${activeCountryEntry.countryCode}_${yearStamp}_${mmdd}`,
+      occasion: 'national_festival',
+      badge: `🕊️ ${activeCountryEntry.countryName}`,
+      emoji: '🕊️✨',
+      title: occasionTitle,
+      body: formatOwnerBody(
+        `${familyGreeting}, sending warm wishes on ${activeCountryEntry.countryName}'s special day! May peace, unity, and lasting prosperity always bless your home and your nation.`
+      ),
+      activeToday: true,
+    });
+  }
+
+  // 3) All Major Religious Festivals & Community Special Occasions on their exact dates (strictly excluding Valentine's Day / lovers' days)
+  const activeFestivals = resolveFestivalGreetings(localParts.localDateObj, cleanUserName).filter(
+    (g) => !/valentine|lover/i.test(`${g.id} ${g.occasion}`)
+  );
+
+  for (const fest of activeFestivals) {
+    const occasionKind: OfficialGreetingMessage['occasion'] =
+      fest.id === 'christmas'
+        ? 'christmas'
+        : fest.id === 'new-year'
+          ? 'new_year'
+          : fest.id.includes('eid') || fest.id.includes('ramadan')
+            ? 'ramzan'
+            : 'special_day';
+    const emojiMap: Record<string, string> = {
+      'new-year': '🎆✨',
+      'thai-pongal': '🌾☀️',
+      'lunar-new-year': '🏮✨',
+      'maha-shivaratri': '🕉️✨',
+      'ramadan-mubarak': '🌙✨',
+      holi: '🎨✨',
+      'womens-day': '🌸✨',
+      'eid-al-fitr': '🌙✨',
+      easter: '✝️✨',
+      'tamil-sinhala-new-year': '☀️✨',
+      vesak: '🪷✨',
+      'mothers-day': '💐✨',
+      'eid-al-adha': '🌙✨',
+      'fathers-day': '💙✨',
+      onam: '🌼✨',
+      'peace-day': '🕊️💙',
+      vijayadashami: '🪔✨',
+      deepavali: '🪔✨',
+      'guru-nanak-jayanti': '✨🙏',
+      hanukkah: '🕎✨',
+      christmas: '🎄✨',
+    };
+    items.push({
+      id: `greeting_${fest.id}_${yearStamp}`,
+      occasion: occasionKind,
+      badge: `🎉 ${fest.occasion}`,
+      emoji: emojiMap[fest.id] || '🎉✨',
+      title: `${fest.occasion}!`,
+      body: formatOwnerBody(fest.message),
+      activeToday: true,
+    });
+  }
+
+  // 4) Warm Family Welcome & Everyday Peace Broadcast (neutral general wish when no specific festival/national day is active, always caring family tone)
   items.push({
     id: `greeting_founder_peace_${yearStamp}`,
     occasion: 'founder_peace',
-    badge: '🕊️ PK Chat Official · Warm Wishes',
+    badge: '🕊️ Warm Family Wishes',
     emoji: '🕊️💙',
-    title: 'PK Chat Official Peace & Blessings Broadcast',
-    founderName: 'Prashanth Keransiya',
-    body: `Wishing you and your family endless happiness, harmony, and peace filled with God's abundant blessings every day. — Prashanth Keransiya Family`,
+    title: 'Warm Wishes to You & Your Family',
+    body: formatOwnerBody(
+      `${familyGreeting}, we hope you and everyone at home are keeping safe, healthy, and peaceful today. Wishing your household warmth, unity, and happiness always.`
+    ),
     activeToday: true,
   });
-
-  items.push({
-    id: `greeting_national_festival_${yearStamp}`,
-    occasion: 'national_festival',
-    badge: '🕊️ National & Independence Day',
-    emoji: '🕊️🎉',
-    title: `Happy National & Independence Day${nameSuffix}!`,
-    founderName: 'Prashanth Keransiya',
-    body: `Sending warm wishes on this special national day! May God's blessings bring unity, lasting peace, and happiness to you, your family, and your nation. — Prashanth Keransiya Family`,
-    activeToday: false,
-  });
-
-  items.push({
-    id: `greeting_christmas_${yearStamp}`,
-    occasion: 'christmas',
-    badge: isChristmas ? '🎄 Active Celebration' : '🎄 Christmas Wishes',
-    emoji: '🎄✨',
-    title: `Merry Christmas${nameSuffix}!`,
-    founderName: 'Prashanth Keransiya',
-    body: `Wishing you and your family a joyful Christmas filled with love, happiness, and peace with God's richest blessings. — Prashanth Keransiya Family`,
-    activeToday: isChristmas,
-  });
-
-  items.push({
-    id: `greeting_newyear_${yearStamp}`,
-    occasion: 'new_year',
-    badge: isNewYear ? '🎆 Active Celebration' : '🎆 New Year Wishes',
-    emoji: '🎆🥂',
-    title: `Happy New Year${nameSuffix}!`,
-    founderName: 'Prashanth Keransiya',
-    body: `Wishing you and your family a bright, healthy, and joyful New Year filled with happiness and peace through God's blessings. — Prashanth Keransiya Family`,
-    activeToday: isNewYear,
-  });
-
-  items.push({
-    id: `greeting_ramzan_${yearStamp}`,
-    occasion: 'ramzan',
-    badge: '🌙 Festival & Eid Wishes',
-    emoji: '🌙✨',
-    title: `Warm Festival & Eid Wishes${nameSuffix}!`,
-    founderName: 'Prashanth Keransiya',
-    body: `Wishing you and your family abundant happiness, harmony, and peace with God's blessings on this joyous occasion. — Prashanth Keransiya Family`,
-    activeToday: false,
-  });
-
-  // Synchronize special calendar greetings (Lover's Day, Women's Day, Mother's Day)
-  const resolvedSpecials = resolveFestivalGreetings(now).filter(
-    (g) => g.id !== 'new-year' && g.id !== 'christmas'
-  );
-  for (const fest of resolvedSpecials) {
-    items.push({
-      id: `greeting_${fest.id}_${yearStamp}`,
-      occasion: 'special_day',
-      badge: `🎉 ${fest.occasion}`,
-      emoji: fest.id === 'mothers-day' ? '👩‍👧‍👦💖' : fest.id === 'womens-day' ? '🌸✨' : '❤️✨',
-      title: `${fest.occasion}${nameSuffix}!`,
-      founderName: 'Prashanth Keransiya',
-      body: `${fest.message.replace(/\s*—\s*Prashanth Keransiya Family\s*$/i, '')} Wishing you and your family happiness and peace with God's blessings. — Prashanth Keransiya Family`,
-      activeToday: true,
-    });
-  }
 
   return items;
 }

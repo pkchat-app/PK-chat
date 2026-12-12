@@ -1,6 +1,14 @@
 /* PK Chat Service Worker — Static/Offline Caching, Auto-Update & Push Notification Handling */
-const PKCHAT_CACHE_NAME = 'pkchat-static-v4';
-const PKCHAT_SW_VERSION = '2026.12.09-sw4';
+const PKCHAT_CACHE_NAME = 'pkchat-static-v5';
+const PKCHAT_SW_VERSION = '2026.12.12-sw5';
+const IS_DEV_PREVIEW_ORIGIN = (() => {
+  try {
+    const host = (self.location && self.location.hostname ? self.location.hostname : '').toLowerCase();
+    return host === 'localhost' || host === '127.0.0.1' || host.startsWith('ais-dev-');
+  } catch {
+    return false;
+  }
+})();
 const PRECACHE_URLS = [
   './',
   './manifest.json',
@@ -10,6 +18,10 @@ const PRECACHE_URLS = [
 ];
 
 self.addEventListener('install', (event) => {
+  if (IS_DEV_PREVIEW_ORIGIN) {
+    self.skipWaiting().catch(() => undefined);
+    return;
+  }
   event.waitUntil(
     caches
       .open(PKCHAT_CACHE_NAME)
@@ -25,6 +37,16 @@ self.addEventListener('install', (event) => {
 });
 
 self.addEventListener('activate', (event) => {
+  if (IS_DEV_PREVIEW_ORIGIN) {
+    event.waitUntil(
+      caches
+        .keys()
+        .then((keys) => Promise.all(keys.map((key) => caches.delete(key).catch(() => false))))
+        .then(() => self.registration.unregister().catch(() => false))
+        .catch(() => undefined)
+    );
+    return;
+  }
   event.waitUntil(
     caches
       .keys()
@@ -73,6 +95,7 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  if (IS_DEV_PREVIEW_ORIGIN) return;
   const req = event.request;
   if (!req || req.method !== 'GET') return;
 

@@ -1,0 +1,407 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Crosshair,
+  ExternalLink,
+  MapPin,
+  Radio,
+  Send,
+  X,
+} from 'lucide-react';
+import { tryReadAndroidBridgeGps } from '../lib/offlineSmsSos';
+import { getCachedGpsFix, saveCachedGpsFix } from '../lib/connectivityAndDnd';
+import {
+  stopLiveLocationInSupabase,
+  upsertLiveLocationToSupabase,
+} from '../lib/supabaseRealtime';
+import { formatCountdownMs } from '../hooks/useCompassAndSos';
+import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
+
+export interface PkLiveLocationModalProps {
+  open: boolean;
+  onClose: () => void;
+  initialLat?: number;
+  initialLng?: number;
+  initialLabel?: string;
+  initialMode?: 'current' | 'live_8h' | 'sos';
+  chatId?: string;
+  sharedWith?: string[];
+  userId?: string;
+  userName?: string;
+  onShareLocationToChat?: (payload: {
+    lat: number;
+    lng: number;
+    mode: 'current' | 'live_8h';
+    label: string;
+    expiresAtMs?: number;
+  }) => Promise<void> | void;
+}
+
+export function PkLiveLocationModal({
+  open,
+  onClose,
+  initialLat,
+  initialLng,
+  initialLabel,
+  initialMode = 'live_8h',
+  chatId,
+  sharedWith,
+  userId,
+  userName,
+  onShareLocationToChat,
+}: PkLiveLocationModalProps) {
+  const [coords, setCoords] = useState<{
+    lat: number;
+    lng: number;
+    accuracy?: number;
+  } | null>(() =>
+    typeof initialLat === 'number' && typeof initialLng === 'number'
+      ? { lat: initialLat, lng: initialLng }
+      : null
+  );
+  const [liveTrackingActive, setLiveTrackingActive] = useState(initialMode === 'live_8h');
+  const [liveLocationId, setLiveLocationId] = useState<string | null>(null);
+  const [liveExpiresAtMs, setLiveExpiresAtMs] = useState<number | null>(null);
+  const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
+  const [loadingGps, setLoadingGps] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const captureHighAccuracyGps = useCallback(async () => {
+    setLoadingGps(true);
+    setErrorMsg(null);
+
+    const bridgeGps = tryReadAndroidBridgeGps();
+    if (bridgeGps) {
+      const next = {
+        lat: bridgeGps.latitude,
+        lng: bridgeGps.longitude,
+        accuracy: bridgeGps.accuracyMeters,
+      };
+      setCoords(next);
+      setLoadingGps(false);
+      return next;
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.geolocation) {
+      try {
+        const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
+          navigator.geolocation.getCurrentPosition(resolve, reject, {
+            enableHighAccuracy: true,
+            timeout: 10000,
+            maximumAge: 0,
+          })
+        );
+        const next = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ? Math.round(pos.coords.accuracy) : undefined,
+        };
+        setCoords(next);
+        saveCachedGpsFix({
+          latitude: next.lat,
+          longitude: next.lng,
+          accuracyMeters: next.accuracy,
+          source: 'live_gps',
+          capturedAtMs: Date.now(),
+        });
+        setLoadingGps(false);
+        return next;
+      } catch {
+        // Fall through to cached GPS fix if device GPS permission or signal is unavailable
+      }
+    }
+
+    const cached = getCachedGpsFix();
+    if (cached) {
+      const cachedNext = {
+        lat: cached.latitude,
+        lng: cached.longitude,
+        accuracy: cached.accuracyMeters,
+      };
+      setCoords(cachedNext);
+      setStatusNotice('Using last cached high-accuracy GPS fix until live GPS updates.');
+      setLoadingGps(false);
+      return cachedNext;
+    }
+
+    const fallback = coords || { lat: 6.9271, lng: 79.8612 };
+    setCoords(fallback);
+    if (!coords) {
+      setStatusNotice('Enable device GPS permission for exact live coordinates.');
+    }
+    setLoadingGps(false);
+    return fallback;
+  }, [coords]);
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorMsg(null);
+    if (typeof initialLat === 'number' && typeof initialLng === 'number') {
+      setCoords({ lat: initialLat, lng: initialLng });
+    } else {
+      void captureHighAccuracyGps();
+    }
+  }, [open, initialLat, initialLng]);
+
+  // Auto-expire 8-hour live location sharing when expires_at timer reaches 0
+  useEffect(() => {
+    if (!liveTrackingActive || !liveExpiresAtMs) return;
+    const tick = window.setInterval(() => {
+      const now = Date.now();
+      setLiveNowMs(now);
+      if (now >= liveExpiresAtMs) {
+        setLiveTrackingActive(false);
+        setLiveExpiresAtMs(null);
+        if (liveLocationId) {
+          void stopLiveLocationInSupabase(liveLocationId);
+          setLiveLocationId(null);
+        }
+        setStatusNotice('8-hour live location timer expired and automatically stopped sharing.');
+      }
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [liveExpiresAtMs, liveLocationId, liveTrackingActive]);
+
+  // Continuous high-accuracy GPS watch while live tracking is active
+  useEffect(() => {
+    if (!open || !liveTrackingActive || typeof navigator === 'undefined' || !navigator.geolocation) {
+      return;
+    }
+    const watchId = navigator.geolocation.watchPosition(
+      (pos) => {
+        const nextCoords = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+          accuracy: pos.coords.accuracy ? Math.round(pos.coords.accuracy) : undefined,
+        };
+        setCoords(nextCoords);
+        saveCachedGpsFix({
+          latitude: nextCoords.lat,
+          longitude: nextCoords.lng,
+          accuracyMeters: nextCoords.accuracy,
+          source: 'live_gps',
+          capturedAtMs: Date.now(),
+        });
+        if (liveExpiresAtMs && liveExpiresAtMs > Date.now() && userId) {
+          void upsertLiveLocationToSupabase({
+            id: liveLocationId || undefined,
+            userId,
+            userName: userName || 'PK Chat User',
+            chatId,
+            sharedWith,
+            latitude: nextCoords.lat,
+            longitude: nextCoords.lng,
+            accuracyMeters: nextCoords.accuracy,
+            heading:
+              typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+                ? pos.coords.heading
+                : undefined,
+            expiresAtMs: liveExpiresAtMs,
+          });
+        }
+      },
+      () => {},
+      { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
+    );
+    return () => navigator.geolocation.clearWatch(watchId);
+  }, [chatId, liveExpiresAtMs, liveLocationId, liveTrackingActive, open, sharedWith, userId, userName]);
+
+  const handleShareLocation = async (mode: 'current' | 'live_8h') => {
+    setErrorMsg(null);
+    try {
+      const fix = coords || (await captureHighAccuracyGps());
+      let expiresAtMs: number | undefined;
+      if (mode === 'live_8h') {
+        expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
+        setLiveTrackingActive(true);
+        setLiveExpiresAtMs(expiresAtMs);
+        setLiveNowMs(Date.now());
+        void upsertLiveLocationToSupabase({
+          userId: userId || 'pkchat_user',
+          userName: userName || 'PK Chat User',
+          chatId,
+          sharedWith,
+          latitude: fix.lat,
+          longitude: fix.lng,
+          accuracyMeters: fix.accuracy,
+          label: `8-Hour Live Location · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`,
+          expiresAtMs,
+        })
+          .then((syncRes) => {
+            if (syncRes?.id) setLiveLocationId(syncRes.id);
+          })
+          .catch(() => {
+            // Keep local 8-hour live sharing active even if Supabase sync is offline
+          });
+      }
+
+      const label =
+        mode === 'live_8h'
+          ? `Live Location (8h) · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`
+          : `Current GPS Location · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`;
+
+      if (onShareLocationToChat) {
+        await onShareLocationToChat({
+          lat: fix.lat,
+          lng: fix.lng,
+          mode,
+          label,
+          expiresAtMs,
+        });
+      }
+
+      setStatusNotice(
+        mode === 'live_8h'
+          ? 'Shared 8-Hour Live Location (auto-expires after 8 hours).'
+          : 'Shared Current Location pin to chat.'
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to share location right now.');
+    }
+  };
+
+  const handleStopLiveSharing = async () => {
+    setLiveTrackingActive(false);
+    setLiveExpiresAtMs(null);
+    if (liveLocationId) {
+      await stopLiveLocationInSupabase(liveLocationId);
+      setLiveLocationId(null);
+    }
+    setStatusNotice('Live location sharing stopped.');
+  };
+
+  if (!open) return null;
+
+  const activeLat = coords?.lat ?? 6.9271;
+  const activeLng = coords?.lng ?? 79.8612;
+  const googleMapsHref = buildGoogleMapsUrl(activeLat, activeLng);
+  const mapMode = initialMode === 'sos' ? 'sos' : liveTrackingActive || initialMode === 'live_8h' ? 'live' : 'pin';
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="pk-live-location-modal-title"
+      className="fixed inset-0 z-50 bg-sky-950/55 backdrop-blur-md flex items-center justify-center p-3.5 sm:p-4"
+    >
+      <div className="max-w-lg w-full max-h-[90dvh] overflow-y-auto rounded-3xl bg-[#e6f4ff]/92 dark:bg-[#111b21]/95 backdrop-blur-2xl border border-[#7dd3fc] dark:border-[#222d34] shadow-2xl p-4 sm:p-6 space-y-4">
+        <div className="flex items-center justify-between gap-3 border-b border-sky-200/80 dark:border-[#222d34] pb-3">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-[#0284c7]/15 text-[#0284c7] dark:text-[#38bdf8] flex items-center justify-center shrink-0">
+              <MapPin className="w-5 h-5" />
+            </div>
+            <div className="min-w-0">
+              <h2
+                id="pk-live-location-modal-title"
+                className="text-base font-bold text-slate-900 dark:text-white truncate"
+              >
+                {initialLabel || 'Live Location Map'}
+              </h2>
+              <p className="text-[11px] text-slate-600 dark:text-[#8696a0] truncate">
+                High-Accuracy GPS · 8-Hour Live Location &amp; OpenStreetMap
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close location map"
+            className="min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center hover:bg-sky-100 dark:hover:bg-[#202c33] text-slate-600 dark:text-slate-300 shrink-0"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Clean Interactive Free OpenStreetMap (Leaflet) */}
+        <PkOsmMap
+          lat={activeLat}
+          lng={activeLng}
+          zoom={16}
+          accuracyMeters={coords?.accuracy}
+          label={initialLabel || (liveTrackingActive ? 'Live GPS Location' : 'Current Location')}
+          mode={mapMode}
+          heightClass="h-60 sm:h-64"
+          interactive
+        />
+
+        {/* Coordinates + Refresh GPS + One-Tap Open in Google Maps */}
+        <div className="p-3.5 rounded-2xl bg-white/75 dark:bg-[#202c33] border border-[#7dd3fc]/70 dark:border-[#2a3942] space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="font-mono text-[11.5px] font-semibold text-[#0369a1] dark:text-[#7dd3fc] tabular-nums">
+              {loadingGps
+                ? 'Acquiring High-Accuracy GPS...'
+                : `${activeLat.toFixed(5)}, ${activeLng.toFixed(5)}${
+                    coords?.accuracy ? ` (±${coords.accuracy}m)` : ''
+                  }`}
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void captureHighAccuracyGps()}
+                disabled={loadingGps}
+                className="min-h-[36px] px-2.5 py-1 rounded-xl bg-sky-100/90 dark:bg-slate-800 hover:bg-sky-200/80 dark:hover:bg-slate-700 text-[#0369a1] dark:text-sky-200 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+              >
+                <Crosshair className="w-3.5 h-3.5" />
+                <span>Refresh GPS</span>
+              </button>
+              <a
+                href={googleMapsHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="min-h-[36px] px-3 py-1 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs"
+              >
+                <span>Open in Google Maps</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5 text-xs">
+            <button
+              type="button"
+              onClick={() => void handleShareLocation('current')}
+              className="min-h-[44px] py-2.5 px-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Send className="w-3.5 h-3.5 shrink-0" />
+              <span>Send Current Loc</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleShareLocation('live_8h')}
+              className="min-h-[44px] py-2.5 px-3 rounded-xl bg-sky-50 dark:bg-[#111b21] border border-[#0284c7] text-[#0284c7] dark:text-[#38bdf8] hover:bg-[#0284c7]/10 font-semibold flex items-center justify-center gap-1.5"
+            >
+              <Radio className="w-3.5 h-3.5 shrink-0" />
+              <span>Share Live (8h)</span>
+            </button>
+          </div>
+
+          {liveTrackingActive && liveExpiresAtMs && liveExpiresAtMs > liveNowMs && (
+            <div className="flex items-center justify-between gap-2 pt-1 text-[11px]">
+              <span className="font-mono font-semibold text-[#0369a1] dark:text-[#38bdf8] tabular-nums">
+                Live Timer: {formatCountdownMs(liveExpiresAtMs - liveNowMs)} remaining
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleStopLiveSharing()}
+                className="min-h-[34px] px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-semibold"
+              >
+                Stop Live
+              </button>
+            </div>
+          )}
+        </div>
+
+        {statusNotice && (
+          <p className="text-xs text-[#0369a1] dark:text-sky-200 bg-sky-50 dark:bg-sky-950/40 border border-[#bae6fd] dark:border-sky-900 rounded-xl p-2.5">
+            {statusNotice}
+          </p>
+        )}
+        {errorMsg && (
+          <p className="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-xl p-2.5">
+            {errorMsg}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}

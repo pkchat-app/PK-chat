@@ -146,13 +146,6 @@ import {
   markReminderDone,
   snoozeReminder,
 } from '../lib/rememberReminders';
-import {
-  ENABLE_QA_BOT,
-  QA_BOT_TOGGLE_EVENT,
-  buildQaBotProfile,
-  isQaBotEnabled,
-  setQaBotEnabled,
-} from '../lib/qaTestBot';
 
 const AVATAR_MONOGRAM_THEMES = [
   { id: 'sky_crystal', label: 'Sky Crystal', bgStart: '#0284c7', bgEnd: '#38bdf8', accent: '#ffffff' },
@@ -219,7 +212,8 @@ export function SettingsAndBillingView() {
     intentionalDataOff,
     toggleIntentionalDataOff,
     weatherSnapshot,
-    startDirectChat,
+    userDob,
+    saveDateOfBirth,
   } = usePkChat();
 
   const [shieldBusy, setShieldBusy] = useState(false);
@@ -238,7 +232,6 @@ export function SettingsAndBillingView() {
   const [deletingAccountBusy, setDeletingAccountBusy] = useState(false);
   const [deleteAccountError, setDeleteAccountError] = useState<string | null>(null);
   const [showPrivacyPolicyModal, setShowPrivacyPolicyModal] = useState(false);
-  const [qaBotEnabled, setQaBotEnabledState] = useState<boolean>(() => isQaBotEnabled());
   const [reservedUsername, setReservedUsername] = useState<string>(() => {
     try {
       return window.localStorage.getItem(`pk_reserved_username_${userProfile?.uid || 'local'}`) || '';
@@ -246,13 +239,6 @@ export function SettingsAndBillingView() {
       return '';
     }
   });
-
-  useEffect(() => {
-    if (!ENABLE_QA_BOT || typeof window === 'undefined') return;
-    const onQaToggle = () => setQaBotEnabledState(isQaBotEnabled());
-    window.addEventListener(QA_BOT_TOGGLE_EVENT, onQaToggle);
-    return () => window.removeEventListener(QA_BOT_TOGGLE_EVENT, onQaToggle);
-  }, []);
 
   const handleConfirmLogout = async () => {
     if (loggingOutBusy) return;
@@ -430,13 +416,16 @@ export function SettingsAndBillingView() {
   });
 
   const [profileDob, setProfileDob] = useState<string>(() => {
+    if (userDob && /^\d{4}-\d{2}-\d{2}$/.test(userDob)) return userDob;
     try {
-      return window.localStorage.getItem('pk_user_dob') || '2000-01-01';
+      const saved = window.localStorage.getItem('pk_user_dob') || '';
+      return /^\d{4}-\d{2}-\d{2}$/.test(saved) ? saved : '';
     } catch {
-      return '2000-01-01';
+      return '';
     }
   });
   const [dobConfirmed, setDobConfirmed] = useState<boolean>(() => {
+    if (userDob && /^\d{4}-\d{2}-\d{2}$/.test(userDob)) return true;
     try {
       return window.localStorage.getItem('pk_user_dob_confirmed') === 'true';
     } catch {
@@ -444,33 +433,36 @@ export function SettingsAndBillingView() {
     }
   });
   const [dobDraft, setDobDraft] = useState<string>(() => {
+    if (userDob && /^\d{4}-\d{2}-\d{2}$/.test(userDob)) return userDob;
     try {
-      return window.localStorage.getItem('pk_user_dob') || '2000-01-01';
+      const saved = window.localStorage.getItem('pk_user_dob') || '';
+      return /^\d{4}-\d{2}-\d{2}$/.test(saved) ? saved : '';
     } catch {
-      return '2000-01-01';
+      return '';
     }
   });
-  const [isEditingDob, setIsEditingDob] = useState<boolean>(() => {
-    try {
-      return window.localStorage.getItem('pk_user_dob_confirmed') !== 'true';
-    } catch {
-      return true;
-    }
-  });
+  const [isEditingDob, setIsEditingDob] = useState<boolean>(false);
   const [dobSaveToast, setDobSaveToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (userDob && /^\d{4}-\d{2}-\d{2}$/.test(userDob)) {
+      setProfileDob(userDob);
+      setDobDraft(userDob);
+      setDobConfirmed(true);
+    }
+  }, [userDob]);
 
   const handleSaveProfileDob = (targetDob: string) => {
     const cleaned = targetDob.trim();
-    if (!cleaned) return;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) return;
     setProfileDob(cleaned);
     setDobDraft(cleaned);
     setDobConfirmed(true);
     setIsEditingDob(false);
-    setDobSaveToast('Date of Birth saved! Birthday greetings will use this date.');
-    window.setTimeout(() => setDobSaveToast(null), 3500);
+    setDobSaveToast('Date of Birth saved securely to Supabase! Kept hidden on profile & chats.');
+    window.setTimeout(() => setDobSaveToast(null), 4000);
+    void saveDateOfBirth(cleaned);
     try {
-      window.localStorage.setItem('pk_user_dob', cleaned);
-      window.localStorage.setItem('pk_user_dob_confirmed', 'true');
       const parsed = new Date(cleaned);
       const now = new Date();
       let age = now.getFullYear() - parsed.getFullYear();
@@ -480,7 +472,6 @@ export function SettingsAndBillingView() {
         'pk_minor_safety_mode',
         !Number.isNaN(age) && age < 18 ? 'true' : 'false'
       );
-      window.dispatchEvent(new CustomEvent('pkchat-dob-updated'));
     } catch {
       // ignore storage errors
     }
@@ -1952,6 +1943,93 @@ export function SettingsAndBillingView() {
 
           {/* Complete Grouped PK Chat Settings Sections */}
           <div className="flex-1 py-2 space-y-2.5">
+            {/* Private Date of Birth Settings Card (Hidden from Profile & Chats, Editable Here) */}
+            {(!normalizedSearch ||
+              'date of birth dob birthday private edit'.includes(normalizedSearch)) && (
+              <div
+                id="settings-dob-card"
+                aria-label="Date of Birth Settings"
+                className="mx-2.5 sm:mx-3 rounded-2xl p-3.5 bg-[#e6f5ff]/88 dark:bg-[#111b21]/92 backdrop-blur-xl border border-[#7dd3fc]/80 dark:border-white/10 shadow-[0_6px_20px_rgba(2,132,199,0.1)] space-y-3"
+              >
+                <div className="flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <span className="w-[38px] h-[38px] rounded-full bg-gradient-to-br from-[#38bdf8] to-[#0284c7] text-white flex items-center justify-center shadow-xs shrink-0">
+                      <Calendar className="w-[18px] h-[18px]" />
+                    </span>
+                    <div className="min-w-0">
+                      <p className="text-[15px] font-semibold text-[#000000] dark:text-white leading-tight truncate">
+                        Date of Birth
+                      </p>
+                      <p className="text-[12px] text-[#000000]/75 dark:text-slate-400 truncate mt-0.5">
+                        {profileDob
+                          ? 'Saved privately (hidden on profile & chats)'
+                          : 'Not set yet — tap Edit to add for birthday wishes'}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    id="settings-edit-dob-btn"
+                    onClick={() => {
+                      setDobDraft(profileDob);
+                      setIsEditingDob((prev) => !prev);
+                    }}
+                    className="min-h-[44px] px-4 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm shrink-0 transition-colors"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>{isEditingDob ? 'Close' : 'Edit'}</span>
+                  </button>
+                </div>
+
+                {isEditingDob && (
+                  <div className="pt-2 border-t border-sky-200/80 dark:border-white/10 space-y-2.5">
+                    <label
+                      htmlFor="settings-dob-input"
+                      className="block text-xs font-semibold text-[#000000] dark:text-slate-200"
+                    >
+                      Enter your real Date of Birth (used privately for birthday wishes):
+                    </label>
+                    <input
+                      id="settings-dob-input"
+                      type="date"
+                      value={dobDraft}
+                      max={new Date().toISOString().split('T')[0]}
+                      onChange={(e) => setDobDraft(e.target.value)}
+                      className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-white/95 dark:bg-slate-900 border border-[#7dd3fc] dark:border-slate-700 text-sm font-mono text-[#000000] dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0284c7]"
+                    />
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        id="settings-save-dob-btn"
+                        disabled={!dobDraft}
+                        onClick={() => handleSaveProfileDob(dobDraft)}
+                        className="flex-1 min-h-[44px] px-4 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        <Check className="w-4 h-4" />
+                        <span>Save Date of Birth</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDobDraft(profileDob);
+                          setIsEditingDob(false);
+                        }}
+                        className="min-h-[44px] px-4 py-2 rounded-xl bg-white/90 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#000000] dark:text-slate-200 text-xs font-semibold"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {dobSaveToast && (
+                  <p className="text-[12px] font-semibold text-[#0369a1] dark:text-sky-300 bg-sky-50/90 dark:bg-sky-950/60 border border-[#7dd3fc] dark:border-sky-800 rounded-xl px-3 py-2">
+                    {dobSaveToast}
+                  </p>
+                )}
+              </div>
+            )}
+
             {/* Restored App Locking, Lock Now & Account Switch Section (WhatsApp Privacy/Account Placement) */}
             {(!normalizedSearch ||
               'app lock locking pin biometric switch account open new account lock now'.includes(
@@ -2074,66 +2152,6 @@ export function SettingsAndBillingView() {
                 })}
               </div>
             ))}
-
-            {/* Removable Solo QA Test Bot Control Card (Gated strictly by ENABLE_QA_BOT in src/lib/qaTestBot.ts) */}
-            {ENABLE_QA_BOT &&
-              (!normalizedSearch ||
-                'qa bot test helper loopback solo testing'.includes(normalizedSearch)) && (
-                <div
-                  aria-label="PK QA Test Bot"
-                  className="mx-2.5 sm:mx-3 rounded-2xl p-3.5 bg-[#e6f5ff]/88 dark:bg-[#111b21]/92 backdrop-blur-xl border border-[#7dd3fc]/80 dark:border-sky-500/25 shadow-xs space-y-2.5"
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="flex items-center gap-3 min-w-0">
-                      <span className="w-[38px] h-[38px] rounded-full bg-gradient-to-br from-[#0B57D0] to-[#38bdf8] text-white flex items-center justify-center shrink-0">
-                        <ShieldCheck className="w-[18px] h-[18px]" />
-                      </span>
-                      <div className="min-w-0">
-                        <p className="text-[14px] font-bold text-slate-900 dark:text-white leading-tight truncate">
-                          PK QA Test Bot (Solo QA Mode)
-                        </p>
-                        <p className="text-[11.5px] text-slate-600 dark:text-slate-400 truncate mt-0.5">
-                          Test chats, dual ticks, 3D animations, voice notes &amp; loopback calls solo
-                        </p>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={qaBotEnabled}
-                      aria-label="Toggle PK QA Test Bot"
-                      onClick={() => {
-                        const next = !qaBotEnabled;
-                        setQaBotEnabled(next);
-                        setQaBotEnabledState(next);
-                      }}
-                      className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors ${
-                        qaBotEnabled ? 'bg-[#0284c7]' : 'bg-slate-300 dark:bg-slate-700'
-                      }`}
-                    >
-                      <span
-                        className={`pointer-events-none inline-block h-6 w-6 transform rounded-full bg-white shadow transition ${
-                          qaBotEnabled ? 'translate-x-5' : 'translate-x-0'
-                        }`}
-                      />
-                    </button>
-                  </div>
-                  {qaBotEnabled && (
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void startDirectChat(buildQaBotProfile());
-                        }}
-                        className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold flex items-center gap-1.5 transition-colors"
-                      >
-                        <MessageSquare className="w-3.5 h-3.5" />
-                        <span>Open QA Bot Chat</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
 
             {/* Privacy Policy & Account Actions (Log Out + Delete Account) in Settings Hub */}
             {(!normalizedSearch ||
@@ -2495,76 +2513,30 @@ export function SettingsAndBillingView() {
                 </p>
               </div>
               <div className="space-y-1.5 sm:col-span-2 lg:col-span-1">
-                <label htmlFor="profile-dob-input" className="block text-[11px] font-semibold text-[#0369a1] dark:text-[#33b3ff]">
-                  🎂 Date of Birth (DOB)
-                </label>
-                {isEditingDob || !dobConfirmed ? (
-                  <div className="space-y-2">
-                    <input
-                      id="profile-dob-input"
-                      type="date"
-                      value={dobDraft}
-                      max={new Date().toISOString().split('T')[0]}
-                      onChange={(e) => setDobDraft(e.target.value)}
-                      className="w-full h-9 px-2.5 rounded-lg bg-[#eef8ff]/95 dark:bg-slate-900 border border-[#7dd3fc] dark:border-slate-800 text-xs font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#0284c7]"
-                    />
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        id="save-dob-btn"
-                        disabled={!dobDraft}
-                        onClick={() => handleSaveProfileDob(dobDraft)}
-                        className="flex-1 min-h-[34px] px-2.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white text-[11px] font-bold flex items-center justify-center gap-1"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Save Date of Birth</span>
-                      </button>
-                      {dobConfirmed && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDobDraft(profileDob);
-                            setIsEditingDob(false);
-                          }}
-                          className="min-h-[34px] px-2.5 py-1.5 rounded-lg bg-white/80 border border-[#7dd3fc] text-slate-700 text-[11px] font-semibold"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        id="profile-dob-display"
-                        className="font-mono font-semibold text-slate-900 dark:text-white"
-                      >
-                        {profileDob}
-                      </span>
-                      <button
-                        type="button"
-                        id="change-dob-btn"
-                        onClick={() => {
-                          setDobDraft(profileDob);
-                          setIsEditingDob(true);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-[#dff1ff] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0369a1] text-[11px] font-bold flex items-center gap-1"
-                      >
-                        <Pencil className="w-3 h-3" />
-                        <span>Change / Edit</span>
-                      </button>
-                    </div>
-                    <p className="text-[10px] text-[#0369a1]">
-                      Automated PK Chat birthday greetings active
-                    </p>
-                  </div>
-                )}
-                {dobSaveToast && (
-                  <p className="text-[11px] font-semibold text-[#0369a1] bg-sky-50 border border-[#7dd3fc] rounded-lg px-2 py-1">
-                    {dobSaveToast}
-                  </p>
-                )}
+                <p className="text-[11px] font-semibold text-[#0369a1] dark:text-[#33b3ff]">
+                  🔒 Birthday Privacy
+                </p>
+                <p className="text-xs font-medium text-[#000000] dark:text-slate-200">
+                  {profileDob ? 'Hidden from profile & chats' : 'Not set (private)'}
+                </p>
+                <button
+                  type="button"
+                  id="change-dob-btn"
+                  onClick={() => {
+                    setDobDraft(profileDob);
+                    setIsEditingDob(true);
+                    setSettingsViewMode('hub');
+                    window.setTimeout(() => {
+                      document
+                        .getElementById('settings-dob-card')
+                        ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    }, 80);
+                  }}
+                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#dff1ff] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[#0369a1] text-[11px] font-bold inline-flex items-center gap-1"
+                >
+                  <Pencil className="w-3 h-3" />
+                  <span>Edit in Settings</span>
+                </button>
               </div>
               <div className="space-y-1">
                 <p className="text-[11px] font-semibold text-[#0369a1] dark:text-[#33b3ff]">
@@ -2746,12 +2718,12 @@ export function SettingsAndBillingView() {
                 <p className="text-slate-600 dark:text-slate-300 mt-0.5">
                   Created &amp; lovingly dedicated to global peace &amp; families by{' '}
                   <span translate="no" className="font-bold text-[#0284c7] dark:text-[#38bdf8]">
-                    Prashanth Keransiya
+                    PRASANTH KERANSIYA
                   </span>
                 </p>
               </div>
               <span translate="no" className="px-3 py-1 rounded-xl bg-[#dff1ff]/90 dark:bg-sky-950 border border-[#7dd3fc] text-[11px] font-bold text-[#0284c7] dark:text-[#38bdf8]">
-                Prashanth Keransiya
+                PRASANTH KERANSIYA
               </span>
             </div>
 
@@ -2773,26 +2745,6 @@ export function SettingsAndBillingView() {
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      isLocalPreviewActiveRef.current = false;
-                      stopRingingLoop();
-                      setAudioPreviewActive(null);
-                      window.dispatchEvent(
-                        new CustomEvent('pkchat-simulate-incoming-call', {
-                          detail: {
-                            callerName: 'PK Chat Signature Test',
-                            callType: 'audio',
-                            isGroup: false,
-                          },
-                        })
-                      );
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg bg-[#e0f2fe] hover:bg-[#bae6fd] border border-[#7dd3fc] text-[11px] font-bold text-[#0369a1]"
-                  >
-                    Test Incoming Call
-                  </button>
                   <button
                     type="button"
                     onClick={() => {
@@ -4760,13 +4712,13 @@ export function SettingsAndBillingView() {
           <p className="text-xs text-slate-600 mt-1">
             Official PK CHAT global messenger &amp; family safety platform founded by{' '}
             <span translate="no" className="font-bold text-[#0284c7]">
-              Prashanth Keransiya
+              PRASANTH KERANSIYA
             </span>
             .
           </p>
         </div>
         <span translate="no" className="px-3.5 py-1.5 rounded-xl bg-sky-50 border border-[#bae6fd] text-xs font-bold text-[#0369a1]">
-          Prashanth Keransiya
+          PRASANTH KERANSIYA
         </span>
       </div>
 

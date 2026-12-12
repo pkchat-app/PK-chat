@@ -950,6 +950,449 @@
   will-change: transform, opacity;
 }
 
+/* ============================================================================
+   PK Chat Exclusive Key Occasion Reveals & Directional Mini Emoji Shower
+   (GPU compositor-only transform/opacity, zero branding or dove motifs)
+   ============================================================================ */
+
+/* Good Morning: Realistic Dawn Twilight Dimness -> Warm Sunrise Reveal */
+@keyframes pk-dawn-twilight {
+  0% {
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.92;
+  }
+  58% {
+    opacity: 0.34;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-twilight {
+  animation: pk-dawn-twilight 2.85s ease-in-out forwards;
+  will-change: opacity;
+}
+
+@keyframes pk-dawn-sky {
+  0% {
+    opacity: 0;
+  }
+  26% {
+    opacity: 0.32;
+  }
+  62% {
+    opacity: 0.92;
+  }
+  84% {
+    opacity: 0.72;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-sky {
+  animation: pk-dawn-sky 2.85s ease-in-out forwards;
+  will-change: opacity;
+}
+
+@keyframes pk-dawn-sun {
+  0% {
+    transform: translate(-50%, 95%) scale(0.72);
+    opacity: 0;
+  }
+  22% {
+    opacity: 0.96;
+  }
+  68% {
+    transform: translate(-50%, -22%) scale(1.08);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(-50%, -36%) scale(1.16);
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-sun {
+  animation: pk-dawn-sun 2.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-dawn-rays {
+  0% {
+    transform: translate(-50%, 40%) scale(0.72);
+    opacity: 0;
+  }
+  34% {
+    opacity: 0.88;
+  }
+  76% {
+    transform: translate(-50%, -8%) scale(1.14);
+    opacity: 0.76;
+  }
+  100% {
+    transform: translate(-50%, -18%) scale(1.22);
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-rays {
+  animation: pk-dawn-rays 2.85s ease-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-dawn-horizon {
+  0% {
+    transform: translateY(24%);
+    opacity: 0;
+  }
+  20% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  80% {
+    transform: translateY(0);
+    opacity: 0.92;
+  }
+  100% {
+    transform: translateY(12%);
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-horizon {
+  animation: pk-dawn-horizon 2.85s ease-in-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-dawn-mote {
+  0% {
+    transform: translate3d(0, 18px, 0) scale(0.6);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate3d(10px, -96px, 0) scale(1.1);
+    opacity: 0;
+  }
+}
+
+.animate-pk-dawn-mote {
+  animation: pk-dawn-mote 2.2s ease-out forwards;
+  will-change: transform, opacity;
+}
+
+/* Shared Occasion Veil (Afternoon, Night, Celebrations) */
+@keyframes pk-occasion-veil {
+  0% {
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+  }
+  78% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.animate-pk-occasion-veil {
+  animation: pk-occasion-veil 2.65s ease-in-out forwards;
+  will-change: opacity;
+}
+
+/* Good Afternoon: Radiant Sun & Sweeping Beams */
+@keyframes pk-afternoon-sun {
+  0% {
+    transform: scale(0.65) translateY(-16px);
+    opacity: 0;
+  }
+  24% {
+    transform: scale(1.04) translateY(0);
+    opacity: 0.96;
+  }
+  78% {
+    transform: scale(1.1) translateY(4px);
+    opacity: 0.88;
+  }
+  100% {
+    transform: scale(1.18) translateY(-8px);
+    opacity: 0;
+  }
+}
+
+.animate-pk-afternoon-sun {
+  animation: pk-afternoon-sun 2.55s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-afternoon-beam {
+  0% {
+    transform: rotate(22deg) translateY(-12%);
+    opacity: 0;
+  }
+  26% {
+    opacity: 0.72;
+  }
+  76% {
+    transform: rotate(26deg) translateY(4%);
+    opacity: 0.54;
+  }
+  100% {
+    transform: rotate(28deg) translateY(10%);
+    opacity: 0;
+  }
+}
+
+.animate-pk-afternoon-beam {
+  animation: pk-afternoon-beam 2.55s ease-in-out forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-afternoon-cloud {
+  0% {
+    transform: translate3d(-24px, 0, 0);
+    opacity: 0;
+  }
+  24% {
+    opacity: 0.82;
+  }
+  78% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(52px, 0, 0);
+    opacity: 0;
+  }
+}
+
+.animate-pk-afternoon-cloud {
+  animation: pk-afternoon-cloud 2.55s ease-in-out forwards;
+  will-change: transform, opacity;
+}
+
+/* Good Night: Serene Crescent Moon Rise */
+@keyframes pk-night-moon {
+  0% {
+    transform: translateY(22px) scale(0.76) rotate(-8deg);
+    opacity: 0;
+  }
+  24% {
+    transform: translateY(0) scale(1.02) rotate(0deg);
+    opacity: 1;
+  }
+  80% {
+    transform: translateY(-6px) scale(1.06) rotate(4deg);
+    opacity: 0.94;
+  }
+  100% {
+    transform: translateY(-14px) scale(0.96) rotate(6deg);
+    opacity: 0;
+  }
+}
+
+.animate-pk-night-moon {
+  animation: pk-night-moon 2.75s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Celebrations: Starbursts, Rising Sparkles & Drifting Snowflakes */
+@keyframes pk-celebration-burst {
+  0% {
+    transform: translate(-50%, -50%) scale(0.25) rotate(0deg);
+    opacity: 0;
+  }
+  28% {
+    opacity: 0.95;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(1.75) rotate(48deg);
+    opacity: 0;
+  }
+}
+
+.animate-pk-celebration-burst {
+  animation: pk-celebration-burst 1.65s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-celebration-rise {
+  0% {
+    transform: translate3d(0, 10vh, 0) scale(0.65);
+    opacity: 0;
+  }
+  18% {
+    opacity: 0.95;
+  }
+  82% {
+    opacity: 0.85;
+  }
+  100% {
+    transform: translate3d(var(--pk-drift, 16px), -92vh, 0) scale(1.15);
+    opacity: 0;
+  }
+}
+
+.animate-pk-celebration-rise {
+  animation: pk-celebration-rise 2.45s cubic-bezier(0.22, 0.8, 0.32, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-celebration-fall {
+  0% {
+    transform: translate3d(0, -10vh, 0) scale(0.75);
+    opacity: 0;
+  }
+  16% {
+    opacity: 0.94;
+  }
+  84% {
+    opacity: 0.84;
+  }
+  100% {
+    transform: translate3d(var(--pk-drift, 16px), 96vh, 0) scale(1.05);
+    opacity: 0;
+  }
+}
+
+.animate-pk-celebration-fall {
+  animation: pk-celebration-fall 2.55s ease-in forwards;
+  will-change: transform, opacity;
+}
+
+/* Directional Mini Emoji Shower (Sender Top-Down & Recipient Rise-Then-Fall) */
+@keyframes pk-mini-emoji-fall {
+  0% {
+    transform: translate3d(0, -8vh, 0) scale(0.72) rotate(0deg);
+    opacity: 0;
+  }
+  16% {
+    opacity: 1;
+    transform: translate3d(calc(var(--pk-drift, 14px) * 0.4), 14vh, 0) scale(1.08) rotate(var(--pk-rot, 10deg));
+  }
+  80% {
+    opacity: 0.92;
+    transform: translate3d(var(--pk-drift, 14px), 78vh, 0) scale(0.98) rotate(calc(var(--pk-rot, 10deg) * -0.6));
+  }
+  100% {
+    transform: translate3d(calc(var(--pk-drift, 14px) * 0.7), 102vh, 0) scale(0.84) rotate(var(--pk-rot, 10deg));
+    opacity: 0;
+  }
+}
+
+.animate-pk-mini-emoji-fall {
+  animation: pk-mini-emoji-fall 1.38s cubic-bezier(0.22, 0.68, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
+@keyframes pk-mini-emoji-rise {
+  0% {
+    transform: translate3d(0, 8vh, 0) scale(0.68);
+    opacity: 0;
+  }
+  20% {
+    opacity: 1;
+    transform: translate3d(calc(var(--pk-drift, 12px) * 0.35), -24vh, 0) scale(1.1);
+  }
+  82% {
+    opacity: 0.92;
+    transform: translate3d(var(--pk-drift, 12px), -82vh, 0) scale(1.02);
+  }
+  100% {
+    transform: translate3d(calc(var(--pk-drift, 12px) * 0.7), -102vh, 0) scale(0.85);
+    opacity: 0;
+  }
+}
+
+.animate-pk-mini-emoji-rise {
+  animation: pk-mini-emoji-rise 0.92s cubic-bezier(0.2, 0.82, 0.32, 1) forwards;
+  will-change: transform, opacity;
+}
+
+/* Signature PK Classic Blue Frosted-Glass Settled Mini Emoji Tiles */
+.pk-emoji-settled-sent {
+  background:
+    radial-gradient(circle at 30% 20%, rgba(255, 255, 255, 0.85) 0%, transparent 55%),
+    linear-gradient(145deg, rgba(209, 236, 255, 0.94) 0%, rgba(186, 230, 253, 0.82) 100%);
+  backdrop-filter: blur(12px) saturate(150%);
+  -webkit-backdrop-filter: blur(12px) saturate(150%);
+  border: 1px solid rgba(56, 189, 248, 0.48);
+  box-shadow:
+    0 6px 18px rgba(2, 132, 199, 0.16),
+    inset 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.dark .pk-emoji-settled-sent {
+  background:
+    radial-gradient(circle at 30% 20%, rgba(56, 189, 248, 0.24) 0%, transparent 58%),
+    linear-gradient(145deg, rgba(12, 74, 110, 0.92) 0%, rgba(7, 89, 133, 0.86) 100%);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  box-shadow:
+    0 8px 22px rgba(2, 132, 199, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.pk-emoji-settled-received {
+  background:
+    radial-gradient(circle at 28% 18%, rgba(224, 242, 254, 0.82) 0%, transparent 55%),
+    linear-gradient(145deg, rgba(255, 255, 255, 0.96) 0%, rgba(240, 249, 255, 0.9) 100%);
+  backdrop-filter: blur(12px) saturate(140%);
+  -webkit-backdrop-filter: blur(12px) saturate(140%);
+  border: 1px solid rgba(14, 165, 233, 0.24);
+  box-shadow:
+    0 6px 16px rgba(15, 23, 42, 0.08),
+    inset 0 1px 0 rgba(255, 255, 255, 0.96);
+}
+
+.dark .pk-emoji-settled-received {
+  background:
+    radial-gradient(circle at 28% 18%, rgba(56, 189, 248, 0.16) 0%, transparent 55%),
+    linear-gradient(145deg, rgba(24, 38, 50, 0.95) 0%, rgba(15, 29, 44, 0.94) 100%);
+  border: 1px solid rgba(125, 211, 252, 0.22);
+  box-shadow:
+    0 6px 18px rgba(0, 0, 0, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+
+/* PK Chat Voice Note ECG Heartbeat Waveform Animations (compositor-only) */
+@keyframes pk-ecg-scroll {
+  0% {
+    transform: translate3d(0, 0, 0);
+  }
+  100% {
+    transform: translate3d(-50%, 0, 0);
+  }
+}
+
+.animate-pk-ecg-scroll {
+  animation: pk-ecg-scroll 1.65s linear infinite;
+  will-change: transform;
+}
+
+@keyframes pk-ecg-dot-pulse {
+  0%, 100% {
+    transform: translate(-50%, -50%) scale(1);
+    opacity: 0.96;
+  }
+  50% {
+    transform: translate(-50%, -50%) scale(1.26);
+    opacity: 1;
+  }
+}
+
+.animate-pk-ecg-dot-pulse {
+  animation: pk-ecg-dot-pulse 0.9s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
@@ -957,7 +1400,3 @@
     transition-duration: 0.01ms !important;
   }
 }
-
-
-
-

@@ -92,7 +92,7 @@ export const PK_GLOBAL_ALERT_OFFICIAL_NAME = 'PK Global Alert Official';
 export const PK_EMERGENCY_ALERT_OFFICIAL_NAME = PK_GLOBAL_ALERT_OFFICIAL_NAME;
 export const EMERGENCY_ALERT_READ_CHANGED_EVENT = 'pkchat-emergency-alert-read-changed';
 export const PK_GLOBAL_ALERT_SIGN_OFF =
-  'Please take care of yourself and your family. Stay safe and follow official government guidelines. — Prashanth keransiya';
+  'Please take care of yourself and your family. Stay safe and follow official government guidelines. — PRASANTH KERANSIYA';
 
 export function isAppFounderGlobalAlertOwner(params?: {
   phoneNumber?: string | null;

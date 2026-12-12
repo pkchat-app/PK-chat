@@ -179,6 +179,8 @@ export interface ChatMessage {
   mediaPreviewData?: string;
   replyToId?: string;
   replyToText?: string;
+  replyToSender?: string;
+  occasionKey?: string;
   forwardedFrom?: string;
   deleted: boolean;
   deletedForEveryone?: boolean;

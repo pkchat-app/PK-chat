@@ -67,19 +67,6 @@ import {
   type RegisteredPhotoAccount,
 } from '../lib/photoFaceMatcher';
 import {
-  ENABLE_QA_BOT,
-  QA_BOT_CHAT_ID,
-  QA_BOT_NAME,
-  QA_BOT_TOGGLE_EVENT,
-  QA_BOT_UID,
-  buildQaBotContact,
-  buildQaBotDirectChat,
-  buildQaBotProfile,
-  buildQaBotWelcomeMessage,
-  generateQaBotReplyText,
-  isQaBotEnabled,
-} from '../lib/qaTestBot';
-import {
   initiateSosPhoneDial,
   resolveSosEmergencyDialNumber,
 } from '../hooks/useCompassAndSos';
@@ -191,6 +178,31 @@ import {
   setIntentionalDataOff,
 } from '../lib/connectivityAndDnd';
 import { triggerOfflineSimSmsSos } from '../lib/offlineSmsSos';
+import {
+  TEMP_TEST_CHAT_ENABLED,
+  TEMP_TEST_CONTACT_UID,
+  buildTempTestAutoReplyMessage,
+  buildTempTestDirectChat,
+  buildTempTestDirectoryProfile,
+  getTempTestChatId,
+  isTempTestChatId,
+} from '../lib/tempTestChat';
+import {
+  SOS_URGENT_PROTECTION_MESSAGE,
+  SosRelayChainState,
+  SosRelayContactStep,
+  PendingSosQueueItem,
+  buildSosAcknowledgementChatMessage,
+  buildSosEmergencyChatMessage,
+  enqueuePendingSosAlert,
+  getPendingSosAlerts,
+  isSosAlertAcknowledged,
+  parseSosAcknowledgementChatMessage,
+  parseSosEmergencyChatMessage,
+  recordSosReceiptAcknowledgement,
+  removePendingSosAlert,
+  sanitizePhoneForTel,
+} from '../lib/sosEmergencyEngine';
 import {
   OfflineQueuedMessageRecord,
   enqueueOfflineMessage,
@@ -423,7 +435,10 @@ interface PkChatContextValue {
     allowPhoneDiscovery?: boolean;
     userMode?: PkChatUserMode;
     allowLocalFallback?: boolean;
+    dateOfBirth?: string;
   }) => Promise<void>;
+  userDob: string;
+  saveDateOfBirth: (dob: string) => Promise<void>;
   signInMatchedOldUserByPhoto: (
     matchedAccount: RegisteredPhotoAccount,
     liveCaptureDataUrl?: string
@@ -504,9 +519,10 @@ interface PkChatContextValue {
     mediaPreviewData?: string;
     replyToId?: string;
     replyToText?: string;
+    replyToSender?: string;
+    occasionKey?: string;
     forwardedFrom?: string;
     burnAfterSeconds?: number;
-    simulateIncomingReplyFrom?: { uid: string; name: string; languageCode: string; languageName: string };
   }) => Promise<void>;
   editMessage: (messageId: string, newText: string) => Promise<boolean>;
   deleteMessage: (messageId: string) => Promise<void>;
@@ -712,7 +728,22 @@ interface PkChatContextValue {
   incomingSosSiren: EmergencySirenAlertPayload | null;
   dismissIncomingSosSiren: () => void;
   acknowledgeOnTheWaySosSiren: () => Promise<void>;
-  triggerQuickSosOneTap: () => Promise<{ sentContacts: number; hasGps: boolean; offlineSmsDispatched: boolean }>;
+  acknowledgeSosEmergencyMessage: (params: {
+    alertId: string;
+    senderUid?: string;
+    chatId?: string;
+    action?: 'opened_message' | 'tap_stop_alarm' | 'on_the_way' | 'direct_call';
+  }) => Promise<void>;
+  sosRelayStatus: SosRelayChainState | null;
+  pendingSosQueueCount: number;
+  flushPendingSosQueue: () => Promise<number>;
+  triggerQuickSosOneTap: () => Promise<{
+    sentContacts: number;
+    hasGps: boolean;
+    offlineSmsDispatched: boolean;
+    queuedOffline?: boolean;
+    alertId?: string;
+  }>;
   triggerLongPressSosSiren: (options?: { demoLocalPreview?: boolean }) => Promise<{
     sentContacts: number;
     hasGps: boolean;
@@ -1026,6 +1057,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   );
   const [incomingSosSiren, setIncomingSosSiren] = useState<EmergencySirenAlertPayload | null>(null);
   const seenSirenIdsRef = useRef<Set<string>>(new Set());
+  const unreadSosAlarmTimersRef = useRef<Map<string, number[]>>(new Map());
+  const relayTimersRef = useRef<number[]>([]);
+  const acknowledgedRelayAlertsRef = useRef<Set<string>>(new Set());
+  const [sosRelayStatus, setSosRelayStatus] = useState<SosRelayChainState | null>(null);
+  const [pendingSosQueueCount, setPendingSosQueueCount] = useState<number>(() => getPendingSosAlerts().length);
+  const flushingSosQueueRef = useRef(false);
+  const [userDob, setUserDob] = useState<string>(() => {
+    try {
+      const saved = window.localStorage.getItem('pk_user_dob') || '';
+      return /^\d{4}-\d{2}-\d{2}$/.test(saved) ? saved : '';
+    } catch {
+      return '';
+    }
+  });
   const [offlineQueuedRecords, setOfflineQueuedRecords] = useState<OfflineQueuedMessageRecord[]>(() =>
     getOfflineOutbox()
   );
@@ -1434,6 +1479,16 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         });
         setAppLanguageLocal(finalLangCode);
         setAppLanguageNameLocal(finalLangName);
+        if (remote.dateOfBirth && /^\d{4}-\d{2}-\d{2}$/.test(remote.dateOfBirth)) {
+          setUserDob(remote.dateOfBirth);
+          try {
+            window.localStorage.setItem('pk_user_dob', remote.dateOfBirth);
+            window.localStorage.setItem('pk_user_dob_confirmed', 'true');
+            window.dispatchEvent(new CustomEvent('pkchat-dob-updated', { detail: remote.dateOfBirth }));
+          } catch {
+            // Non-fatal
+          }
+        }
         setUserProfile((prev) =>
           prev
             ? {
@@ -1845,29 +1900,142 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
       if (incomingMsg.deleted || !incomingMsg.senderId || incomingMsg.senderId === uid) return;
 
-      const sirenMeta = parseSosSirenChatPayload(incomingMsg.originalText || '');
-      if (sirenMeta && !seenSirenIdsRef.current.has(sirenMeta.alertId)) {
-        seenSirenIdsRef.current.add(sirenMeta.alertId);
-        setIncomingSosSiren({
-          alertId: sirenMeta.alertId,
-          senderUid: incomingMsg.senderId,
-          senderName: sirenMeta.senderName || incomingMsg.senderName || 'Emergency Contact',
-          latitude: sirenMeta.latitude,
-          longitude: sirenMeta.longitude,
-          accuracyMeters: sirenMeta.accuracyMeters,
-          recipientUids: [uid],
-          recipientPhones: [],
-          createdAtMs: Date.now(),
-          mode: 'urgent_siren',
+      const ackMeta = parseSosAcknowledgementChatMessage(incomingMsg.originalText || '');
+      if (ackMeta && ackMeta.alertId) {
+        acknowledgedRelayAlertsRef.current.add(ackMeta.alertId);
+        relayTimersRef.current.forEach((tId) => window.clearTimeout(tId));
+        relayTimersRef.current = [];
+        setSosRelayStatus((prev) => {
+          if (!prev || prev.alertId !== ackMeta.alertId) return prev;
+          return {
+            ...prev,
+            acknowledgedBy: ackMeta.responderName,
+            acknowledgedAt: Date.now(),
+            steps: prev.steps.map((s) =>
+              s.contactName.toLowerCase() === ackMeta.responderName.toLowerCase() ||
+              s.status === 'delivered' ||
+              s.status === 'sending'
+                ? { ...s, status: 'acknowledged', acknowledgedAt: Date.now(), note: 'Acknowledged receipt' }
+                : s
+            ),
+          };
         });
-        startUrgentSosSiren();
-        return;
       }
 
       const isActivelyViewingThread =
         activeChatIdRef.current === incomingMsg.chatId &&
         (activeScreenRef.current === 'individual_chat' || activeScreenRef.current === 'group_chat') &&
         (typeof document === 'undefined' || !document.hidden);
+
+      const emergencySosMeta = parseSosEmergencyChatMessage(incomingMsg.originalText || '');
+      const sirenMeta = !emergencySosMeta ? parseSosSirenChatPayload(incomingMsg.originalText || '') : null;
+      const incomingAlertId = emergencySosMeta?.alertId || sirenMeta?.alertId || '';
+
+      if (incomingAlertId && !seenSirenIdsRef.current.has(incomingAlertId) && !isSosAlertAcknowledged(incomingAlertId)) {
+        seenSirenIdsRef.current.add(incomingAlertId);
+        const resolvedSenderName =
+          emergencySosMeta?.senderName ||
+          sirenMeta?.senderName ||
+          incomingMsg.senderName ||
+          'Emergency Contact';
+        const resolvedPhone = emergencySosMeta?.senderPhone || sirenMeta?.senderPhone || '';
+        const resolvedTs = emergencySosMeta?.timestampIso || sirenMeta?.timestampIso || new Date().toISOString();
+        const resolvedLat = emergencySosMeta?.lat ?? sirenMeta?.latitude;
+        const resolvedLng = emergencySosMeta?.lng ?? sirenMeta?.longitude;
+
+        if (isActivelyViewingThread) {
+          // Recipient is already viewing this exact SOS thread -> log receipt immediately, no unread alarm
+          recordSosReceiptAcknowledgement({
+            alertId: incomingAlertId,
+            acknowledgedBy: userProfile?.fullName || uid,
+            acknowledgedAt: Date.now(),
+            chatId: incomingMsg.chatId,
+            action: 'opened_message',
+          });
+          void updateSosAlertInSupabase(incomingAlertId, {
+            acknowledgedBy: userProfile?.fullName || uid,
+            acknowledgedAtIso: new Date().toISOString(),
+          }).catch(() => {});
+          return;
+        }
+
+        const payload: EmergencySirenAlertPayload = {
+          alertId: incomingAlertId,
+          senderUid: incomingMsg.senderId,
+          senderName: resolvedSenderName,
+          senderPhone: resolvedPhone || undefined,
+          urgentMessage: SOS_URGENT_PROTECTION_MESSAGE,
+          timestampIso: resolvedTs,
+          chatId: incomingMsg.chatId,
+          relayStep: emergencySosMeta?.relayStep,
+          liveTrackingUrl: emergencySosMeta?.liveTrackingUrl,
+          unreadAlarmPending: true,
+          latitude: typeof resolvedLat === 'number' ? resolvedLat : undefined,
+          longitude: typeof resolvedLng === 'number' ? resolvedLng : undefined,
+          accuracyMeters: sirenMeta?.accuracyMeters,
+          recipientUids: [uid],
+          recipientPhones: resolvedPhone ? [resolvedPhone] : [],
+          createdAtMs: Date.now(),
+          mode: sirenMeta ? 'urgent_siren' : 'quick_tap',
+        };
+        setIncomingSosSiren(payload);
+
+        // Emergency-only Unread Alarm (10s to 1 min): if recipient does not open within 10s,
+        // trigger distinct emergency alarm inside PKCHAT (bypasses DND/muted notifications) and re-alert at 30s & 55s.
+        const fireUnreadEmergencyAlarm = () => {
+          const alreadyOpened =
+            isSosAlertAcknowledged(incomingAlertId) ||
+            (activeChatIdRef.current === incomingMsg.chatId &&
+              (activeScreenRef.current === 'individual_chat' || activeScreenRef.current === 'group_chat') &&
+              (typeof document === 'undefined' || !document.hidden));
+          if (alreadyOpened) {
+            const timers = unreadSosAlarmTimersRef.current.get(incomingAlertId) || [];
+            timers.forEach((tId) => window.clearTimeout(tId));
+            unreadSosAlarmTimersRef.current.delete(incomingAlertId);
+            return;
+          }
+          startUrgentSosSiren();
+          try {
+            if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+              navigator.vibrate([450, 180, 450, 180, 600]);
+            }
+            if (
+              typeof window !== 'undefined' &&
+              'Notification' in window &&
+              Notification.permission === 'granted'
+            ) {
+              const notif = new Notification(`🚨 SOS EMERGENCY: ${resolvedSenderName}`, {
+                body: `${SOS_URGENT_PROTECTION_MESSAGE}${resolvedPhone ? ` · Call ${resolvedPhone}` : ''}`,
+                icon: '/icon-192.png',
+                badge: '/icon-192.png',
+                tag: `pkchat-sos-${incomingAlertId}`,
+                requireInteraction: true,
+              });
+              notif.onclick = () => {
+                window.focus();
+                stopUrgentSosSiren();
+                setActiveChatId(incomingMsg.chatId);
+                setActiveChatType('direct');
+                setActiveScreenState('individual_chat');
+              };
+            }
+          } catch {
+            // Non-fatal within browser permission limits
+          }
+        };
+
+        // Schedule unread alarm strictly within 10s to 1 min window (10s initial, 30s & 55s follow-ups if still unread)
+        const existingTimers = unreadSosAlarmTimersRef.current.get(incomingAlertId) || [];
+        existingTimers.forEach((tId) => window.clearTimeout(tId));
+        const t10 = window.setTimeout(fireUnreadEmergencyAlarm, 10_000);
+        const t30 = window.setTimeout(fireUnreadEmergencyAlarm, 30_000);
+        const t55 = window.setTimeout(fireUnreadEmergencyAlarm, 55_000);
+        unreadSosAlarmTimersRef.current.set(incomingAlertId, [t10, t30, t55]);
+        if (sirenMeta) {
+          startUrgentSosSiren();
+        }
+        return;
+      }
 
       if (!isActivelyViewingThread) {
         playNotificationTone(incomingMsg.chatType === 'group' ? 'group_message' : 'direct_message');
@@ -1942,22 +2110,49 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             : [...prev, normalizedIncoming]
         );
         if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId) {
-          setDirectChats((prev) =>
-            prev.map((chat) =>
-              chat.chatId === normalizedIncoming.chatId
-                ? {
-                    ...chat,
-                    lastMessage: (
-                      normalizedIncoming.originalText ||
-                      normalizedIncoming.mediaName ||
-                      'Message'
-                    ).slice(0, 120),
+          const previewBody = (
+            normalizedIncoming.originalText ||
+            normalizedIncoming.mediaName ||
+            (normalizedIncoming.messageType === 'voice'
+              ? 'Voice message'
+              : normalizedIncoming.messageType === 'image'
+                ? 'Photo'
+                : normalizedIncoming.messageType === 'video'
+                  ? 'Video'
+                  : 'Message')
+          ).slice(0, 120);
+          setDirectChats((prev) => {
+            const exists = prev.some((chat) => chat.chatId === normalizedIncoming.chatId);
+            const nextChats = exists
+              ? prev.map((chat) =>
+                  chat.chatId === normalizedIncoming.chatId
+                    ? {
+                        ...chat,
+                        lastMessage: previewBody,
+                        lastSenderId: normalizedIncoming.senderId,
+                        updatedAt: normalizedIncoming.createdAt,
+                      }
+                    : chat
+                )
+              : [
+                  {
+                    chatId: normalizedIncoming.chatId,
+                    participantIds:
+                      normalizedIncoming.participantIds?.length > 0
+                        ? normalizedIncoming.participantIds
+                        : [uid, normalizedIncoming.senderId].filter(Boolean),
+                    createdBy: normalizedIncoming.senderId || uid,
+                    title: normalizedIncoming.senderName || 'Direct Chat',
+                    lastMessage: previewBody,
                     lastSenderId: normalizedIncoming.senderId,
+                    e2eeEnabled: true,
                     updatedAt: normalizedIncoming.createdAt,
-                  }
-                : chat
-            )
-          );
+                  },
+                  ...prev,
+                ];
+            saveLocalDirectChats(nextChats);
+            return nextChats;
+          });
         }
       },
       (receipt) => {
@@ -2053,9 +2248,51 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         } else {
           void saveLocalFirstMessage(incomingMsg);
         }
+        const normalizedIncoming: ChatMessage =
+          uid &&
+          uid !== 'pkchat_local_user' &&
+          incomingMsg.senderId &&
+          incomingMsg.senderId !== uid &&
+          !incomingMsg.deliveredTo?.includes(uid)
+            ? {
+                ...incomingMsg,
+                deliveredTo: Array.from(new Set([...(incomingMsg.deliveredTo || []), uid])),
+              }
+            : incomingMsg;
         setMessages((prev) =>
-          prev.some((m) => m.messageId === incomingMsg.messageId) ? prev : [...prev, incomingMsg]
+          prev.some((m) => m.messageId === normalizedIncoming.messageId)
+            ? prev.map((m) =>
+                m.messageId === normalizedIncoming.messageId
+                  ? mergeMessageRecord(m, normalizedIncoming)
+                  : m
+              )
+            : [...prev, normalizedIncoming]
         );
+        if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId) {
+          const previewBody = (
+            normalizedIncoming.originalText ||
+            normalizedIncoming.mediaName ||
+            (normalizedIncoming.messageType === 'voice'
+              ? 'Voice message'
+              : normalizedIncoming.messageType === 'image'
+                ? 'Photo'
+                : normalizedIncoming.messageType === 'video'
+                  ? 'Video'
+                  : 'Message')
+          ).slice(0, 120);
+          setDirectChats((prev) =>
+            prev.map((chat) =>
+              chat.chatId === normalizedIncoming.chatId
+                ? {
+                    ...chat,
+                    lastMessage: previewBody,
+                    lastSenderId: normalizedIncoming.senderId,
+                    updatedAt: normalizedIncoming.createdAt,
+                  }
+                : chat
+            )
+          );
+        }
       },
       (receipt) => {
         setMessages((prev) =>
@@ -3717,7 +3954,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       allowPhoneDiscovery?: boolean;
       userMode?: PkChatUserMode;
       allowLocalFallback?: boolean;
+      dateOfBirth?: string;
     }) => {
+      const cleanOnboardingDob =
+        typeof params.dateOfBirth === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(params.dateOfBirth.trim())
+          ? params.dateOfBirth.trim()
+          : '';
+      if (cleanOnboardingDob) {
+        setUserDob(cleanOnboardingDob);
+        try {
+          window.localStorage.setItem('pk_user_dob', cleanOnboardingDob);
+          window.localStorage.setItem('pk_user_dob_confirmed', 'true');
+          window.dispatchEvent(new CustomEvent('pkchat-dob-updated', { detail: cleanOnboardingDob }));
+        } catch {
+          // Non-fatal
+        }
+      }
       const rawPhone = (
         params.phoneNumber ||
         supabaseUser?.phone ||
@@ -3863,6 +4115,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           dialCode: params.country.dialCode,
           preferredLanguage: params.preferredLanguageCode,
           preferredLanguageName: params.preferredLanguageName,
+          ...(cleanOnboardingDob ? { dateOfBirth: cleanOnboardingDob } : {}),
           lastSeenIso: nowIso,
         });
         setSupabaseUser((prev) =>
@@ -4605,29 +4858,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     });
   }, [addContact, contacts, directoryProfiles, outgoingContactRequests, supabaseUser?.id, userProfile?.uid]);
 
-  const [qaBotActive, setQaBotActive] = useState<boolean>(() => isQaBotEnabled());
-
-  useEffect(() => {
-    if (!ENABLE_QA_BOT || typeof window === 'undefined') return;
-    const onToggle = () => setQaBotActive(isQaBotEnabled());
-    window.addEventListener(QA_BOT_TOGGLE_EVENT, onToggle);
-    return () => window.removeEventListener(QA_BOT_TOGGLE_EVENT, onToggle);
-  }, []);
-
   const startDirectChat = useCallback(
     async (targetUser: UserProfile) => {
       const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
-      if (ENABLE_QA_BOT && isQaBotEnabled() && targetUser.uid === QA_BOT_UID) {
-        setMessages((prev) =>
-          prev.some((m) => m.chatId === QA_BOT_CHAT_ID)
-            ? prev
-            : [...prev, buildQaBotWelcomeMessage(uid)]
-        );
-        setActiveChatId(QA_BOT_CHAT_ID);
-        setActiveChatType('direct');
-        setActiveScreenState('individual_chat');
-        return QA_BOT_CHAT_ID;
-      }
       const sorted = [uid, targetUser.uid].sort();
       const chatId = `chat_${sorted[0]}_${sorted[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
       setDirectChats((prev) => {
@@ -4690,21 +4923,18 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       mediaPreviewData?: string;
       replyToId?: string;
       replyToText?: string;
+      replyToSender?: string;
+      occasionKey?: string;
       forwardedFrom?: string;
       burnAfterSeconds?: number;
-      simulateIncomingReplyFrom?: { uid: string; name: string; languageCode: string; languageName: string };
     }) => {
       if (globalSecurityState.status === 'LOCKDOWN') {
         throw new Error('Message sending is temporarily paused during Emergency Security Lockdown. Your chat history remains safe.');
       }
       const uid = userProfile?.uid || 'pkchat_local_user';
       const senderId = uid;
-      const senderName = params.simulateIncomingReplyFrom
-        ? `${params.simulateIncomingReplyFrom.name} (Cross-Language Partner)`
-        : userProfile?.fullName || 'PK User';
-      const senderLanguage = params.simulateIncomingReplyFrom
-        ? params.simulateIncomingReplyFrom.languageCode
-        : userProfile?.preferredLanguage || 'en';
+      const senderName = userProfile?.fullName || 'PK User';
+      const senderLanguage = userProfile?.preferredLanguage || 'en';
 
       const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const useE2ee = Boolean(params.e2eeEnabled);
@@ -4745,6 +4975,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             : undefined,
         replyToId: params.replyToId,
         replyToText: params.replyToText?.slice(0, 300),
+        replyToSender: params.replyToSender?.slice(0, 100),
+        occasionKey: params.occasionKey?.slice(0, 64),
         forwardedFrom: params.forwardedFrom?.slice(0, 100),
         ...(burnAfterSeconds && expiresAtMs ? { burnAfterSeconds, expiresAtMs } : {}),
         deleted: false,
@@ -4757,86 +4989,97 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setMessages((prev) =>
         prev.some((m) => m.messageId === messageId) ? prev : [...prev, localMsg]
       );
+      const isTempTestChat = isTempTestChatId(params.chatId);
       const previewText =
-        params.text.trim().slice(0, 120) ||
-        (params.messageType === 'video'
-          ? 'Video'
-          : params.messageType === 'image'
-            ? 'Photo'
-            : '');
-      setDirectChats((prev) =>
-        prev.map((c) =>
-          c.chatId === params.chatId
-            ? { ...c, lastMessage: previewText, lastSenderId: senderId }
-            : c
-        )
-      );
-
-      // Removable PK QA Bot local interactive echo/reply (never writes test noise to Supabase)
-      const isQaBotConversation =
-        ENABLE_QA_BOT &&
-        isQaBotEnabled() &&
-        (params.chatId === QA_BOT_CHAT_ID || params.participantIds.includes(QA_BOT_UID));
-
-      if (isQaBotConversation) {
-        // Step 1: Dual grey ticks (Delivered)
-        window.setTimeout(() => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.messageId === messageId
-                ? { ...m, deliveredTo: Array.from(new Set([...(m.deliveredTo || []), QA_BOT_UID])) }
-                : m
-            )
+        params.messageType === 'voice'
+          ? ''
+          : params.text.trim().slice(0, 120) ||
+            (params.messageType === 'video'
+              ? 'Video'
+              : params.messageType === 'image'
+                ? 'Photo'
+                : '');
+      setDirectChats((prev) => {
+        const exists = prev.some((c) => c.chatId === params.chatId);
+        if (exists) {
+          return prev.map((c) =>
+            c.chatId === params.chatId
+              ? { ...c, lastMessage: previewText, lastSenderId: senderId, updatedAt: localMsg.createdAt }
+              : c
           );
-        }, 350);
+        }
+        if (isTempTestChat) {
+          return [
+            {
+              ...buildTempTestDirectChat(uid),
+              lastMessage: previewText,
+              lastSenderId: senderId,
+              updatedAt: localMsg.createdAt,
+            },
+            ...prev,
+          ];
+        }
+        return prev;
+      });
 
-        // Step 2: Dual blue ticks (Read)
+      if (isTempTestChat) {
+        const replyDelayMs = params.messageType === 'voice' ? 900 : 650;
         window.setTimeout(() => {
-          setMessages((prev) =>
-            prev.map((m) =>
-              m.messageId === messageId
-                ? {
-                    ...m,
-                    deliveredTo: Array.from(new Set([...(m.deliveredTo || []), QA_BOT_UID])),
-                    readBy: Array.from(new Set([...(m.readBy || []), QA_BOT_UID])),
-                  }
-                : m
-            )
-          );
-        }, 720);
-
-        // Step 3: Interactive QA Bot reply (mirrors 3D animation triggers, ECG voice notes, Tanglish & media)
-        window.setTimeout(() => {
-          const reply = generateQaBotReplyText({
-            text: params.text,
-            messageType: params.messageType,
-            mediaName: params.mediaName,
-          });
-          const botReplyMsg: ChatMessage = {
-            messageId: `msg_qabot_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            chatId: QA_BOT_CHAT_ID,
-            chatType: 'direct',
-            participantIds: [uid, QA_BOT_UID],
-            senderId: QA_BOT_UID,
-            senderName: QA_BOT_NAME,
-            senderLanguage: reply.languageCode,
-            messageType: 'text',
-            originalText: reply.text,
-            e2eeEnabled: true,
-            deleted: false,
-            deliveredTo: [QA_BOT_UID, uid],
-            readBy: [QA_BOT_UID],
-            createdAt: new Date().toISOString(),
-          };
-          setMessages((prev) => [...prev, botReplyMsg]);
-          setDirectChats((prev) =>
-            prev.map((c) =>
-              c.chatId === QA_BOT_CHAT_ID
-                ? { ...c, lastMessage: reply.text.slice(0, 120), lastSenderId: QA_BOT_UID, updatedAt: botReplyMsg.createdAt }
-                : c
-            )
-          );
-        }, 1150);
+          try {
+            const replyMsg = buildTempTestAutoReplyMessage({
+              chatId: params.chatId,
+              myUid: uid,
+              outgoingMsg: localMsg,
+            });
+            void saveLocalFirstMessage(replyMsg);
+            setMessages((prev) => {
+              const safePrev = Array.isArray(prev) ? prev : [];
+              const withReceipts = safePrev.map((m) =>
+                m.messageId === messageId
+                  ? {
+                      ...m,
+                      deliveredTo: Array.from(new Set([...(m.deliveredTo || [uid]), TEMP_TEST_CONTACT_UID])),
+                      readBy: Array.from(new Set([...(m.readBy || [uid]), TEMP_TEST_CONTACT_UID])),
+                    }
+                  : m
+              );
+              return withReceipts.some((m) => m.messageId === replyMsg.messageId)
+                ? withReceipts
+                : [...withReceipts, replyMsg];
+            });
+            const replyPreview =
+              replyMsg.messageType === 'voice'
+                ? ''
+                : (replyMsg.originalText || '').trim().slice(0, 120);
+            setDirectChats((prev) => {
+              const safePrev = Array.isArray(prev) ? prev : [];
+              const exists = safePrev.some((c) => c.chatId === params.chatId);
+              if (exists) {
+                return safePrev.map((c) =>
+                  c.chatId === params.chatId
+                    ? {
+                        ...c,
+                        lastMessage: replyPreview,
+                        lastSenderId: TEMP_TEST_CONTACT_UID,
+                        updatedAt: replyMsg.createdAt,
+                      }
+                    : c
+                );
+              }
+              return [
+                {
+                  ...buildTempTestDirectChat(uid),
+                  lastMessage: replyPreview,
+                  lastSenderId: TEMP_TEST_CONTACT_UID,
+                  updatedAt: replyMsg.createdAt,
+                },
+                ...safePrev,
+              ];
+            });
+          } catch {
+            // Non-fatal auto-reply safeguard
+          }
+        }, replyDelayMs);
         return;
       }
 
@@ -4859,6 +5102,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             : undefined,
         replyToId: params.replyToId,
         replyToText: params.replyToText?.slice(0, 300),
+        replyToSender: params.replyToSender?.slice(0, 100),
+        occasionKey: params.occasionKey?.slice(0, 64),
         expiresAtMs,
       });
     },
@@ -5829,61 +6074,208 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, [supabaseUser?.id, userProfile?.uid]);
 
-  const dismissIncomingSosSiren = useCallback(() => {
-    stopUrgentSosSiren();
-    setIncomingSosSiren(null);
+  const saveDateOfBirth = useCallback(
+    async (rawDob: string) => {
+      const cleaned = rawDob.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) return;
+      setUserDob(cleaned);
+      try {
+        window.localStorage.setItem('pk_user_dob', cleaned);
+        window.localStorage.setItem('pk_user_dob_confirmed', 'true');
+        window.dispatchEvent(new CustomEvent('pkchat-dob-updated', { detail: cleaned }));
+      } catch {
+        // Non-fatal
+      }
+      const uid = supabaseUser?.id || userProfile?.uid;
+      if (uid) {
+        await saveProfileToSupabase({
+          uid,
+          displayName: userProfile?.fullName || 'PK Chat Member',
+          email: supabaseUser?.email || userAccount?.email || undefined,
+          phoneNumber: userAccount?.phoneNumber || supabaseUser?.phone || undefined,
+          country: userProfile?.country || selectedCountry.name,
+          dialCode: userAccount?.countryDialCode || selectedCountry.dialCode,
+          preferredLanguage: userProfile?.preferredLanguage || appLanguage || 'en',
+          preferredLanguageName: userProfile?.preferredLanguageName || appLanguageName || 'English',
+          dateOfBirth: cleaned,
+          lastSeenIso: new Date().toISOString(),
+        }).catch(() => {});
+      }
+    },
+    [
+      appLanguage,
+      appLanguageName,
+      selectedCountry.dialCode,
+      selectedCountry.name,
+      supabaseUser?.email,
+      supabaseUser?.id,
+      supabaseUser?.phone,
+      userAccount?.countryDialCode,
+      userAccount?.email,
+      userAccount?.phoneNumber,
+      userProfile?.country,
+      userProfile?.fullName,
+      userProfile?.preferredLanguage,
+      userProfile?.preferredLanguageName,
+      userProfile?.uid,
+    ]
+  );
+
+  const clearUnreadSosAlarmTimers = useCallback((alertId?: string) => {
+    if (alertId) {
+      const timers = unreadSosAlarmTimersRef.current.get(alertId) || [];
+      timers.forEach((tId) => window.clearTimeout(tId));
+      unreadSosAlarmTimersRef.current.delete(alertId);
+      return;
+    }
+    unreadSosAlarmTimersRef.current.forEach((timers) => {
+      timers.forEach((tId) => window.clearTimeout(tId));
+    });
+    unreadSosAlarmTimersRef.current.clear();
   }, []);
+
+  const acknowledgeSosEmergencyMessage = useCallback(
+    async (params: {
+      alertId: string;
+      senderUid?: string;
+      chatId?: string;
+      action?: 'opened_message' | 'tap_stop_alarm' | 'on_the_way' | 'direct_call';
+    }) => {
+      const { alertId, senderUid, chatId, action = 'opened_message' } = params;
+      stopUrgentSosSiren();
+      clearUnreadSosAlarmTimers(alertId);
+      setIncomingSosSiren((prev) => (prev && prev.alertId === alertId ? null : prev));
+
+      if (!alertId || isSosAlertAcknowledged(alertId)) return;
+      const responderName = userProfile?.fullName || 'PK Chat Contact';
+      const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
+      const nowIso = new Date().toISOString();
+
+      recordSosReceiptAcknowledgement({
+        alertId,
+        acknowledgedBy: responderName,
+        acknowledgedAt: Date.now(),
+        chatId,
+        action,
+      });
+
+      void updateSosAlertInSupabase(alertId, {
+        acknowledgedBy: responderName,
+        acknowledgedAtIso: nowIso,
+      }).catch(() => {});
+
+      if (!uid) return;
+      const ackMessage =
+        action === 'on_the_way'
+          ? formatSosOnTheWayMessage(responderName)
+          : buildSosAcknowledgementChatMessage({
+              alertId,
+              responderName,
+              action,
+            });
+
+      const targetChat =
+        (chatId ? directChats.find((c) => c.chatId === chatId) : undefined) ||
+        (senderUid
+          ? directChats.find(
+              (c) => c.participantIds.includes(senderUid) && c.participantIds.includes(uid)
+            )
+          : undefined);
+
+      if (targetChat) {
+        await sendMessage({
+          chatId: targetChat.chatId,
+          chatType: 'direct',
+          participantIds: targetChat.participantIds,
+          text: ackMessage,
+          e2eeEnabled: true,
+        }).catch(() => {});
+        return;
+      }
+
+      if (senderUid) {
+        const targetProfile = directoryProfiles.find((p) => p.uid === senderUid);
+        if (targetProfile) {
+          try {
+            const newChatId = await startDirectChat(targetProfile);
+            await sendMessage({
+              chatId: newChatId,
+              chatType: 'direct',
+              participantIds: [uid, targetProfile.uid].sort(),
+              text: ackMessage,
+              e2eeEnabled: true,
+            });
+          } catch {
+            // non-fatal
+          }
+        }
+      }
+    },
+    [
+      clearUnreadSosAlarmTimers,
+      directChats,
+      directoryProfiles,
+      isLocalPreviewSession,
+      sendMessage,
+      startDirectChat,
+      supabaseUser?.id,
+      userProfile?.fullName,
+      userProfile?.uid,
+    ]
+  );
+
+  // Stop any active SOS unread alarm the instant the recipient opens the SOS emergency chat thread
+  useEffect(() => {
+    if (!incomingSosSiren) return;
+    if (
+      incomingSosSiren.chatId &&
+      activeChatId === incomingSosSiren.chatId &&
+      (activeScreen === 'individual_chat' || activeScreen === 'group_chat')
+    ) {
+      void acknowledgeSosEmergencyMessage({
+        alertId: incomingSosSiren.alertId,
+        senderUid: incomingSosSiren.senderUid,
+        chatId: incomingSosSiren.chatId,
+        action: 'opened_message',
+      });
+    }
+  }, [acknowledgeSosEmergencyMessage, activeChatId, activeScreen, incomingSosSiren]);
+
+  const dismissIncomingSosSiren = useCallback(() => {
+    const current = incomingSosSiren;
+    stopUrgentSosSiren();
+    if (current?.alertId) {
+      clearUnreadSosAlarmTimers(current.alertId);
+      recordSosReceiptAcknowledgement({
+        alertId: current.alertId,
+        acknowledgedBy: userProfile?.fullName || supabaseUser?.id || 'recipient',
+        acknowledgedAt: Date.now(),
+        chatId: current.chatId,
+        action: 'tap_stop_alarm',
+      });
+    }
+    setIncomingSosSiren(null);
+  }, [clearUnreadSosAlarmTimers, incomingSosSiren, supabaseUser?.id, userProfile?.fullName]);
 
   const acknowledgeOnTheWaySosSiren = useCallback(async () => {
     const current = incomingSosSiren;
     stopUrgentSosSiren();
-    setIncomingSosSiren(null);
-    if (!current) return;
-    const responderName = userProfile?.fullName || 'PK Chat Contact';
-    const ackText = formatSosOnTheWayMessage(responderName);
-    const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
-    if (!uid) return;
-
-    const matchingChat = directChats.find(
-      (c) => c.participantIds.includes(current.senderUid) && c.participantIds.includes(uid)
-    );
-    if (matchingChat) {
-      await sendMessage({
-        chatId: matchingChat.chatId,
-        chatType: 'direct',
-        participantIds: matchingChat.participantIds,
-        text: ackText,
-        e2eeEnabled: true,
-      }).catch(() => {});
+    if (!current) {
+      setIncomingSosSiren(null);
       return;
     }
-
-    const targetProfile = directoryProfiles.find((p) => p.uid === current.senderUid);
-    if (targetProfile) {
-      try {
-        const chatId = await startDirectChat(targetProfile);
-        await sendMessage({
-          chatId,
-          chatType: 'direct',
-          participantIds: [uid, targetProfile.uid].sort(),
-          text: ackText,
-          e2eeEnabled: true,
-        });
-      } catch {
-        // non-fatal
-      }
+    await acknowledgeSosEmergencyMessage({
+      alertId: current.alertId,
+      senderUid: current.senderUid,
+      chatId: current.chatId,
+      action: 'on_the_way',
+    });
+    if (current.chatId) {
+      setActiveChatId(current.chatId);
+      setActiveChatType('direct');
+      setActiveScreenState('individual_chat');
     }
-  }, [
-    directoryProfiles,
-    directChats,
-    incomingSosSiren,
-    isLocalPreviewSession,
-    sendMessage,
-    startDirectChat,
-    supabaseUser?.id,
-    userProfile?.fullName,
-    userProfile?.uid,
-  ]);
+  }, [acknowledgeSosEmergencyMessage, incomingSosSiren]);
 
   const matchEmergencyContactsToProfiles = useCallback(() => {
     const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
@@ -5922,29 +6314,406 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, [contacts, directChats, directoryProfiles, emergencyContacts, isLocalPreviewSession, supabaseUser?.id, userProfile?.uid]);
 
+  const dispatchSosToPeerUid = useCallback(
+    async (params: {
+      uid: string;
+      peerUid: string;
+      alertId: string;
+      senderName: string;
+      senderPhone: string;
+      lat: number | null;
+      lng: number | null;
+      timestampIso: string;
+      liveTrackingUrl?: string;
+      relayStep: number;
+      relayNote?: string;
+    }): Promise<boolean> => {
+      try {
+        const sorted = [params.uid, params.peerUid].sort();
+        const existing = directChats.find(
+          (c) => c.participantIds.includes(params.peerUid) && c.participantIds.includes(params.uid)
+        );
+        const chatId =
+          existing?.chatId ||
+          `chat_${sorted[0]}_${sorted[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+        if (!existing) {
+          const peerProf = directoryProfiles.find((p) => p.uid === params.peerUid);
+          setDirectChats((prev) =>
+            prev.some((c) => c.chatId === chatId)
+              ? prev
+              : [
+                  {
+                    chatId,
+                    participantIds: sorted,
+                    createdBy: params.uid,
+                    title: peerProf?.fullName || 'Emergency Contact',
+                    e2eeEnabled: true,
+                  },
+                  ...prev,
+                ]
+          );
+        }
+        const sosMessageText = buildSosEmergencyChatMessage({
+          alertId: params.alertId,
+          senderName: params.senderName,
+          senderPhone: params.senderPhone,
+          lat: params.lat,
+          lng: params.lng,
+          timestampIso: params.timestampIso,
+          liveTrackingUrl: params.liveTrackingUrl,
+          relayStep: params.relayStep,
+          relayNote: params.relayNote,
+        });
+        await sendMessage({
+          chatId,
+          chatType: 'direct',
+          participantIds: sorted,
+          text: sosMessageText,
+          e2eeEnabled: true,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    [directChats, directoryProfiles, sendMessage]
+  );
+
+  const runSosRelayChain = useCallback(
+    async (params: {
+      alertId: string;
+      uid: string;
+      senderName: string;
+      senderPhone: string;
+      lat: number | null;
+      lng: number | null;
+      accuracyMeters?: number;
+      timestampIso: string;
+      liveTrackingUrl?: string;
+      expiresAtMs: number;
+    }) => {
+      // Clear any previous relay timers
+      relayTimersRef.current.forEach((tId) => window.clearTimeout(tId));
+      relayTimersRef.current = [];
+
+      const { selectedContacts, targetPeerUids, phones } = matchEmergencyContactsToProfiles();
+      const onlineSet = new Set(onlineUserIds);
+      const phoneDigits = (raw?: string) => (raw || '').replace(/\D/g, '').slice(-8);
+
+      const steps: SosRelayContactStep[] = selectedContacts.slice(0, 3).map((ec, idx) => {
+        const ecName = ec.name.trim().toLowerCase();
+        const ecDigits = phoneDigits(ec.phone);
+        const matchedProfile = directoryProfiles.find((p) => {
+          if (p.uid === params.uid) return false;
+          const nameMatch = ecName && p.fullName.trim().toLowerCase() === ecName;
+          const contactMatch = contacts.find((c) => c.contactUid === p.uid);
+          const phoneMatch =
+            ecDigits && contactMatch?.phoneMasked && phoneDigits(contactMatch.phoneMasked) === ecDigits;
+          return Boolean(nameMatch || phoneMatch);
+        });
+        const linkedUserId = matchedProfile?.uid || targetPeerUids[idx] || undefined;
+        return {
+          order: (idx + 1) as 1 | 2 | 3,
+          contactId: ec.id,
+          contactName: ec.name,
+          phoneNumber: ec.phone,
+          linkedUserId,
+          status: 'pending',
+        };
+      });
+
+      const mapsUrl =
+        params.lat !== null && params.lng !== null
+          ? `https://www.google.com/maps?q=${params.lat.toFixed(6)},${params.lng.toFixed(6)}`
+          : undefined;
+
+      const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+
+      if (isOfflineNow) {
+        const queuedSteps: SosRelayContactStep[] = steps.map((s) => ({
+          ...s,
+          status: 'queued_offline',
+          note: 'Queued locally — will send automatically when data returns',
+        }));
+        const queuedItem: PendingSosQueueItem = {
+          alertId: params.alertId,
+          createdAt: Date.now(),
+          senderUid: params.uid,
+          senderName: params.senderName,
+          senderPhone: params.senderPhone,
+          urgentMessage: SOS_URGENT_PROTECTION_MESSAGE,
+          lat: params.lat,
+          lng: params.lng,
+          accuracyMeters: params.accuracyMeters,
+          mapsUrl,
+          liveTrackingUrl: params.liveTrackingUrl,
+          contactIds: selectedContacts.map((c) => c.id),
+          contactSummary: steps.map((s) => ({
+            order: s.order,
+            id: s.contactId,
+            name: s.contactName,
+            phone: s.phoneNumber,
+          })),
+        };
+        const updatedQueue = enqueuePendingSosAlert(queuedItem);
+        setPendingSosQueueCount(updatedQueue.length);
+        setSosRelayStatus({
+          alertId: params.alertId,
+          startedAt: Date.now(),
+          senderPhone: params.senderPhone,
+          urgentMessage: SOS_URGENT_PROTECTION_MESSAGE,
+          lat: params.lat,
+          lng: params.lng,
+          accuracyMeters: params.accuracyMeters,
+          mapsUrl,
+          liveTrackingUrl: params.liveTrackingUrl,
+          steps: queuedSteps,
+          activeStepOrder: 1,
+          escalatedToCenter: false,
+          queuedOffline: true,
+        });
+
+        let offlineSmsDispatched = false;
+        if (!isIntentionalDataOff() && phones.length > 0) {
+          const smsRes = triggerOfflineSimSmsSos({
+            senderName: params.senderName,
+            recipients: phones,
+            latitude: params.lat ?? undefined,
+            longitude: params.lng ?? undefined,
+            accuracyMeters: params.accuracyMeters,
+            note: `${SOS_URGENT_PROTECTION_MESSAGE} Call ${params.senderPhone || 'sender'}.`,
+          });
+          offlineSmsDispatched = smsRes.dispatchedVia !== 'none';
+        }
+
+        return {
+          sentContacts: 0,
+          offlineSmsDispatched,
+          queuedOffline: true,
+        };
+      }
+
+      const workingSteps: SosRelayContactStep[] = [...steps];
+      const syncRelayState = (activeOrder: 1 | 2 | 3 | 4, escalated = false, escalationNote?: string) => {
+        const snapshot: SosRelayChainState = {
+          alertId: params.alertId,
+          startedAt: Date.now(),
+          senderPhone: params.senderPhone,
+          urgentMessage: SOS_URGENT_PROTECTION_MESSAGE,
+          lat: params.lat,
+          lng: params.lng,
+          accuracyMeters: params.accuracyMeters,
+          mapsUrl,
+          liveTrackingUrl: params.liveTrackingUrl,
+          steps: workingSteps.map((s) => ({ ...s })),
+          activeStepOrder: activeOrder,
+          escalatedToCenter: escalated,
+          escalationNote,
+          queuedOffline: false,
+        };
+        setSosRelayStatus(snapshot);
+        void updateSosAlertInSupabase(params.alertId, {
+          relayChain: snapshot.steps,
+          escalatedToCenter: escalated,
+        }).catch(() => {});
+      };
+
+      const escalateToInnerEmergencyChain = async () => {
+        if (acknowledgedRelayAlertsRef.current.has(params.alertId)) return;
+        const primaryUids = new Set(workingSteps.map((s) => s.linkedUserId).filter(Boolean));
+        const innerPeers = directChats
+          .map((dc) => dc.participantIds.find((p) => p !== params.uid))
+          .filter((p): p is string => Boolean(p) && !primaryUids.has(p))
+          .slice(0, 3);
+
+        for (const innerPeerUid of innerPeers) {
+          await dispatchSosToPeerUid({
+            uid: params.uid,
+            peerUid: innerPeerUid,
+            alertId: params.alertId,
+            senderName: params.senderName,
+            senderPhone: params.senderPhone,
+            lat: params.lat,
+            lng: params.lng,
+            timestampIso: params.timestampIso,
+            liveTrackingUrl: params.liveTrackingUrl,
+            relayStep: 4,
+            relayNote:
+              'Inner Emergency Chain Escalation: All 3 primary SOS contacts were offline or unanswered. Please call immediately.',
+          });
+        }
+
+        if (!isIntentionalDataOff() && phones.length > 0) {
+          triggerOfflineSimSmsSos({
+            senderName: params.senderName,
+            recipients: phones,
+            latitude: params.lat ?? undefined,
+            longitude: params.lng ?? undefined,
+            accuracyMeters: params.accuracyMeters,
+            note: `${SOS_URGENT_PROTECTION_MESSAGE} Direct Call: ${params.senderPhone || 'PK Chat'}`,
+          });
+        }
+
+        syncRelayState(
+          4,
+          true,
+          innerPeers.length > 0
+            ? `Escalated to Inner Emergency Chain (${innerPeers.length} connected peer(s)) + Supabase Emergency Alert Center.`
+            : 'Escalated to Supabase Emergency Alert Center & SIM SMS fallback so alert never hits a dead end.'
+        );
+      };
+
+      let totalDelivered = 0;
+
+      const attemptStep = async (idx: number): Promise<void> => {
+        if (acknowledgedRelayAlertsRef.current.has(params.alertId)) return;
+        if (idx >= workingSteps.length) {
+          await escalateToInnerEmergencyChain();
+          return;
+        }
+
+        const step = workingSteps[idx];
+        step.status = 'sending';
+        step.attemptedAt = Date.now();
+        syncRelayState(step.order, false);
+
+        const peerUid = step.linkedUserId;
+        const peerProfile = peerUid ? directoryProfiles.find((p) => p.uid === peerUid) : undefined;
+        const isPeerKnownOnline = Boolean(
+          peerUid && (onlineSet.has(peerUid) || peerProfile?.onlineStatus === 'online')
+        );
+
+        let delivered = false;
+        if (peerUid) {
+          delivered = await dispatchSosToPeerUid({
+            uid: params.uid,
+            peerUid,
+            alertId: params.alertId,
+            senderName: params.senderName,
+            senderPhone: params.senderPhone,
+            lat: params.lat,
+            lng: params.lng,
+            timestampIso: params.timestampIso,
+            liveTrackingUrl: params.liveTrackingUrl,
+            relayStep: step.order,
+            relayNote:
+              step.order > 1
+                ? `Auto-Relayed (Step #${step.order}): Previous SOS contact was offline or unresponsive.`
+                : 'Priority Contact #1 SOS Dispatch.',
+          });
+        }
+
+        if (!delivered || (!isPeerKnownOnline && idx < workingSteps.length - 1)) {
+          // If unreachable/offline, mark immediately and auto-relay to next contact right away
+          step.status = delivered ? 'delivered' : 'offline_unreachable';
+          if (delivered) {
+            step.deliveredAt = Date.now();
+            totalDelivered += 1;
+            step.note = 'Sent (contact appears offline — auto-relaying to next contact)';
+          } else {
+            step.note = 'Offline / unreachable on PKCHAT — auto-relayed to next contact';
+          }
+          syncRelayState(step.order, false);
+          await attemptStep(idx + 1);
+          return;
+        }
+
+        step.status = 'delivered';
+        step.deliveredAt = Date.now();
+        step.note = 'Delivered — awaiting receipt (auto-relays if unanswered in 20s)';
+        totalDelivered += 1;
+        syncRelayState(step.order, false);
+
+        // If still unanswered after 20s, automatically relay to the next contact in chain
+        const nextTimer = window.setTimeout(() => {
+          if (acknowledgedRelayAlertsRef.current.has(params.alertId)) return;
+          workingSteps[idx].status = 'unanswered_relayed';
+          workingSteps[idx].note = 'Unanswered within 20s — auto-relayed';
+          void attemptStep(idx + 1);
+        }, 20_000);
+        relayTimersRef.current.push(nextTimer);
+      };
+
+      await attemptStep(0);
+
+      let offlineSmsDispatched = false;
+      if ((!supabaseConnected || totalDelivered === 0) && !isIntentionalDataOff() && phones.length > 0) {
+        const smsRes = triggerOfflineSimSmsSos({
+          senderName: params.senderName,
+          recipients: phones,
+          latitude: params.lat ?? undefined,
+          longitude: params.lng ?? undefined,
+          accuracyMeters: params.accuracyMeters,
+          note: `${SOS_URGENT_PROTECTION_MESSAGE} Direct Call: ${params.senderPhone || 'PK Chat'}`,
+        });
+        offlineSmsDispatched = smsRes.dispatchedVia !== 'none';
+      }
+
+      return {
+        sentContacts: Math.max(totalDelivered, selectedContacts.length),
+        offlineSmsDispatched,
+        queuedOffline: false,
+      };
+    },
+    [
+      contacts,
+      directChats,
+      directoryProfiles,
+      dispatchSosToPeerUid,
+      matchEmergencyContactsToProfiles,
+      onlineUserIds,
+      supabaseConnected,
+    ]
+  );
+
   const triggerQuickSosOneTap = useCallback(async () => {
     const gpsFix = await getFastAccurateGps({
       latitude: consentedLocation?.latitude,
       longitude: consentedLocation?.longitude,
     });
     const senderName = userProfile?.fullName || 'PK Chat User';
-    const { selectedContacts, targetPeerUids, phones } = matchEmergencyContactsToProfiles();
+    const senderPhone =
+      sanitizePhoneForTel(userAccount?.phoneNumber || supabaseUser?.phone || initialLocalProfile.phoneNumber) ||
+      userAccount?.phoneNumber ||
+      supabaseUser?.phone ||
+      '';
     const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
+    const alertId = `sos_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const timestampIso = new Date().toISOString();
     const expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
+    const { targetPeerUids } = matchEmergencyContactsToProfiles();
     const mapsUrl = gpsFix
-      ? `https://maps.google.com/?q=${gpsFix.latitude.toFixed(5)},${gpsFix.longitude.toFixed(5)}`
+      ? `https://www.google.com/maps?q=${gpsFix.latitude.toFixed(6)},${gpsFix.longitude.toFixed(6)}`
       : '';
-    const coordLine = gpsFix
-      ? `GPS: ${gpsFix.latitude.toFixed(5)}, ${gpsFix.longitude.toFixed(5)}\n8-Hour Live Location: ${mapsUrl}`
-      : 'GPS fix requested — 8-hour live location tracking active';
+
+    const noteLine = `${SOS_URGENT_PROTECTION_MESSAGE} From ${senderName}${senderPhone ? ` (${senderPhone})` : ''}. ${
+      mapsUrl ? `Live GPS: ${mapsUrl}` : 'Live GPS pending.'
+    }`;
 
     await triggerSosAlert({
+      alertId,
       shareLiveLocation: true,
       latitude: gpsFix?.latitude,
       longitude: gpsFix?.longitude,
-      note: `URGENT RESCUE SOS from ${senderName}. ${coordLine}`,
+      note: noteLine,
       initiateEmergencyCall: false,
     }).catch(() => {});
+
+    if (uid) {
+      void saveSosAlertToSupabase({
+        alertId,
+        userId: uid,
+        userName: senderName,
+        senderPhone: senderPhone || undefined,
+        latitude: gpsFix?.latitude,
+        longitude: gpsFix?.longitude,
+        accuracyMeters: gpsFix?.accuracyMeters,
+        note: noteLine,
+        status: 'active',
+        shareLiveLocation: true,
+        expiresAtMs,
+      }).catch(() => {});
+    }
 
     if (uid && gpsFix) {
       void upsertLiveLocationToSupabase({
@@ -5960,80 +6729,91 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }).catch(() => {});
     }
 
-    let sentContacts = 0;
-    if (uid) {
-      for (const peerUid of targetPeerUids) {
-        try {
-          const sorted = [uid, peerUid].sort();
-          const existing = directChats.find(
-            (c) => c.participantIds.includes(peerUid) && c.participantIds.includes(uid)
-          );
-          const chatId =
-            existing?.chatId || `chat_${sorted[0]}_${sorted[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-          if (!existing) {
-            const peerProf = directoryProfiles.find((p) => p.uid === peerUid);
-            setDirectChats((prev) =>
-              prev.some((c) => c.chatId === chatId)
-                ? prev
-                : [
-                    {
-                      chatId,
-                      participantIds: sorted,
-                      createdBy: uid,
-                      title: peerProf?.fullName || 'Emergency Contact',
-                      e2eeEnabled: true,
-                    },
-                    ...prev,
-                  ]
-            );
-          }
-          await sendMessage({
-            chatId,
-            chatType: 'direct',
-            participantIds: sorted,
-            text: `🆘 URGENT RESCUE SOS from ${senderName} — I need immediate help!\n${coordLine}`,
-            e2eeEnabled: true,
-          });
-          sentContacts += 1;
-        } catch {
-          // continue fan-out
-        }
-      }
-    }
-
-    let offlineSmsDispatched = false;
-    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-    if ((isOfflineNow || !supabaseConnected || sentContacts === 0) && !isIntentionalDataOff() && phones.length > 0) {
-      const smsRes = triggerOfflineSimSmsSos({
-        senderName,
-        recipients: phones,
-        latitude: gpsFix?.latitude,
-        longitude: gpsFix?.longitude,
-        accuracyMeters: gpsFix?.accuracyMeters,
-        note: 'URGENT RESCUE SOS — 8-Hour Live Location',
-      });
-      offlineSmsDispatched = smsRes.dispatchedVia !== 'none';
-    }
+    const relayResult = await runSosRelayChain({
+      alertId,
+      uid: uid || 'pkchat_sender',
+      senderName,
+      senderPhone,
+      lat: gpsFix?.latitude ?? null,
+      lng: gpsFix?.longitude ?? null,
+      accuracyMeters: gpsFix?.accuracyMeters,
+      timestampIso,
+      liveTrackingUrl: mapsUrl || undefined,
+      expiresAtMs,
+    });
 
     return {
-      sentContacts: Math.max(sentContacts, selectedContacts.length),
+      sentContacts: relayResult.sentContacts,
       hasGps: Boolean(gpsFix),
-      offlineSmsDispatched,
+      offlineSmsDispatched: relayResult.offlineSmsDispatched,
+      queuedOffline: relayResult.queuedOffline,
+      alertId,
     };
   }, [
     consentedLocation?.latitude,
     consentedLocation?.longitude,
-    directChats,
-    directoryProfiles,
+    initialLocalProfile.phoneNumber,
     isLocalPreviewSession,
     matchEmergencyContactsToProfiles,
-    sendMessage,
-    supabaseConnected,
+    runSosRelayChain,
     supabaseUser?.id,
+    supabaseUser?.phone,
     triggerSosAlert,
+    userAccount?.phoneNumber,
     userProfile?.fullName,
     userProfile?.uid,
   ]);
+
+  const flushPendingSosQueue = useCallback(async (): Promise<number> => {
+    if (flushingSosQueueRef.current) return 0;
+    const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (isOfflineNow) return 0;
+    const queued = getPendingSosAlerts();
+    if (queued.length === 0) {
+      setPendingSosQueueCount(0);
+      return 0;
+    }
+    flushingSosQueueRef.current = true;
+    let flushed = 0;
+    try {
+      for (const item of queued) {
+        const res = await runSosRelayChain({
+          alertId: item.alertId,
+          uid: item.senderUid,
+          senderName: item.senderName,
+          senderPhone: item.senderPhone,
+          lat: item.lat,
+          lng: item.lng,
+          accuracyMeters: item.accuracyMeters,
+          timestampIso: new Date(item.createdAt).toISOString(),
+          liveTrackingUrl: item.liveTrackingUrl,
+          expiresAtMs: item.createdAt + 8 * 60 * 60 * 1000,
+        });
+        if (!res.queuedOffline) {
+          removePendingSosAlert(item.alertId);
+          flushed += 1;
+        }
+      }
+      setPendingSosQueueCount(getPendingSosAlerts().length);
+    } finally {
+      flushingSosQueueRef.current = false;
+    }
+    return flushed;
+  }, [runSosRelayChain]);
+
+  // Automatically flush queued offline SOS alerts immediately when connectivity returns
+  useEffect(() => {
+    const handleOnline = () => {
+      void flushPendingSosQueue();
+    };
+    window.addEventListener('online', handleOnline);
+    if (supabaseConnected && getPendingSosAlerts().length > 0) {
+      void flushPendingSosQueue();
+    }
+    return () => {
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [flushPendingSosQueue, supabaseConnected]);
 
   const triggerLongPressSosSiren = useCallback(
     async (options?: { demoLocalPreview?: boolean }) => {
@@ -6043,70 +6823,59 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       });
       const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
       const senderName = userProfile?.fullName || 'PK Chat User';
+      const senderPhone =
+        sanitizePhoneForTel(userAccount?.phoneNumber || supabaseUser?.phone || initialLocalProfile.phoneNumber) ||
+        userAccount?.phoneNumber ||
+        supabaseUser?.phone ||
+        '';
       const alertId = `sos_siren_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const { selectedContacts, targetPeerUids, phones } = matchEmergencyContactsToProfiles();
+      const timestampIso = new Date().toISOString();
+      const { targetPeerUids, phones } = matchEmergencyContactsToProfiles();
+      const mapsUrl = gpsFix
+        ? `https://www.google.com/maps?q=${gpsFix.latitude.toFixed(6)},${gpsFix.longitude.toFixed(6)}`
+        : undefined;
 
       await triggerSosAlert({
+        alertId,
         shareLiveLocation: true,
         latitude: gpsFix?.latitude,
         longitude: gpsFix?.longitude,
-        note: `[PK_SOS_SIREN] URGENT 1s Long-Press Emergency Siren triggered by ${senderName}`,
-        initiateEmergencyCall: true,
+        note: `[PK_SOS_SIREN] ${SOS_URGENT_PROTECTION_MESSAGE} From ${senderName}${senderPhone ? ` (${senderPhone})` : ''}`,
+        initiateEmergencyCall: false,
       }).catch(() => {});
+
+      const relayRes = await runSosRelayChain({
+        alertId,
+        uid: uid || 'pkchat_sender',
+        senderName,
+        senderPhone,
+        lat: gpsFix?.latitude ?? null,
+        lng: gpsFix?.longitude ?? null,
+        accuracyMeters: gpsFix?.accuracyMeters,
+        timestampIso,
+        liveTrackingUrl: mapsUrl,
+        expiresAtMs: Date.now() + 8 * 60 * 60 * 1000,
+      });
 
       const sirenChatPayload = formatSosSirenChatPayload({
         alertId,
         senderName,
+        senderPhone,
+        timestampIso,
         latitude: gpsFix?.latitude,
         longitude: gpsFix?.longitude,
         accuracyMeters: gpsFix?.accuracyMeters,
       });
-
-      let sentContacts = 0;
-      if (uid) {
-        for (const peerUid of targetPeerUids) {
-          try {
-            const sorted = [uid, peerUid].sort();
-            const existing = directChats.find(
-              (c) => c.participantIds.includes(peerUid) && c.participantIds.includes(uid)
-            );
-            const chatId =
-              existing?.chatId || `chat_${sorted[0]}_${sorted[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
-            if (!existing) {
-              const peerProf = directoryProfiles.find((p) => p.uid === peerUid);
-              setDirectChats((prev) =>
-                prev.some((c) => c.chatId === chatId)
-                  ? prev
-                  : [
-                      {
-                        chatId,
-                        participantIds: sorted,
-                        createdBy: uid,
-                        title: peerProf?.fullName || 'Emergency Contact',
-                        e2eeEnabled: true,
-                      },
-                      ...prev,
-                    ]
-              );
-            }
-            await sendMessage({
-              chatId,
-              chatType: 'direct',
-              participantIds: sorted,
-              text: sirenChatPayload,
-              e2eeEnabled: true,
-            });
-            sentContacts += 1;
-          } catch {
-            // continue fan-out
-          }
-        }
-      }
+      void sirenChatPayload;
 
       const broadcastPayload: EmergencySirenAlertPayload & { demoLocalPreview?: boolean } = {
         alertId,
         senderUid: uid || 'pkchat_sender',
         senderName,
+        senderPhone: senderPhone || undefined,
+        urgentMessage: SOS_URGENT_PROTECTION_MESSAGE,
+        timestampIso,
+        liveTrackingUrl: mapsUrl,
         latitude: gpsFix?.latitude,
         longitude: gpsFix?.longitude,
         accuracyMeters: gpsFix?.accuracyMeters,
@@ -6123,42 +6892,30 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         startUrgentSosSiren();
       }
 
-      let offlineSmsDispatched = false;
-      const isOfflineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
-      if ((isOfflineNow || !supabaseConnected || sentContacts === 0) && !isIntentionalDataOff() && phones.length > 0) {
-        const smsRes = triggerOfflineSimSmsSos({
-          senderName,
-          recipients: phones,
-          latitude: gpsFix?.latitude,
-          longitude: gpsFix?.longitude,
-          accuracyMeters: gpsFix?.accuracyMeters,
-          note: 'URGENT EMERGENCY SOS SIREN — Please check PK Chat / respond immediately!',
-        });
-        offlineSmsDispatched = smsRes.dispatchedVia !== 'none';
-      }
-
       return {
-        sentContacts: Math.max(sentContacts, selectedContacts.length),
+        sentContacts: relayRes.sentContacts,
         hasGps: Boolean(gpsFix),
-        offlineSmsDispatched,
+        offlineSmsDispatched: relayRes.offlineSmsDispatched,
         alertId,
       };
     },
     [
       consentedLocation?.latitude,
       consentedLocation?.longitude,
-      directChats,
-      directoryProfiles,
+      initialLocalProfile.phoneNumber,
       isLocalPreviewSession,
       matchEmergencyContactsToProfiles,
-      sendMessage,
-      supabaseConnected,
+      runSosRelayChain,
       supabaseUser?.id,
+      supabaseUser?.phone,
       triggerSosAlert,
+      userAccount?.phoneNumber,
       userProfile?.fullName,
       userProfile?.uid,
     ]
   );
+
+
 
   const sharePhotoToManyContacts = useCallback(
     async (params: {
@@ -7317,46 +8074,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   void ALL_SCREENS_META;
   void LANGUAGES;
 
-  const exposedDirectoryProfiles = useMemo(() => {
-    if (!ENABLE_QA_BOT || !qaBotActive) return directoryProfiles;
-    if (directoryProfiles.some((p) => p.uid === QA_BOT_UID)) return directoryProfiles;
-    return [buildQaBotProfile(), ...directoryProfiles];
-  }, [directoryProfiles, qaBotActive]);
-
-  const exposedContacts = useMemo(() => {
-    if (!ENABLE_QA_BOT || !qaBotActive || !userProfile?.uid) return contacts;
-    if (contacts.some((c) => c.contactUid === QA_BOT_UID)) return contacts;
-    return [buildQaBotContact(userProfile.uid), ...contacts];
-  }, [contacts, qaBotActive, userProfile?.uid]);
-
-  const exposedDirectChats = useMemo(() => {
-    if (!ENABLE_QA_BOT || !qaBotActive || !userProfile?.uid) return directChats;
-    if (directChats.some((c) => c.chatId === QA_BOT_CHAT_ID)) return directChats;
-    const latestQaMsg = [...messages]
-      .reverse()
-      .find((m) => m.chatId === QA_BOT_CHAT_ID && !m.deleted);
-    const botChat = buildQaBotDirectChat(userProfile.uid);
-    if (latestQaMsg) {
-      botChat.lastMessage = latestQaMsg.originalText.slice(0, 120);
-      botChat.lastSenderId = latestQaMsg.senderId;
-      botChat.updatedAt = latestQaMsg.createdAt;
-    }
-    return [botChat, ...directChats];
-  }, [directChats, messages, qaBotActive, userProfile?.uid]);
-
-  const exposedVisibleMessages = useMemo(() => {
-    if (
-      ENABLE_QA_BOT &&
-      qaBotActive &&
-      userProfile?.uid &&
-      activeChatId === QA_BOT_CHAT_ID &&
-      !activeVisibleMessages.some((m) => m.chatId === QA_BOT_CHAT_ID)
-    ) {
-      return [...activeVisibleMessages, buildQaBotWelcomeMessage(userProfile.uid)];
-    }
-    return activeVisibleMessages;
-  }, [activeChatId, activeVisibleMessages, qaBotActive, userProfile?.uid]);
-
   const unreadMessagesCount = useMemo(() => {
     const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
     if (!uid) return 0;
@@ -7388,6 +8105,31 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     }
     return count;
   }, [callRecords, lastViewedCallsAtMs, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
+
+  const effectiveDirectoryProfiles = useMemo(() => {
+    const safeList = Array.isArray(directoryProfiles) ? directoryProfiles.filter(Boolean) : [];
+    if (!TEMP_TEST_CHAT_ENABLED) return safeList;
+    if (safeList.some((p) => p?.uid === TEMP_TEST_CONTACT_UID)) return safeList;
+    return [buildTempTestDirectoryProfile(), ...safeList];
+  }, [directoryProfiles]);
+
+  const effectiveDirectChats = useMemo(() => {
+    const safeList = Array.isArray(directChats)
+      ? directChats.filter((c): c is DirectChat => Boolean(c && typeof c.chatId === 'string'))
+      : [];
+    if (!TEMP_TEST_CHAT_ENABLED) return safeList;
+    const myUid = userProfile?.uid || supabaseUser?.id || 'pkchat_local_user';
+    const testChatId = getTempTestChatId(myUid);
+    if (safeList.some((c) => c.chatId === testChatId)) return safeList;
+    return [buildTempTestDirectChat(myUid), ...safeList];
+  }, [directChats, supabaseUser?.id, userProfile?.uid]);
+
+  const effectiveOnlineUserIds = useMemo(() => {
+    const safeList = Array.isArray(onlineUserIds) ? onlineUserIds.filter(Boolean) : [];
+    if (!TEMP_TEST_CHAT_ENABLED) return safeList;
+    if (safeList.includes(TEMP_TEST_CONTACT_UID)) return safeList;
+    return [...safeList, TEMP_TEST_CONTACT_UID];
+  }, [onlineUserIds]);
 
   const value: PkChatContextValue = {
     authReady,
@@ -7424,7 +8166,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     userAccount,
     userAccountLoaded,
     userProfile,
-    directoryProfiles: exposedDirectoryProfiles,
+    directoryProfiles: effectiveDirectoryProfiles,
     languagePref,
     userSettings,
     userDevices,
@@ -7437,6 +8179,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     appLanguageName,
     updateAppLanguage,
     completeOnboardingProfile,
+    userDob,
+    saveDateOfBirth,
     signInMatchedOldUserByPhoto,
     updatePreferredLanguage,
     updateLanguageSettings,
@@ -7450,10 +8194,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     loadContactProfileMedia,
     blockUserByUid,
     unblockUserByUid,
-    contacts: exposedContacts,
-    directChats: exposedDirectChats,
+    contacts,
+    directChats: effectiveDirectChats,
     groupChats,
-    messages: exposedVisibleMessages,
+    messages: activeVisibleMessages,
     translations,
     activeChatId,
     activeChatType,
@@ -7477,7 +8221,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     markMessageRead,
     setTypingStatus,
     setChatActivity,
-    onlineUserIds,
+    onlineUserIds: effectiveOnlineUserIds,
     lastSeenByUid,
     chatActivities,
     offlineOutboxCount: offlineQueuedRecords.length,
@@ -7573,6 +8317,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     incomingSosSiren,
     dismissIncomingSosSiren,
     acknowledgeOnTheWaySosSiren,
+    acknowledgeSosEmergencyMessage,
+    sosRelayStatus,
+    pendingSosQueueCount,
+    flushPendingSosQueue,
     triggerQuickSosOneTap,
     triggerLongPressSosSiren,
     sharePhotoToManyContacts,

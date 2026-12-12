@@ -193,6 +193,34 @@ class AppUpdateManager {
     this.swRegistered = true;
     try {
       if ('serviceWorker' in navigator) {
+        const host = (window.location?.hostname || '').toLowerCase();
+        const isDevPreviewOrigin =
+          Boolean(import.meta.env.DEV) ||
+          host === 'localhost' ||
+          host === '127.0.0.1' ||
+          host.startsWith('ais-dev-');
+
+        if (isDevPreviewOrigin) {
+          // Never allow a stale Service Worker cache to blank the dev/preview pane after updates
+          void navigator.serviceWorker
+            .getRegistrations()
+            .then((regs) => Promise.all(regs.map((r) => r.unregister().catch(() => false))))
+            .catch(() => undefined);
+          if ('caches' in window) {
+            void caches
+              .keys()
+              .then((keys) =>
+                Promise.all(
+                  keys
+                    .filter((k) => k.startsWith('pkchat-'))
+                    .map((k) => caches.delete(k).catch(() => false))
+                )
+              )
+              .catch(() => undefined);
+          }
+          return;
+        }
+
         navigator.serviceWorker.addEventListener('controllerchange', () => {
           if (this.pendingAutoReload) {
             this.triggerSmoothReload();

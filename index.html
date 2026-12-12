@@ -24,6 +24,58 @@
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..700&family=JetBrains+Mono:wght@400;500;600&family=Noto+Color+Emoji&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
+    <script>
+      (function () {
+        try {
+          var host = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
+          var isDevPreview = host === 'localhost' || host === '127.0.0.1' || host.indexOf('ais-dev-') === 0;
+          if (isDevPreview && 'serviceWorker' in navigator) {
+            navigator.serviceWorker.getRegistrations().then(function (regs) {
+              regs.forEach(function (r) { r.unregister().catch(function () {}); });
+            }).catch(function () {});
+            if ('caches' in window) {
+              caches.keys().then(function (keys) {
+                keys.forEach(function (k) {
+                  if (k.indexOf('pkchat-') === 0) caches.delete(k).catch(function () {});
+                });
+              }).catch(function () {});
+            }
+          }
+          var bootFailed = false;
+          window.addEventListener('error', function (ev) {
+            var root = document.getElementById('root');
+            if (root && root.childElementCount === 0 && !bootFailed) {
+              bootFailed = true;
+              window.setTimeout(function () {
+                var r = document.getElementById('root');
+                if (!r || r.childElementCount > 0) return;
+                var msg = (ev && ev.message) ? String(ev.message).slice(0, 140) : 'Startup interrupted.';
+                var box = document.createElement('div');
+                box.style.cssText = 'min-height:100dvh;display:flex;align-items:center;justify-content:center;padding:24px;background:linear-gradient(180deg,#dff3ff 0%,#c4e7ff 60%,#eaf7ff 100%);font-family:system-ui,-apple-system,sans-serif;color:#000;';
+                var card = document.createElement('div');
+                card.style.cssText = 'max-width:340px;width:100%;background:rgba(255,255,255,0.92);border:1px solid #7dd3fc;border-radius:20px;padding:20px;text-align:center;box-shadow:0 12px 32px rgba(2,132,199,0.16);';
+                var title = document.createElement('div');
+                title.style.cssText = 'font-size:17px;font-weight:700;margin-bottom:6px;color:#0369a1;';
+                title.textContent = 'PK Chat';
+                var sub = document.createElement('div');
+                sub.style.cssText = 'font-size:12px;margin-bottom:14px;color:#0f172a;';
+                sub.textContent = msg;
+                var btn = document.createElement('button');
+                btn.type = 'button';
+                btn.textContent = 'Reload PK Chat';
+                btn.style.cssText = 'padding:10px 18px;border:none;border-radius:12px;background:#0284c7;color:#fff;font-size:13px;font-weight:700;cursor:pointer;';
+                btn.onclick = function () { window.location.reload(); };
+                card.appendChild(title);
+                card.appendChild(sub);
+                card.appendChild(btn);
+                box.appendChild(card);
+                r.appendChild(box);
+              }, 800);
+            }
+          });
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body class="bg-[#d7efff] text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased selection:bg-sky-500/20 selection:text-[#0284c7] dark:selection:text-[#38bdf8]">
     <div id="root"></div>

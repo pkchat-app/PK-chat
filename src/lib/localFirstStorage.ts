@@ -123,7 +123,19 @@ export function mergeMessageRecord(
   return {
     ...existing,
     ...incoming,
-    originalText: useExistingEdit ? existing.originalText : incoming.originalText,
+    originalText: useExistingEdit ? existing.originalText : incoming.originalText || existing.originalText,
+    replyToId: incoming.replyToId || existing.replyToId,
+    replyToText: incoming.replyToText || existing.replyToText,
+    replyToSender: incoming.replyToSender || existing.replyToSender,
+    occasionKey: incoming.occasionKey || existing.occasionKey,
+    forwardedFrom: incoming.forwardedFrom || existing.forwardedFrom,
+    mediaPreviewData: incoming.mediaPreviewData || existing.mediaPreviewData,
+    mediaName: incoming.mediaName || existing.mediaName,
+    mediaMimeType: incoming.mediaMimeType || existing.mediaMimeType,
+    participantIds:
+      Array.isArray(incoming.participantIds) && incoming.participantIds.length > 0
+        ? incoming.participantIds
+        : existing.participantIds,
     edited: Boolean(existing.edited || incoming.edited || existingEditTs > 0 || incomingEditTs > 0),
     editedAtMs: Math.max(existingEditTs, incomingEditTs) || undefined,
     deliveredTo: mergedDelivered,

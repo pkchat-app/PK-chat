@@ -29,7 +29,8 @@ import {
 } from '../lib/offlineSmsSos';
 import { searchManualLocationPlaces } from '../lib/emergencyService';
 import { ConsentedLocation } from '../types/pkchat';
-import { WazeNavigationModal } from './WazeNavigationModal';
+import { PkLiveLocationModal } from './PkLiveLocationModal';
+import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
 import { localizeRedAlert, markOfficialIdsRead } from '../lib/officialInboxEngine';
 import { MessengerDisasterAlerts } from './MessengerDisasterAlerts';
 import { PkGlobalAlertOfficialAvatar } from './OfficialChannelAvatars';
@@ -70,6 +71,10 @@ export function SafetyAndDisasterView() {
     refreshDisasterAlerts,
     triggerQuickSosOneTap,
     triggerLongPressSosSiren,
+    sosRelayStatus,
+    pendingSosQueueCount,
+    flushPendingSosQueue,
+    userAccount,
     appLanguage,
   } = usePkChat();
 
@@ -84,6 +89,7 @@ export function SafetyAndDisasterView() {
   const { t } = useAppI18n();
 
   const [confirmSosOpen, setConfirmSosOpen] = useState(false);
+  const [pendingSosMode, setPendingSosMode] = useState<'standard' | 'quick_relay' | 'urgent_siren'>('standard');
   const [shareLocation, setShareLocation] = useState(true);
   const [alsoSendOfflineSms, setAlsoSendOfflineSms] = useState(() =>
     typeof navigator !== 'undefined' ? !navigator.onLine : false
@@ -98,7 +104,7 @@ export function SafetyAndDisasterView() {
   const [smsDispatchLog, setSmsDispatchLog] = useState<OfflineSmsDispatchRecord[]>(() =>
     getOfflineSmsDispatchLog()
   );
-  const [wazeNavOpen, setWazeNavOpen] = useState(false);
+  const [liveLocationModalOpen, setLiveLocationModalOpen] = useState(false);
 
   // Trusted contact form
   const [newName, setNewName] = useState('');
@@ -254,8 +260,9 @@ export function SafetyAndDisasterView() {
   const [refreshingDisasters, setRefreshingDisasters] = useState(false);
   const [safetyError, setSafetyError] = useState<string | null>(null);
 
-  const captureLocationAndOpenConfirm = () => {
+  const captureLocationAndOpenConfirm = (mode: 'standard' | 'quick_relay' | 'urgent_siren' = 'standard') => {
     setGeoStatus(null);
+    setPendingSosMode(mode);
     // Open Cancel / Confirm immediately on 1 tap with zero delay
     setConfirmSosOpen(true);
     if (consentedLocation?.latitude !== undefined && consentedLocation?.longitude !== undefined) {
@@ -342,21 +349,29 @@ export function SafetyAndDisasterView() {
     setSafeAlertBanner(null);
     setSosBusy(true);
     try {
-      if (alsoSendOfflineSms && emergencyContacts.length > 0) {
-        handleSendOfflineSimSms();
-      }
-      if (typeof navigator === 'undefined' || navigator.onLine) {
-        const res = await triggerSosWithCall({
-          shareLiveLocation: shareLocation,
-          coordsOverride: geoCoords,
-          note: sosNote,
-          initiateEmergencyCall: alsoDialEmergencyCall,
-        });
+      if (pendingSosMode === 'urgent_siren') {
+        const res = await triggerLongPressSosSiren({ demoLocalPreview: true });
         setSafeAlertBanner(
-          `SOS Alert activated${res.savedToSupabase ? ' & saved to Supabase sos_alerts' : ''}${res.hasGps ? ' with live GPS' : ''}${res.callInitiated && res.emergencyNumberDialed ? ` · Calling ${res.emergencyNumberDialed}` : ''}.`
+          `🚨 Urgent SOS Siren & 3-Contact Relay dispatched (${res.sentContacts} contact(s))${res.hasGps ? ' with Live GPS' : ''} (DND Overridden).`
         );
-      } else if (!alsoSendOfflineSms) {
-        handleSendOfflineSimSms();
+      } else {
+        const relayRes = await triggerQuickSosOneTap();
+        if (alsoSendOfflineSms && emergencyContacts.length > 0 && !relayRes.offlineSmsDispatched) {
+          handleSendOfflineSimSms();
+        }
+        if (alsoDialEmergencyCall && primaryEmergencyDialNumber) {
+          void triggerSosWithCall({
+            shareLiveLocation: shareLocation,
+            coordsOverride: geoCoords,
+            note: sosNote || 'Immediate protection needed — go immediately.',
+            initiateEmergencyCall: true,
+          }).catch(() => {});
+        }
+        setSafeAlertBanner(
+          relayRes.queuedOffline
+            ? `SOS queued locally while offline — will transmit automatically when data returns${relayRes.offlineSmsDispatched ? ' · Cellular SIM SMS ready' : ''}.`
+            : `🆘 SOS sent with "Immediate protection needed — go immediately." & direct call number across 3-Contact Relay Chain (${relayRes.sentContacts} contact(s))${relayRes.hasGps ? ' with Live GPS' : ''}.`
+        );
       }
       setSosNote('');
       setConfirmSosOpen(false);
@@ -592,60 +607,103 @@ export function SafetyAndDisasterView() {
               {geoStatus && <p className="text-xs text-amber-600">{geoStatus}</p>}
 
               <button
-                onClick={captureLocationAndOpenConfirm}
-                className="w-full py-3.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors shadow-sm"
+                type="button"
+                onClick={() => captureLocationAndOpenConfirm('standard')}
+                className="w-full min-h-[48px] py-3.5 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-sm flex items-center justify-center gap-2 transition-colors shadow-sm"
               >
                 <AlertOctagon className="w-5 h-5" />
-                <span>{t('sos.triggerSosBtn', 'Trigger SOS Confirmation')}</span>
+                <span>{t('sos.triggerSosBtn', 'Send Emergency SOS (Confirm First)')}</span>
               </button>
 
-              {/* Dual-Mode Direct Action: 1-Tap Accurate GPS vs 1-Second Long Press Urgent Siren */}
+              {/* Dual-Mode Direct Action: Both open Confirm / Cancel first to prevent accidental sends */}
               <div className="grid sm:grid-cols-2 gap-2.5">
                 <button
                   type="button"
                   disabled={sosBusy}
-                  onClick={async () => {
-                    setSosBusy(true);
-                    setSafetyError(null);
-                    try {
-                      const res = await triggerQuickSosOneTap();
-                      setSafeAlertBanner(
-                        `1-Tap SOS Live GPS sent to ${res.sentContacts} contact(s)${res.hasGps ? ' with live GPS' : ''}${res.offlineSmsDispatched ? ' + SIM SMS dispatched' : ''}.`
-                      );
-                    } catch (err) {
-                      setSafetyError(err instanceof Error ? err.message : 'Unable to send 1-tap GPS SOS.');
-                    } finally {
-                      setSosBusy(false);
-                    }
-                  }}
-                  className="py-3 px-3.5 rounded-2xl bg-gradient-to-r from-[#0284c7] to-[#0369a1] hover:opacity-95 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
+                  onClick={() => captureLocationAndOpenConfirm('quick_relay')}
+                  className="min-h-[46px] py-3 px-3.5 rounded-2xl bg-gradient-to-r from-[#0284c7] to-[#0369a1] hover:opacity-95 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
                 >
                   <MapPin className="w-4 h-4 shrink-0" />
-                  <span>1-Tap: Send Live GPS (Max 3)</span>
+                  <span>3-Contact Relay + Live GPS</span>
                 </button>
                 <button
                   type="button"
                   disabled={sosBusy}
-                  onClick={async () => {
-                    setSosBusy(true);
-                    setSafetyError(null);
-                    try {
-                      const res = await triggerLongPressSosSiren({ demoLocalPreview: true });
-                      setSafeAlertBanner(
-                        `🚨 Urgent SOS Siren dispatched to ${res.sentContacts} contact(s)${res.hasGps ? ' with Live GPS' : ''} (DND Overridden).`
-                      );
-                    } catch (err) {
-                      setSafetyError(err instanceof Error ? err.message : 'Unable to trigger Urgent Siren.');
-                    } finally {
-                      setSosBusy(false);
-                    }
-                  }}
-                  className="py-3 px-3.5 rounded-2xl bg-gradient-to-r from-red-600 to-rose-700 hover:opacity-95 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
+                  onClick={() => captureLocationAndOpenConfirm('urgent_siren')}
+                  className="min-h-[46px] py-3 px-3.5 rounded-2xl bg-gradient-to-r from-red-600 to-rose-700 hover:opacity-95 text-white text-xs font-bold flex items-center justify-center gap-1.5 shadow-sm"
                 >
                   <Volume2 className="w-4 h-4 shrink-0" />
                   <span>🚨 Urgent Siren (DND Override)</span>
                 </button>
               </div>
+
+              {/* Offline Queued SOS Indicator */}
+              {pendingSosQueueCount > 0 && (
+                <div className="p-3 rounded-2xl bg-amber-50/95 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-700 flex flex-wrap items-center justify-between gap-2 text-xs text-[#000000] dark:text-amber-100">
+                  <span className="font-semibold">
+                    {pendingSosQueueCount} pending SOS alert(s) queued offline — sends automatically when data returns.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void flushPendingSosQueue()}
+                    className="min-h-[38px] px-3 py-1.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white font-bold text-xs shrink-0"
+                  >
+                    Retry Send Now
+                  </button>
+                </div>
+              )}
+
+              {/* Live 3-Contact Automatic Relay Chain Progress */}
+              {sosRelayStatus && (
+                <div className="p-3.5 rounded-2xl bg-[#eef8ff]/95 dark:bg-slate-950/90 border border-[#7dd3fc] dark:border-sky-800 space-y-2.5 text-xs text-[#000000] dark:text-slate-100">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[#0369a1] dark:text-[#38bdf8]">
+                      3-Contact SOS Relay Chain
+                    </span>
+                    <span className="text-[11px] font-semibold px-2 py-0.5 rounded-lg bg-sky-100 dark:bg-sky-900/60 text-[#0369a1] dark:text-sky-200">
+                      {sosRelayStatus.acknowledgedBy
+                        ? `Acknowledged by ${sosRelayStatus.acknowledgedBy}`
+                        : sosRelayStatus.queuedOffline
+                        ? 'Queued Offline'
+                        : sosRelayStatus.escalatedToCenter
+                        ? 'Escalated to Inner Emergency Chain'
+                        : `Active Step #${sosRelayStatus.activeStepOrder}`}
+                    </span>
+                  </div>
+                  <p className="font-semibold text-rose-700 dark:text-rose-300">
+                    “{sosRelayStatus.urgentMessage}”
+                  </p>
+                  {sosRelayStatus.senderPhone && (
+                    <p className="text-[11px] font-mono">
+                      Sender Direct Phone included: <strong>{sosRelayStatus.senderPhone}</strong>
+                    </p>
+                  )}
+                  <div className="space-y-1.5">
+                    {sosRelayStatus.steps.map((step) => (
+                      <div
+                        key={step.contactId}
+                        className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-xl bg-white/85 dark:bg-slate-900 border border-[#bae6fd] dark:border-slate-800"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-semibold truncate">
+                            #{step.order} {step.contactName}{' '}
+                            <span className="font-mono text-[11px] opacity-75">({step.phoneNumber})</span>
+                          </p>
+                          {step.note && <p className="text-[11px] opacity-80">{step.note}</p>}
+                        </div>
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-md bg-sky-100 dark:bg-slate-800 text-[#0369a1] dark:text-sky-300 shrink-0">
+                          {step.status.replace(/_/g, ' ')}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                  {sosRelayStatus.escalationNote && (
+                    <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300">
+                      {sosRelayStatus.escalationNote}
+                    </p>
+                  )}
+                </div>
+              )}
 
               {/* Offline SIM SMS + GPS Fallback Panel */}
               <div className="p-3.5 rounded-2xl bg-[#dff1ff]/80 dark:bg-slate-950 border border-[#7dd3fc]/70 dark:border-slate-800 space-y-2.5 backdrop-blur-xl">
@@ -731,26 +789,55 @@ export function SafetyAndDisasterView() {
                 </button>
               </div>
 
-              {/* Route Navigation & Live Location Sharing Launcher */}
+              {/* Free OpenStreetMap (Leaflet) Live Location Sharing Launcher */}
               <div className="p-3.5 rounded-2xl bg-[#0b141a] text-white border border-[#38bdf8]/40 space-y-2.5">
                 <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-bold text-[#38bdf8] flex items-center gap-1.5">
-                    <Navigation className="w-4 h-4 shrink-0" />
-                    <span>Route Navigation &amp; Live Monitor</span>
+                    <MapPin className="w-4 h-4 shrink-0" />
+                    <span>Live Location Map (8h)</span>
                   </span>
-                  <span className="text-[10px] text-sky-300 font-semibold">GPS &amp; Cached</span>
+                  <span className="text-[10px] text-sky-300 font-semibold">High-Accuracy GPS</span>
                 </div>
                 <p className="text-[11px] text-[#8696a0]">
-                  Share Current / 8h Live Location and run turn-by-turn road navigation with cached GPS compass bearing fallback.
+                  View your live position on OpenStreetMap, share an 8-hour live location with trusted contacts, or open directions in Google Maps.
                 </p>
-                <button
-                  type="button"
-                  onClick={() => setWazeNavOpen(true)}
-                  className="w-full py-2.5 px-3.5 rounded-xl bg-[#0084ff] hover:bg-blue-600 text-white text-xs font-semibold flex items-center justify-center gap-2 transition-colors"
-                >
-                  <Navigation className="w-4 h-4 shrink-0" />
-                  <span>Open Route Turn-by-Turn &amp; Monitor</span>
-                </button>
+                {consentedLocation &&
+                  typeof consentedLocation.latitude === 'number' &&
+                  typeof consentedLocation.longitude === 'number' && (
+                    <PkOsmMap
+                      lat={consentedLocation.latitude}
+                      lng={consentedLocation.longitude}
+                      mode="live"
+                      heightClass="h-36"
+                      interactive={false}
+                    />
+                  )}
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setLiveLocationModalOpen(true)}
+                    className="flex-1 min-h-[42px] py-2 px-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Radio className="w-4 h-4 shrink-0" />
+                    <span>Open Live Map</span>
+                  </button>
+                  {consentedLocation &&
+                    typeof consentedLocation.latitude === 'number' &&
+                    typeof consentedLocation.longitude === 'number' && (
+                      <a
+                        href={buildGoogleMapsUrl(
+                          consentedLocation.latitude,
+                          consentedLocation.longitude
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="min-h-[42px] py-2 px-3 rounded-xl bg-[#202c33] hover:bg-[#2a3942] border border-[#38bdf8]/40 text-sky-200 text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                      >
+                        <span>Open in Google Maps</span>
+                        <ExternalLink className="w-3.5 h-3.5 shrink-0" />
+                      </a>
+                    )}
+                </div>
               </div>
 
               {/* Active / Past SOS Alerts */}
@@ -770,9 +857,20 @@ export function SafetyAndDisasterView() {
                         Emergency Services Notified: No (Manual dial required)
                       </p>
                       {alert.latitude !== undefined && alert.longitude !== undefined && (
-                        <p className="font-mono text-blue-700 dark:text-blue-400">
-                          GPS: {alert.latitude.toFixed(4)}, {alert.longitude.toFixed(4)}
-                        </p>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <p className="font-mono text-blue-700 dark:text-blue-400">
+                            GPS: {alert.latitude.toFixed(5)}, {alert.longitude.toFixed(5)}
+                          </p>
+                          <a
+                            href={buildGoogleMapsUrl(alert.latitude, alert.longitude)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2.5 py-1 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1"
+                          >
+                            <span>Open in Google Maps</span>
+                            <ExternalLink className="w-3 h-3 shrink-0" />
+                          </a>
+                        </div>
                       )}
                       {alert.status === 'active' && (
                         <div className="flex gap-2 pt-1">
@@ -1153,10 +1251,17 @@ export function SafetyAndDisasterView() {
             <div className="max-w-md w-full rounded-3xl bg-[#e3f3ff]/96 dark:bg-slate-900 backdrop-blur-2xl border border-rose-300 dark:border-rose-800 p-6 space-y-4 shadow-2xl text-[#000000] dark:text-slate-100">
               <div className="flex items-center gap-2 text-rose-600 dark:text-rose-400">
                 <ShieldAlert className="w-6 h-6" />
-                <h3 className="text-lg font-bold">Confirm Personal SOS Alert</h3>
+                <h3 className="text-lg font-bold">
+                  {pendingSosMode === 'urgent_siren'
+                    ? 'Confirm Urgent SOS Siren'
+                    : 'Confirm Personal SOS Alert'}
+                </h3>
               </div>
-              <p className="text-sm text-[#000000] dark:text-slate-300">
-                This will immediately send an urgent rescue alert with your exact GPS coordinates and an 8-hour live location link to your {Math.min(3, emergencyContacts.length)} saved Personal SOS contact(s).
+              <p className="text-sm text-[#000000] dark:text-slate-300 leading-relaxed">
+                This will immediately send{' '}
+                <strong>“Immediate protection needed — go immediately.”</strong> with your real phone
+                number ({userAccount?.phoneNumber || 'registered phone'}, tap-to-call), live GPS, and
+                exact timestamp across your 3-Contact SOS Relay Chain ({Math.min(3, emergencyContacts.length)} saved).
               </p>
               {primaryEmergencyDialNumber ? (
                 <label className="flex items-center gap-2.5 p-3 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-900 text-xs text-[#000000] dark:text-slate-300 cursor-pointer">
@@ -1167,14 +1272,13 @@ export function SafetyAndDisasterView() {
                     className="rounded text-rose-600"
                   />
                   <span>
-                    Start emergency call to your Priority 1 personal contact{' '}
-                    <strong className="font-mono">{primaryEmergencyDialNumber}</strong>{' '}
-                    after saving live GPS to Supabase <code className="font-mono">sos_alerts</code>
+                    Start direct call to Priority #1 contact{' '}
+                    <strong className="font-mono">{primaryEmergencyDialNumber}</strong> after dispatch
                   </span>
                 </label>
               ) : (
                 <div className="p-3 rounded-xl bg-sky-50/80 dark:bg-slate-800/70 border border-sky-200 dark:border-slate-700 text-xs text-[#000000] dark:text-slate-300">
-                  Add up to 3 personal SOS contacts in the SOS Chain to enable instant rescue alerts and offline SIM SMS fallback.
+                  Add up to 3 personal SOS contacts in the SOS Chain to enable instant relay alerts and offline SIM SMS fallback.
                 </div>
               )}
               {emergencyContacts.length > 0 && (
@@ -1192,15 +1296,17 @@ export function SafetyAndDisasterView() {
               )}
               <div className="flex gap-3 pt-2">
                 <button
+                  type="button"
                   onClick={() => setConfirmSosOpen(false)}
-                  className="flex-1 py-2.5 rounded-xl bg-white/85 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#000000] dark:text-slate-100 text-sm font-semibold"
+                  className="flex-1 min-h-[48px] py-2.5 rounded-xl bg-white/90 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#000000] dark:text-slate-100 text-sm font-semibold"
                 >
                   Cancel
                 </button>
                 <button
+                  type="button"
                   onClick={handleConfirmSos}
                   disabled={sosBusy}
-                  className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold"
+                  className="flex-1 min-h-[48px] py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-bold"
                 >
                   {sosBusy ? 'Sending...' : 'Confirm'}
                 </button>
@@ -1209,9 +1315,9 @@ export function SafetyAndDisasterView() {
           </div>
         )}
 
-        <WazeNavigationModal
-          open={wazeNavOpen}
-          onClose={() => setWazeNavOpen(false)}
+        <PkLiveLocationModal
+          open={liveLocationModalOpen}
+          onClose={() => setLiveLocationModalOpen(false)}
           initialLat={consentedLocation?.latitude}
           initialLng={consentedLocation?.longitude}
           initialMode="live_8h"
@@ -1290,13 +1396,13 @@ export function SafetyAndDisasterView() {
         variant="chat_message"
         maxVisible={30}
         hazardFilter={hazardFilter}
-        onShareLiveLocation={() => setWazeNavOpen(true)}
+        onShareLiveLocation={() => setLiveLocationModalOpen(true)}
         onOpenSos={() => setActiveScreen('sos_emergency')}
       />
 
-      <WazeNavigationModal
-        open={wazeNavOpen}
-        onClose={() => setWazeNavOpen(false)}
+      <PkLiveLocationModal
+        open={liveLocationModalOpen}
+        onClose={() => setLiveLocationModalOpen(false)}
         initialLat={consentedLocation?.latitude}
         initialLng={consentedLocation?.longitude}
         initialMode="live_8h"

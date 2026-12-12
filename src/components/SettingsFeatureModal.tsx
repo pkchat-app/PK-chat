@@ -7,6 +7,7 @@ import {
   Check,
   Database,
   Download,
+  ExternalLink,
   Globe,
   HelpCircle,
   Laptop,
@@ -36,6 +37,7 @@ import {
   restoreFromBackupBundle,
   type PkBackupMeta,
 } from '../lib/backupRestore';
+import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
 
 export type SettingsFeaturePanelId =
   | 'reserve_username'
@@ -751,8 +753,31 @@ export function SettingsFeatureModal({
                   ))}
                 </div>
                 {liveLocCoords && (
-                  <div className="p-3 rounded-xl bg-sky-50/90 dark:bg-slate-900 border border-sky-200/80 dark:border-slate-700 text-xs font-mono">
-                    GPS: {liveLocCoords.lat}, {liveLocCoords.lng} · Updated {liveLocCoords.updatedAt}
+                  <div className="space-y-2.5">
+                    <PkOsmMap
+                      lat={Number(liveLocCoords.lat)}
+                      lng={Number(liveLocCoords.lng)}
+                      mode="live"
+                      heightClass="h-36"
+                      interactive={false}
+                    />
+                    <div className="p-3 rounded-xl bg-sky-50/90 dark:bg-slate-900 border border-sky-200/80 dark:border-slate-700 flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <span className="font-mono">
+                        GPS: {liveLocCoords.lat}, {liveLocCoords.lng} · Updated {liveLocCoords.updatedAt}
+                      </span>
+                      <a
+                        href={buildGoogleMapsUrl(
+                          Number(liveLocCoords.lat),
+                          Number(liveLocCoords.lng)
+                        )}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1 rounded-lg bg-[#0284C7] hover:bg-[#0369A1] text-white text-[11px] font-bold inline-flex items-center gap-1"
+                      >
+                        <span>Open in Google Maps</span>
+                        <ExternalLink className="w-3 h-3 shrink-0" />
+                      </a>
+                    </div>
                   </div>
                 )}
                 {liveLocError && (

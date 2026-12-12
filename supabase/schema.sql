@@ -61,6 +61,7 @@ alter table if exists public.profiles add column if not exists country text defa
 alter table if exists public.profiles add column if not exists dial_code text default '+94';
 alter table if exists public.profiles add column if not exists preferred_language text default 'en';
 alter table if exists public.profiles add column if not exists preferred_language_name text default 'English';
+alter table if exists public.profiles add column if not exists date_of_birth text;
 alter table if exists public.profiles add column if not exists discoverable boolean not null default true;
 alter table if exists public.profiles add column if not exists last_seen timestamptz not null default now();
 alter table if exists public.profiles add column if not exists created_at timestamptz not null default now();
@@ -266,6 +267,8 @@ create table if not exists public.messages (
   media_mime_type text,
   reply_to_id text,
   reply_to_text text,
+  reply_to_sender text,
+  occasion_key text,
   delivered_to text[] not null default '{}',
   read_by text[] not null default '{}',
   expires_at timestamptz,
@@ -286,6 +289,8 @@ alter table if exists public.messages add column if not exists media_name text;
 alter table if exists public.messages add column if not exists media_mime_type text;
 alter table if exists public.messages add column if not exists reply_to_id text;
 alter table if exists public.messages add column if not exists reply_to_text text;
+alter table if exists public.messages add column if not exists reply_to_sender text;
+alter table if exists public.messages add column if not exists occasion_key text;
 alter table if exists public.messages add column if not exists delivered_to text[] not null default '{}';
 alter table if exists public.messages add column if not exists read_by text[] not null default '{}';
 alter table if exists public.messages add column if not exists expires_at timestamptz;
@@ -714,6 +719,11 @@ alter table if exists public.sos_alerts add column if not exists note text not n
 alter table if exists public.sos_alerts add column if not exists status text not null default 'active';
 alter table if exists public.sos_alerts add column if not exists share_live_location boolean not null default true;
 alter table if exists public.sos_alerts add column if not exists emergency_number_dialed text;
+alter table if exists public.sos_alerts add column if not exists sender_phone text;
+alter table if exists public.sos_alerts add column if not exists relay_chain jsonb not null default '[]'::jsonb;
+alter table if exists public.sos_alerts add column if not exists escalated_to_center boolean not null default false;
+alter table if exists public.sos_alerts add column if not exists acknowledged_by text;
+alter table if exists public.sos_alerts add column if not exists acknowledged_at timestamptz;
 alter table if exists public.sos_alerts add column if not exists expires_at timestamptz default (now() + interval '8 hours');
 alter table if exists public.sos_alerts add column if not exists created_at timestamptz not null default now();
 alter table if exists public.sos_alerts add column if not exists updated_at timestamptz not null default now();

@@ -34,7 +34,6 @@ import {
   Square,
   Sun,
   Trash2,
-  UserPlus,
   Video,
   VideoOff,
   Volume2,
@@ -100,16 +99,9 @@ import {
   attachPeerAutoReconnect,
   stopAndReleaseMediaStream,
 } from '../lib/mediaCallEngine';
-import {
-  ENABLE_QA_BOT,
-  QA_BOT_NAME,
-  QA_BOT_PHONE,
-  QaBotCallLoopbackSession,
-  createQaBotLoopbackCallMedia,
-  isQaBotTarget,
-} from '../lib/qaTestBot';
 import { resolveOrderedCallParticipants } from '../lib/callSignaling';
 import { isValidVerifiedPhone } from '../lib/phoneAuth';
+import { isTempTestContactUid } from '../lib/tempTestChat';
 import { LiveCallTurnEntry, SpeakingSpeedOption } from '../types/pkchat';
 
 const ACCENT_HINTS = [
@@ -156,7 +148,6 @@ export function CallsView() {
     startCall,
     updateCallStatus,
     contacts,
-    addContact,
     directoryProfiles,
     lookupUserByPhone,
     startDirectChat,
@@ -228,8 +219,6 @@ export function CallsView() {
       window.removeEventListener('pkchat-dial-key', onDialKey);
     };
   }, []);
-  const [showSaveContactForm, setShowSaveContactForm] = useState(false);
-  const [newContactName, setNewContactName] = useState('');
   const [saveContactNotice, setSaveContactNotice] = useState<string | null>(null);
   const [savedDialContacts, setSavedDialContacts] = useState<
     Array<{ id: string; name: string; phone: string }>
@@ -341,11 +330,17 @@ export function CallsView() {
   const recorderOwnStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const isUnmountedRef = useRef(false);
+  const tempTestCallTimersRef = useRef<number[]>([]);
+  const [liveMicTrackReady, setLiveMicTrackReady] = useState(false);
+  const [liveCamTrackReady, setLiveCamTrackReady] = useState(false);
+
+  const clearTempTestCallTimers = useCallback(() => {
+    tempTestCallTimersRef.current.forEach((id) => window.clearTimeout(id));
+    tempTestCallTimersRef.current = [];
+  }, []);
   const audioChunksRef = useRef<Blob[]>([]);
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const peerReconnectDetachRef = useRef<(() => void) | null>(null);
-  const qaBotLoopbackRef = useRef<QaBotCallLoopbackSession | null>(null);
-  const qaBotRingTimerRef = useRef<number | null>(null);
   const sessionCallIdRef = useRef<string | null>(null);
   const iceUnsubRef = useRef<(() => void) | null>(null);
   const pendingRemoteIceRef = useRef<RTCIceCandidateInit[]>([]);
@@ -1375,18 +1370,6 @@ export function CallsView() {
     stopCallRecording();
     stopContinuousSpeechRecognition();
     stopTrickleIceSync();
-    if (qaBotRingTimerRef.current !== null) {
-      window.clearTimeout(qaBotRingTimerRef.current);
-      qaBotRingTimerRef.current = null;
-    }
-    if (qaBotLoopbackRef.current) {
-      try {
-        qaBotLoopbackRef.current.cleanup();
-      } catch {
-        // ignore loopback cleanup error
-      }
-      qaBotLoopbackRef.current = null;
-    }
     if (peerReconnectDetachRef.current) {
       try {
         peerReconnectDetachRef.current();
@@ -1433,9 +1416,10 @@ export function CallsView() {
     isUnmountedRef.current = false;
     return () => {
       isUnmountedRef.current = true;
+      clearTempTestCallTimers();
       stopMediaTracks();
     };
-  }, [stopMediaTracks]);
+  }, [clearTempTestCallTimers, stopMediaTracks]);
 
   const speakerOnRef = useRef(speakerOn);
   const activeCallIdRef = useRef<string | undefined>(activeCall?.callId);
@@ -1466,10 +1450,8 @@ export function CallsView() {
   }, [updateCallStatus]);
 
   const isOutgoingCallPending = callPhase === 'ringing' && callStatusLabel !== 'Offline';
-  const isOutgoingPeerConfirmedRinging =
-    callPhase === 'ringing' && callStatusLabel === 'Ringing...';
 
-  // Transition honestly from "Calling..." -> "Ringing..." ONLY when the receiver's device acknowledges the call signal
+  // Transition honestly from "Calling..." -> "Ringing..." when the receiver's device acknowledges the call signal
   useEffect(() => {
     if (callPhase !== 'ringing' || callStatusLabel !== 'Calling...') return;
     const currentId = sessionCallIdRef.current || activeCall?.callId;
@@ -1479,9 +1461,10 @@ export function CallsView() {
     }
   }, [activeCall?.callId, callPhase, callStatusLabel, ringingAckCallIds]);
 
-  // Play outgoing ringback tone ONLY once the receiver's device confirms receipt ("Ringing...")
+  // Play clear outgoing ringback tone ("tooo... tooo...") while calling/ringing before answer,
+  // stopping immediately on answer (connected), decline, timeout, or hang-up (idle).
   useEffect(() => {
-    if (isOutgoingPeerConfirmedRinging) {
+    if (isOutgoingCallPending) {
       startOutgoingRingbackLoop({ speakerOn: speakerOnRef.current });
       return () => {
         stopOutgoingRingbackLoop();
@@ -1489,7 +1472,7 @@ export function CallsView() {
     }
     stopOutgoingRingbackLoop();
     return undefined;
-  }, [isOutgoingPeerConfirmedRinging]);
+  }, [isOutgoingCallPending]);
 
   // Outgoing call timeout management (active for both "Calling..." and "Ringing...")
   useEffect(() => {
@@ -2133,91 +2116,16 @@ export function CallsView() {
     const targetIsVideo = callTypeOverride ? callTypeOverride === 'video' : isVideo;
     setMediaError(null);
 
-    // Removable PK QA Bot Solo Loopback Call (gated behind ENABLE_QA_BOT = true)
-    const rawDirectAttempt = (targetOverride?.number || dialNumber.trim() || '').trim();
-    if (
-      ENABLE_QA_BOT &&
-      isQaBotTarget(targetOverride?.targetUid, rawDirectAttempt)
-    ) {
-      stopMediaTracks();
-      if (targetIsVideo) {
-        setActiveScreen('video_call');
-        setSpeakerOn(true);
-        setRingbackSpeakerMode(true);
-      } else {
-        setActiveScreen('audio_call');
-      }
-      setActiveDialedTarget({
-        label: targetOverride?.label || QA_BOT_NAME,
-        number: QA_BOT_PHONE,
-        initials: 'QA',
-        onlineStatus: 'online',
-        lastSeenText: 'QA Loopback Bot · Ready',
-        country: 'Global QA',
-      });
-      setIsLocalPreview(true);
-      setShowDialPad(false);
-      setShowCaptionsInOverlay(!targetIsVideo);
-      setCallPhase('ringing');
-      setCallStatusLabel('Ringing...');
-      setShowCallOverlay(true);
-      setDurationSec(0);
-      setCallState('connecting');
-      setCameraOff(!targetIsVideo);
-      const activeFacing: 'front' | 'back' = 'front';
-      setCameraFacing(activeFacing);
-      setAndroidCallAudioMode(true, targetIsVideo || speakerOn);
-
-      const acquired = await acquireCallMediaStream(targetIsVideo, activeFacing);
-      if (acquired.stream) {
-        streamRef.current = acquired.stream;
-        if (localVideoRef.current && targetIsVideo) {
-          localVideoRef.current.muted = true;
-          localVideoRef.current.srcObject = acquired.stream;
-          localVideoRef.current.play().catch(() => {});
-        }
-        if (overlayVideoRef.current && targetIsVideo) {
-          overlayVideoRef.current.muted = true;
-          overlayVideoRef.current.srcObject = acquired.stream;
-          overlayVideoRef.current.play().catch(() => {});
-        }
-      } else if (acquired.errorMessage) {
-        setMediaError(`QA Bot Local Note: ${acquired.errorMessage}`);
-      }
-
-      qaBotRingTimerRef.current = window.setTimeout(() => {
-        qaBotRingTimerRef.current = null;
-        if (isUnmountedRef.current) return;
-        stopOutgoingRingbackLoop();
-        const loopback = createQaBotLoopbackCallMedia(targetIsVideo);
-        qaBotLoopbackRef.current = loopback;
-        remoteStreamRef.current = loopback.remoteStream;
-        const hasSyntheticVideo = loopback.remoteStream.getVideoTracks().length > 0;
-        setHasRemoteVideo(targetIsVideo && hasSyntheticVideo);
-
-        if (remoteAudioRef.current) {
-          remoteAudioRef.current.srcObject = loopback.remoteStream;
-          remoteAudioRef.current.muted = false;
-          remoteAudioRef.current.volume = speakerOnRef.current ? 1.0 : 0.72;
-          remoteAudioRef.current.play().catch(() => {});
-        }
-        if (remoteVideoRef.current && hasSyntheticVideo) {
-          remoteVideoRef.current.srcObject = loopback.remoteStream;
-          remoteVideoRef.current.muted = true;
-          remoteVideoRef.current.play().catch(() => {});
-        }
-        setCallPhase('connected');
-        setCallStatusLabel('Connected');
-        setCallState('active');
-      }, 900);
-      return;
-    }
+    const isTempTestEarlyTarget =
+      isTempTestContactUid(targetOverride?.targetUid) ||
+      Boolean(targetOverride?.participantIds?.some((id) => isTempTestContactUid(id)));
 
     // 0. Phone-First Calling Rule: caller must have a verified phone number (never route via email)
+    // Bypass strictly for the isolated temporary PK Test Contact so call verification always works cleanly.
     const rawCallerPhone = sanitizeCallPhone(
       userAccount?.phoneNumber || supabaseUser?.phone || ''
     );
-    if (!isValidVerifiedPhone(rawCallerPhone)) {
+    if (!isTempTestEarlyTarget && !isValidVerifiedPhone(rawCallerPhone)) {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       setIsLocalPreview(false);
@@ -2330,10 +2238,12 @@ export function CallsView() {
     }
 
     // Fetch remote profile from Supabase public.profiles early so we verify their phone & understand language
-    const remoteProfile = await fetchProfileFromSupabase({
-      uid: firstRemoteParticipantUid,
-      phoneNumber: isValidVerifiedPhone(resolvedNumber) ? resolvedNumber : undefined,
-    }).catch(() => null);
+    const remoteProfile = isTempTestEarlyTarget
+      ? null
+      : await fetchProfileFromSupabase({
+          uid: firstRemoteParticipantUid,
+          phoneNumber: isValidVerifiedPhone(resolvedNumber) ? resolvedNumber : undefined,
+        }).catch(() => null);
 
     if (!isValidVerifiedPhone(resolvedNumber) && remoteProfile?.phoneNumber) {
       const fetchedPhone = sanitizeCallPhone(remoteProfile.phoneNumber);
@@ -2344,7 +2254,7 @@ export function CallsView() {
     }
 
     // Strict Phone-First Guard: block calls if recipient does not have a valid verified phone number
-    if (!isValidVerifiedPhone(resolvedNumber)) {
+    if (!isTempTestEarlyTarget && !isValidVerifiedPhone(resolvedNumber)) {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       setIsLocalPreview(false);
@@ -2416,7 +2326,9 @@ export function CallsView() {
     stopRingingLoop();
     setIsLocalPreview(false);
     setShowDialPad(false);
-    setShowCaptionsInOverlay(!targetIsVideo);
+    setVideoHudControlsOpen(false);
+    setShowCaptionsInOverlay(true);
+    setCallStatusLabel('Calling...');
     setCallPhase('ringing');
     setShowCallOverlay(true);
     setDurationSec(0);
@@ -2462,6 +2374,12 @@ export function CallsView() {
         setMediaError(acquired.errorMessage);
       }
       const stream = acquired.stream;
+      setLiveMicTrackReady(
+        Boolean(stream?.getAudioTracks().some((t) => t.readyState === 'live'))
+      );
+      setLiveCamTrackReady(
+        Boolean(stream?.getVideoTracks().some((t) => t.readyState === 'live'))
+      );
       if (stream) {
         streamRef.current = stream;
         if (localVideoRef.current && targetIsVideo) {
@@ -2474,6 +2392,37 @@ export function CallsView() {
           overlayVideoRef.current.srcObject = stream;
           overlayVideoRef.current.play().catch(() => {});
         }
+      }
+
+      // Temporary Online Test Contact call flow: connects cleanly locally so Audio & Video calls
+      // can be verified end-to-end with live mic/camera & clear status without polluting Supabase.
+      const isTempTestCallTarget =
+        isTempTestContactUid(resolvedTargetUid) ||
+        Boolean(targetOverride?.participantIds?.some((id) => isTempTestContactUid(id)));
+      if (isTempTestCallTarget) {
+        clearTempTestCallTimers();
+        sessionCallIdRef.current = `temp_test_call_${Date.now()}`;
+        setCallStatusLabel('Calling...');
+        setCallPhase('ringing');
+        setCallState('connecting');
+
+        const tRing = window.setTimeout(() => {
+          if (isUnmountedRef.current || !sessionCallIdRef.current?.startsWith('temp_test_call_')) return;
+          setCallStatusLabel('Ringing...');
+          setActiveDialedTarget((prev) => (prev ? { ...prev, lastSeenText: 'Ringing...' } : prev));
+        }, 450);
+        const tConnect = window.setTimeout(() => {
+          if (isUnmountedRef.current || !sessionCallIdRef.current?.startsWith('temp_test_call_')) return;
+          stopOutgoingRingbackLoop();
+          setIsLocalPreview(false);
+          setCallPhase('connected');
+          setCallStatusLabel('Connected');
+          setActiveDialedTarget((prev) => (prev ? { ...prev, lastSeenText: 'Online' } : prev));
+          setCallState('active');
+          setDurationSec(0);
+        }, 2650);
+        tempTestCallTimersRef.current = [tRing, tConnect];
+        return;
       }
 
       if (typeof RTCPeerConnection !== 'undefined') {
@@ -2642,6 +2591,7 @@ export function CallsView() {
   }, [
     acquireCallMediaStream,
     attachRemoteTracksToPeerConnection,
+    clearTempTestCallTimers,
     contacts,
     dialNumber,
     directoryProfiles,
@@ -2798,8 +2748,11 @@ export function CallsView() {
   }, [activeCall?.callId, activeCall?.participantIds, cameraFacing, durationSec, setActiveScreen]);
 
   const handleEndCall = async () => {
+    clearTempTestCallTimers();
+    stopOutgoingRingbackLoop();
     sentenceBufferRef.current?.flushNow();
     const callIdToEnd = sessionCallIdRef.current || activeCall?.callId;
+    const isTempTestCall = Boolean(callIdToEnd?.startsWith('temp_test_call_'));
     const endParticipants =
       activeCall?.participantIds ||
       callRecordsRef.current.find((c) => c.callId === callIdToEnd)?.participantIds;
@@ -2810,6 +2763,8 @@ export function CallsView() {
     lastSentAnswerSdpRef.current = null;
     lastAppliedAnswerSdpRef.current = null;
     stopMediaTracks();
+    setLiveMicTrackReady(false);
+    setLiveCamTrackReady(false);
     setIsLocalPreview(false);
     setCallPhase('idle');
     setCallStatusLabel('Idle');
@@ -2817,7 +2772,7 @@ export function CallsView() {
     setActiveDialedTarget(null);
     setActiveCallId(null);
     setCallState('ended');
-    if (callIdToEnd) {
+    if (callIdToEnd && !isTempTestCall) {
       try {
         await updateCallStatus(callIdToEnd, 'ended', durationSec, undefined, undefined, endParticipants);
       } catch {
@@ -3200,7 +3155,7 @@ export function CallsView() {
   );
 
   return (
-    <div className="p-4 lg:p-8 space-y-6">
+    <div className="px-3.5 py-3.5 sm:p-5 lg:p-8 pb-24 lg:pb-8 space-y-5">
       {/* Always-mounted remote WebRTC audio output so both audio & video calls play crystal-clear remote voice */}
       <audio ref={remoteAudioRef} autoPlay playsInline className="hidden" />
 
@@ -3213,24 +3168,30 @@ export function CallsView() {
                 role="dialog"
                 aria-modal="true"
                 aria-label="Live Call Screen"
-                className={`fixed inset-0 w-screen h-[100dvh] z-[90] text-white flex flex-col items-center justify-between px-4 sm:px-6 py-5 sm:py-7 text-center overflow-hidden ${
+                className={`fixed inset-0 w-screen h-[100dvh] z-[90] text-white flex flex-col items-center justify-between px-3.5 sm:px-6 pt-[calc(env(safe-area-inset-top,0px)+0.75rem)] pb-[calc(env(safe-area-inset-bottom,0px)+0.9rem)] text-center overflow-hidden ${
                   isVideo
-                    ? 'bg-black'
+                    ? 'bg-[#041428]'
                     : 'bg-[#0B141A] backdrop-blur-2xl'
                 }`}
                 style={
                   !isVideo
                     ? {
                         backgroundImage:
-                          'radial-gradient(circle at 50% 28%, rgba(2, 132, 199, 0.28), rgba(11, 20, 26, 0.98) 68%)',
+                          'radial-gradient(circle at 50% 28%, rgba(2, 132, 199, 0.30), rgba(11, 20, 26, 0.98) 68%)',
                       }
                     : undefined
                 }
               >
-          {/* Full-Bleed Edge-to-Edge Video Stage + WhatsApp Floating Self-Preview PiP */}
+          {/* WhatsApp-Style Full-Screen Remote Video Stage + Sleek Small Corner Local PiP Frame */}
           {isVideo && (
-            <div className="absolute inset-0 z-0 bg-black">
-              {/* Full-Screen Remote Video (when remote peer video stream is active) */}
+            <div
+              className="absolute inset-0 z-0 overflow-hidden"
+              style={{
+                backgroundImage:
+                  'radial-gradient(circle at 50% 34%, rgba(14, 165, 233, 0.34), rgba(7, 31, 59, 0.96) 58%, #041428 100%)',
+              }}
+            >
+              {/* Full-Screen Remote Video (unobstructed edge-to-edge when remote video stream is live) */}
               <video
                 ref={remoteVideoRef}
                 autoPlay
@@ -3240,53 +3201,93 @@ export function CallsView() {
                 }`}
               />
 
-              {/* Local Video: Full-Screen while ringing/solo preview or screen-sharing, or floating top-right PiP once remote video arrives */}
-              <video
-                ref={overlayVideoRef}
-                autoPlay
-                muted
-                playsInline
-                onClick={() => {
-                  if (hasRemoteVideo && !isScreenSharing && !cameraOff) {
-                    void handleToggleCameraFacing();
-                  }
-                }}
-                title={hasRemoteVideo ? 'Tap self-preview to flip camera' : undefined}
-                style={{
-                  filter: isScreenSharing || !beautyFilterEnabled ? 'none' : silentBeautyFilter,
-                }}
-                className={
-                  hasRemoteVideo && !isScreenSharing
-                    ? `absolute top-20 right-4 z-20 w-28 sm:w-36 aspect-[3/4] rounded-2xl border-2 border-white/65 shadow-2xl cursor-pointer ${
-                        cameraFacing === 'front' ? 'object-cover -scale-x-100' : 'object-cover'
-                      } ${cameraOff ? 'hidden' : 'block'}`
-                    : `w-full h-full ${
-                        isScreenSharing
-                          ? 'object-contain bg-black'
-                          : cameraFacing === 'front'
-                            ? 'object-cover -scale-x-100'
-                            : 'object-cover'
-                      } ${!cameraOff || isScreenSharing ? 'block opacity-95' : 'hidden'}`
-                }
-              />
-
-              {/* Subtle 1-Tap Quick Camera Flip Badge on Floating Self-Preview PiP (unobstructed faces) */}
-              {hasRemoteVideo && !isScreenSharing && !cameraOff && (
-                <button
-                  type="button"
-                  onClick={() => void handleToggleCameraFacing()}
-                  disabled={switchingCamera}
-                  aria-label="Flip front and back camera"
-                  title="Flip Camera"
-                  className="absolute top-[86px] right-5 z-30 w-8 h-8 rounded-full bg-black/55 hover:bg-[#0284c7]/90 border border-white/40 text-white flex items-center justify-center backdrop-blur-md shadow-md transition-colors disabled:opacity-50"
-                >
-                  <RotateCw className={`w-3.5 h-3.5 ${switchingCamera ? 'animate-spin' : ''}`} />
-                </button>
+              {/* Full-Screen Remote Party Stage (clean & unobstructed when remote video is not active or test call) */}
+              {!hasRemoteVideo && !isScreenSharing && (
+                <div className="absolute inset-0 flex flex-col items-center justify-center px-6 pb-20 select-none pointer-events-none">
+                  <div className="relative flex items-center justify-center">
+                    {callPhase === 'ringing' && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute inset-[-14px] rounded-full border-2 border-[#38BDF8]/55 animate-ping"
+                      />
+                    )}
+                    <div className="w-32 h-32 sm:w-36 sm:h-36 rounded-full bg-[#0C2D48]/80 border-2 border-[#7DD3FC]/70 flex items-center justify-center text-4xl font-bold text-white shadow-[0_0_48px_rgba(56,189,248,0.38)] backdrop-blur-xl">
+                      {activeDialedTarget?.initials || 'PK'}
+                    </div>
+                  </div>
+                  <p className="mt-4 text-sm font-semibold text-sky-100/90 drop-shadow">
+                    {callPhase === 'connected'
+                      ? `${activeDialedTarget?.label || 'Remote Party'} · Video Active`
+                      : callStatusLabel === 'Ringing...'
+                        ? 'Ringing...'
+                        : 'Calling...'}
+                  </p>
+                </div>
               )}
 
-              {(!cameraOff || hasRemoteVideo || isScreenSharing) && (
-                <div className="absolute inset-0 bg-gradient-to-b from-black/40 via-transparent to-black/60 pointer-events-none" />
+              {/* Screen-Share Full Stage OR Small Corner WhatsApp-Style Local Self-Preview PiP with Smooth Face Beauty Filter */}
+              {isScreenSharing ? (
+                <video
+                  ref={overlayVideoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="w-full h-full object-contain bg-black block"
+                />
+              ) : (
+                !cameraOff && (
+                  <div
+                    data-testid="pk-local-pip-frame"
+                    className="absolute top-[calc(env(safe-area-inset-top,0px)+4.6rem)] right-3.5 sm:right-5 z-20 w-[96px] h-[134px] sm:w-[116px] sm:h-[162px] rounded-2xl overflow-hidden border-2 border-white/75 bg-[#071f3b] shadow-[0_14px_34px_rgba(0,0,0,0.48)] cursor-pointer select-none"
+                    onClick={() => void handleToggleCameraFacing()}
+                    title="Tap self-preview to flip camera"
+                  >
+                    <video
+                      ref={overlayVideoRef}
+                      autoPlay
+                      muted
+                      playsInline
+                      style={{
+                        filter: beautyFilterEnabled ? silentBeautyFilter : 'none',
+                      }}
+                      className={`w-full h-full object-cover transition-[filter] duration-300 ${
+                        cameraFacing === 'front' ? '-scale-x-100' : ''
+                      } ${liveCamTrackReady || streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live') ? 'opacity-100' : 'opacity-25'}`}
+                    />
+                    {!(liveCamTrackReady || streamRef.current?.getVideoTracks().some((t) => t.readyState === 'live')) && (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0C2D48]/80 text-sky-100 px-1.5 text-center pointer-events-none">
+                        <span className="w-9 h-9 rounded-full bg-sky-400/25 border border-sky-300/60 flex items-center justify-center text-xs font-bold">
+                          {(userProfile?.fullName || 'Me').slice(0, 2).toUpperCase()}
+                        </span>
+                        <span className="mt-1 text-[9px] font-semibold text-sky-200/90">You</span>
+                      </div>
+                    )}
+                    {beautyFilterEnabled && (
+                      <span
+                        aria-label="Face Beauty active"
+                        className="absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded-full bg-[#38bdf8]/85 text-slate-950 text-[8.5px] font-extrabold tracking-tight shadow-xs pointer-events-none"
+                      >
+                        Beauty
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void handleToggleCameraFacing();
+                      }}
+                      disabled={switchingCamera}
+                      aria-label="Flip front and back camera"
+                      title="Flip Camera"
+                      className="absolute bottom-1.5 right-1.5 w-7 h-7 rounded-full bg-black/55 hover:bg-[#0284c7]/90 border border-white/40 text-white flex items-center justify-center backdrop-blur-md shadow-md transition-colors disabled:opacity-50"
+                    >
+                      <RotateCw className={`w-3.5 h-3.5 ${switchingCamera ? 'animate-spin' : ''}`} />
+                    </button>
+                  </div>
+                )
               )}
+
+              <div className="absolute inset-0 bg-gradient-to-b from-black/45 via-transparent to-black/65 pointer-events-none" />
             </div>
           )}
 
@@ -3313,34 +3314,28 @@ export function CallsView() {
             </div>
           )}
 
-          {/* Top Bar: Back Button + Clean WhatsApp-Style Call Metadata */}
-          <div className="relative z-10 w-full max-w-2xl flex items-start justify-between gap-3">
+          {/* Top Bar: Minimal, Unobstructed WhatsApp-Style Call Metadata */}
+          <div className="relative z-10 w-full max-w-2xl flex items-start justify-between gap-2">
             <button
               type="button"
               onClick={() => setShowCallOverlay(false)}
               aria-label="Minimize call screen"
-              className="min-h-[44px] min-w-[44px] rounded-full bg-black/45 hover:bg-black/65 border border-white/15 flex items-center justify-center text-white shrink-0"
+              className="min-h-[44px] min-w-[44px] rounded-full bg-black/40 hover:bg-black/60 border border-white/15 backdrop-blur-md flex items-center justify-center text-white shrink-0"
             >
               <ArrowLeft className="w-5 h-5" />
             </button>
-            <div className="space-y-1 flex-1 min-w-0">
-              <p className="text-[11px] font-semibold tracking-wider uppercase text-white/80">
-                {isVideo ? 'PK Chat Video' : 'PK Chat Voice'} · End-to-End Encrypted
-              </p>
-              <h2 className="text-xl sm:text-2xl font-bold text-white truncate">
-                {activeDialedTarget?.label || dialNumber || 'PK Chat Secure Line'}
+            <div className="space-y-0.5 flex-1 min-w-0 pt-0.5">
+              <h2 className="text-lg sm:text-2xl font-bold text-white truncate drop-shadow">
+                {activeDialedTarget?.label || dialNumber || 'PK Chat Contact'}
               </h2>
-              {activeDialedTarget?.number &&
-                activeDialedTarget.number !== 'PK Chat Secure Line' &&
-                activeDialedTarget.number !== activeDialedTarget.label && (
-                  <p className="text-xs font-mono text-sky-200 truncate">
-                    {activeDialedTarget.number}
-                  </p>
-                )}
-              <div className="flex flex-wrap items-center justify-center gap-2 text-[11px] text-white/85">
+              <div className="flex items-center justify-center gap-1.5 text-[12px] text-sky-100/90 drop-shadow">
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    callPhase === 'connected' ? 'bg-[#38bdf8]' : 'bg-sky-300 animate-pulse'
+                  }`}
+                />
                 {callPhase === 'connected' ? (
                   <span className="font-mono tabular-nums font-semibold">
-                    {isLocalPreview ? 'Local Preview · ' : 'Connected · '}
                     {String(Math.floor(durationSec / 60)).padStart(2, '0')}:
                     {String(durationSec % 60).padStart(2, '0')}
                   </span>
@@ -3349,12 +3344,16 @@ export function CallsView() {
                     {callStatusLabel === 'Idle' ? (callPhase === 'ringing' ? 'Ringing...' : 'Calling...') : callStatusLabel}
                   </span>
                 )}
-                <span>·</span>
-                <span>{activeDialedTarget?.lastSeenText || (networkOnline ? 'Online' : 'Offline')}</span>
-                <span>·</span>
-                <span>
-                  {weatherSnapshot.icon} {weatherSnapshot.tempC}°C
+                <span className="text-white/55">·</span>
+                <span className="text-[11px] text-white/80">
+                  {isVideo ? 'HD Video' : 'HD Voice'}
                 </span>
+                {micMuted && (
+                  <>
+                    <span className="text-white/55">·</span>
+                    <span className="text-[11px] font-semibold text-rose-300">Muted</span>
+                  </>
+                )}
               </div>
             </div>
             <div className="w-11 shrink-0" aria-hidden="true" />
@@ -3392,6 +3391,12 @@ export function CallsView() {
                     if (retried.stream) {
                       streamRef.current?.getTracks().forEach((tr) => tr.stop());
                       streamRef.current = retried.stream;
+                      setLiveMicTrackReady(
+                        retried.stream.getAudioTracks().some((t) => t.readyState === 'live')
+                      );
+                      setLiveCamTrackReady(
+                        retried.stream.getVideoTracks().some((t) => t.readyState === 'live')
+                      );
                       if (overlayVideoRef.current && isVideo) {
                         overlayVideoRef.current.srcObject = retried.stream;
                         overlayVideoRef.current.play().catch(() => {});
@@ -3531,13 +3536,13 @@ export function CallsView() {
             </div>
           )}
 
-          {/* Center Stage: 100% Open & Unobstructed on Active Video; Clean Avatar + Status on Audio or Camera-Off */}
+          {/* Center Stage: Unobstructed on Video; Clean Avatar + Status on Audio */}
           <div
             className={`relative z-10 flex flex-col items-center gap-3 pointer-events-auto ${
-              isVideo && !cameraOff ? 'mt-auto mb-3' : 'my-auto'
+              isVideo ? 'mt-auto mb-2' : 'my-auto'
             }`}
           >
-            {(!isVideo || cameraOff) && (
+            {!isVideo && (
               <div className="relative flex items-center justify-center">
                 {callPhase === 'ringing' && (
                   <span
@@ -3550,19 +3555,21 @@ export function CallsView() {
                 </div>
               </div>
             )}
-            {callPhase === 'ringing' && (
+            {callPhase === 'ringing' && !sessionCallIdRef.current?.startsWith('temp_test_call_') && (
               <div className="max-w-xs space-y-2 text-center">
-                <p className="text-xs font-medium text-white/92 drop-shadow">
-                  {callStatusLabel === 'Ringing...'
-                    ? `Ringing on ${activeDialedTarget?.label || 'contact'}'s PK Chat device...`
-                    : `Calling ${activeDialedTarget?.label || 'contact'}...`}
-                </p>
+                {!isVideo && (
+                  <p className="text-xs font-medium text-white/92 drop-shadow">
+                    {callStatusLabel === 'Ringing...'
+                      ? `Ringing on ${activeDialedTarget?.label || 'contact'}'s device...`
+                      : `Calling ${activeDialedTarget?.label || 'contact'}...`}
+                  </p>
+                )}
                 <div className="flex flex-wrap items-center justify-center gap-2">
                   {activeDialedTarget?.number && buildTelDialUri(activeDialedTarget.number) && (
                     <button
                       type="button"
                       onClick={() => triggerCellularDialFallback(activeDialedTarget.number)}
-                      className="px-3 py-1.5 rounded-xl bg-[#00B4D8] hover:bg-[#0077B6] text-white text-[11px] font-bold flex items-center gap-1 shadow"
+                      className="min-h-[36px] px-3 py-1.5 rounded-xl bg-[#00B4D8] hover:bg-[#0077B6] text-white text-[11px] font-bold flex items-center gap-1 shadow"
                     >
                       <Phone className="w-3.5 h-3.5" />
                       <span>Carrier SIM Call</span>
@@ -3577,7 +3584,7 @@ export function CallsView() {
                       setCallStatusLabel('Connected');
                       setCallState('active');
                     }}
-                    className="px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-[11px] font-semibold backdrop-blur-md"
+                    className="min-h-[36px] px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 border border-white/25 text-white text-[11px] font-semibold backdrop-blur-md"
                   >
                     Local Mic/Cam Test
                   </button>
@@ -3586,16 +3593,16 @@ export function CallsView() {
             )}
           </div>
 
-          {/* Live Video & Voice Call Two-Way Translation HUD (Quiet Bottom Subtitles on Video so Face Never Gets Blocked) */}
+          {/* Live Video & Voice Call Auto-Detect Translation HUD (Compact Non-Blocking Bottom Captions into "My Language") */}
           {voiceLocationMode === 'external' && showCaptionsInOverlay && (() => {
-            const isCompactVideoSubtitle = isVideo && !cameraOff && !videoHudControlsOpen;
+            const isCompactVideoSubtitle = !videoHudControlsOpen;
             const latestTurn = turns.length > 0 ? turns[turns.length - 1] : null;
 
             if (isCompactVideoSubtitle) {
               return (
                 <div
-                  aria-label="Live Video Call Bottom Subtitles"
-                  className="relative z-10 w-full max-w-xl mb-2 px-3 py-2 rounded-2xl bg-[#041428]/70 backdrop-blur-xl border border-[#7dd3fc]/35 text-left shadow-[0_8px_24px_rgba(2,132,199,0.28)]"
+                  aria-label="Live Call Compact Captions"
+                  className="relative z-10 w-full max-w-md mb-2 px-3 py-2 rounded-2xl bg-[#041428]/72 backdrop-blur-xl border border-[#7dd3fc]/35 text-left shadow-[0_8px_24px_rgba(2,132,199,0.28)]"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="min-w-0 flex-1">
@@ -3604,7 +3611,7 @@ export function CallsView() {
                           {streamingPartial || bufferPreview}
                         </p>
                       ) : latestTurn ? (
-                        <p className="text-xs sm:text-sm font-semibold text-white leading-snug line-clamp-2">
+                        <p className="text-xs sm:text-[13px] font-semibold text-white leading-snug line-clamp-2">
                           <span className="text-[#7dd3fc] font-bold mr-1">
                             {latestTurn.speakerName}:
                           </span>
@@ -3613,19 +3620,32 @@ export function CallsView() {
                             : latestTurn.translatedText}
                         </p>
                       ) : (
-                        <p className="text-[11px] text-sky-100/85 truncate">
-                          Live subtitles ({speakerALangObj.name} ↔ {speakerBLangObj.name}) · Noise &amp; Echo Cancel ON
+                        <p className="text-[11px] text-sky-100/90 truncate">
+                          Auto-detect → <span className="font-bold text-white">{speakerALangObj.name}</span> (My Language)
                         </p>
                       )}
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
+                        onClick={() => setAudioMode((m) => (m === 'translated' ? 'original' : 'translated'))}
+                        aria-label={audioMode === 'translated' ? 'Mute translated voice audio' : 'Enable translated voice audio'}
+                        title={audioMode === 'translated' ? 'Translated Voice ON' : 'Captions Only'}
+                        className={`min-h-[32px] min-w-[32px] px-2 py-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 border transition-colors ${
+                          audioMode === 'translated'
+                            ? 'bg-[#0284c7]/80 text-white border-[#7dd3fc]/60'
+                            : 'bg-white/10 text-white/80 border-white/20'
+                        }`}
+                      >
+                        {audioMode === 'translated' ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+                      </button>
+                      <button
+                        type="button"
                         onClick={handleToggleLiveSpeechRecognition}
                         aria-label={listeningLive ? 'Pause live speech recognition' : 'Start live speech recognition'}
-                        className={`px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border ${
+                        className={`min-h-[32px] px-2 py-1 rounded-lg text-[10px] font-bold flex items-center gap-1 border ${
                           listeningLive
-                            ? 'bg-sky-400 text-slate-950 border-white/70'
+                            ? 'bg-[#38bdf8] text-slate-950 border-white/70'
                             : 'bg-white/12 hover:bg-white/22 text-white border-white/20'
                         }`}
                       >
@@ -3635,10 +3655,10 @@ export function CallsView() {
                       <button
                         type="button"
                         onClick={() => setVideoHudControlsOpen(true)}
-                        aria-label="Expand translation language controls"
-                        className="px-2 py-1 rounded-lg bg-white/12 hover:bg-white/22 border border-white/20 text-sky-100 text-[10px] font-semibold"
+                        aria-label="Choose My Language for live translation"
+                        className="min-h-[32px] px-2 py-1 rounded-lg bg-white/12 hover:bg-white/22 border border-white/20 text-sky-100 text-[10px] font-semibold whitespace-nowrap"
                       >
-                        Languages
+                        {speakerALangObj.name}
                       </button>
                     </div>
                   </div>
@@ -3696,15 +3716,13 @@ export function CallsView() {
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {isVideo && !cameraOff && (
-                      <button
-                        type="button"
-                        onClick={() => setVideoHudControlsOpen(false)}
-                        className="px-2 py-0.5 rounded-lg bg-white/15 hover:bg-white/25 border border-white/25 text-white text-[10px] font-semibold"
-                      >
-                        Compact
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setVideoHudControlsOpen(false)}
+                      className="px-2.5 py-1 rounded-lg bg-white/15 hover:bg-white/25 border border-white/25 text-white text-[10px] font-semibold"
+                    >
+                      Compact
+                    </button>
                     <button
                       type="button"
                       onClick={() =>
@@ -3817,7 +3835,7 @@ export function CallsView() {
                     placeholder={
                       activeSpeakerRole === 'speaker_a'
                         ? `Speak or type in any language → translates to ${speakerBLangObj.name}...`
-                        : `Simulate remote speech in any language → translates to ${speakerALangObj.name}...`
+                        : `Type or speak in any language → translates to ${speakerALangObj.name}...`
                     }
                     className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-sky-950/70 border border-sky-400/35 text-[11px] text-white placeholder:text-sky-200/60 focus:outline-none focus:border-[#7dd3fc]"
                   />
@@ -3915,7 +3933,7 @@ export function CallsView() {
             </div>
 
             {/* Primary WhatsApp Bottom Control Dock: Speaker · Video · Flip (Video) · Mute · Red End Call */}
-            <div className="px-4 py-3.5 rounded-[28px] bg-[#1F2C34]/92 backdrop-blur-2xl border border-white/10 flex items-center justify-around gap-2 shadow-[0_12px_36px_rgba(0,0,0,0.45)]">
+            <div className="px-2.5 sm:px-4 py-3 rounded-[28px] bg-[#1F2C34]/92 backdrop-blur-2xl border border-white/10 flex items-center justify-around gap-1.5 sm:gap-2 shadow-[0_12px_36px_rgba(0,0,0,0.45)]">
               <button
                 type="button"
                 onClick={() => {
@@ -3924,10 +3942,10 @@ export function CallsView() {
                   setRingbackSpeakerMode(next);
                 }}
                 aria-label={speakerOn ? 'Switch to earpiece' : 'Turn on speakerphone'}
-                className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90"
+                className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 min-w-[48px]"
               >
                 <span
-                  className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
+                  className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-colors ${
                     speakerOn ? 'bg-white text-slate-950' : 'bg-white/15 hover:bg-white/25 text-white'
                   }`}
                 >
@@ -3942,10 +3960,10 @@ export function CallsView() {
                     type="button"
                     onClick={() => void handleToggleVideoCamera()}
                     aria-label={cameraOff ? 'Turn camera on' : 'Turn camera off'}
-                    className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90"
+                    className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 min-w-[48px]"
                   >
                     <span
-                      className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
+                      className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-colors ${
                         cameraOff ? 'bg-white text-slate-950' : 'bg-white/15 hover:bg-white/25 text-white'
                       }`}
                     >
@@ -3959,9 +3977,9 @@ export function CallsView() {
                     onClick={handleToggleCameraFacing}
                     disabled={switchingCamera || cameraOff || isScreenSharing}
                     aria-label="Flip Camera"
-                    className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 disabled:opacity-50"
+                    className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 disabled:opacity-50 min-w-[48px]"
                   >
-                    <span className="w-12 h-12 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors">
+                    <span className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors">
                       <RotateCw className={`w-5 h-5 ${switchingCamera ? 'animate-spin' : ''}`} />
                     </span>
                     <span>Flip</span>
@@ -3972,9 +3990,9 @@ export function CallsView() {
                   type="button"
                   onClick={() => void handleUpgradeAudioToVideo()}
                   aria-label="Switch to Video Call"
-                  className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90"
+                  className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 min-w-[48px]"
                 >
-                  <span className="w-12 h-12 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors">
+                  <span className="w-11 h-11 sm:w-12 sm:h-12 rounded-full bg-white/15 hover:bg-white/25 flex items-center justify-center transition-colors">
                     <Video className="w-5 h-5" />
                   </span>
                   <span>Video</span>
@@ -3989,10 +4007,10 @@ export function CallsView() {
                   streamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !next));
                 }}
                 aria-label={micMuted ? 'Unmute microphone' : 'Mute microphone'}
-                className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90"
+                className="flex flex-col items-center gap-1 text-[10px] font-medium text-white/90 min-w-[48px]"
               >
                 <span
-                  className={`w-12 h-12 rounded-full flex items-center justify-center transition-colors ${
+                  className={`w-11 h-11 sm:w-12 sm:h-12 rounded-full flex items-center justify-center transition-colors ${
                     micMuted ? 'bg-white text-slate-950' : 'bg-white/15 hover:bg-white/25 text-white'
                   }`}
                 >
@@ -4005,9 +4023,9 @@ export function CallsView() {
                 type="button"
                 onClick={() => void handleEndCall()}
                 aria-label="End Call"
-                className="flex flex-col items-center gap-1 text-[10px] font-semibold text-white"
+                className="flex flex-col items-center gap-1 text-[10px] font-semibold text-white min-w-[50px]"
               >
-                <span className="w-13 h-13 rounded-full bg-[#ea0038] hover:bg-red-700 text-white flex items-center justify-center shadow-[0_8px_24px_rgba(234,0,56,0.5)] transition-colors">
+                <span className="w-[50px] h-[50px] sm:w-[52px] sm:h-[52px] rounded-full bg-[#ea0038] hover:bg-red-700 text-white flex items-center justify-center shadow-[0_8px_24px_rgba(234,0,56,0.5)] transition-colors">
                   <PhoneOff className="w-5 h-5" />
                 </span>
                 <span>End</span>
@@ -4021,14 +4039,14 @@ export function CallsView() {
 
       {/* WhatsApp Calls Tab Header + Create Call Link + Recent Call History */}
       <div className="max-w-4xl mx-auto space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
           <div>
             <h1 className="text-[22px] font-bold text-[#111B21] dark:text-[#E9EDEF] tracking-tight">
               Calls
             </h1>
             <p className="text-xs text-[#667781] dark:text-[#8696A0]">
               {isVideo
-                ? t('calls.videoTitle', 'HD Video & Audio Calls · Firebase Realtime Database')
+                ? t('calls.videoTitle', 'HD Video & Audio Calls · Live Translation Ready')
                 : t('calls.audioTitle', 'HD Voice & Video Calls · Live Translation Ready')}
             </p>
           </div>
@@ -4435,20 +4453,20 @@ export function CallsView() {
         </div>
       )}
 
-      {/* PK Chat Contact Picker & Classical Marble Numeric Dial Pad */}
+      {/* Clean & Minimal Mobile Dial Pad (0-9 keys, clear/backspace, voice & video call) + Contacts Switcher */}
       {showDialPad && (
         <div
           id="pk-dialer-section"
-          className="relative overflow-hidden p-5 sm:p-6 rounded-[28px] pk-glass-marble dark:bg-[#111B21]/92 dark:border-[#222E35] w-full max-w-md mx-auto space-y-4"
+          className="relative overflow-hidden p-4 sm:p-5 rounded-[28px] pk-glass-marble dark:bg-[#111B21]/92 dark:border-[#222E35] w-full max-w-[360px] mx-auto space-y-3"
         >
-          <div className="relative z-10 space-y-3.5">
-          {/* WhatsApp Mode Switcher: Numeric Dial Pad vs PK Chat Contact Picker */}
+          <div className="relative z-10 space-y-3">
+          {/* Clean Header: Dial Pad / Contacts Switcher + Clear & Close */}
           <div className="flex items-center justify-between gap-2">
             <div className="inline-flex items-center gap-1 p-1 rounded-full bg-sky-100/80 dark:bg-[#202C33]">
               <button
                 type="button"
                 onClick={() => setDialerPickerTab('keypad')}
-                className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+                className={`min-h-[34px] px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
                   dialerPickerTab === 'keypad'
                     ? 'pk-sky-glass-btn'
                     : 'text-[#54656F] dark:text-[#AEBAC1]'
@@ -4459,7 +4477,7 @@ export function CallsView() {
               <button
                 type="button"
                 onClick={() => setDialerPickerTab('contacts')}
-                className={`px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
+                className={`min-h-[34px] px-3 py-1 rounded-full text-xs font-semibold transition-colors ${
                   dialerPickerTab === 'contacts'
                     ? 'pk-sky-glass-btn'
                     : 'text-[#54656F] dark:text-[#AEBAC1]'
@@ -4468,180 +4486,71 @@ export function CallsView() {
                 Contacts ({contacts.length + savedDialContacts.length})
               </button>
             </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  window.dispatchEvent(
-                    new CustomEvent('pkchat-open-remember', {
-                      detail: {
-                        category: 'call',
-                        title: dialNumber.trim() ? `Call ${dialNumber.trim()}` : 'Remember a scheduled call',
-                        note: dialNumber.trim() || undefined,
-                      },
-                    })
-                  );
-                }}
-                className="text-[11px] font-bold text-[#0284C7] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-1"
-              >
-                <BellPlus className="w-3.5 h-3.5" />
-                <span>Remember</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  if (!dialNumber.trim()) {
-                    setMediaError('Enter a phone number on the dial pad first.');
-                    return;
-                  }
-                  setMediaError(null);
-                  setSaveContactNotice(null);
-                  setShowSaveContactForm((v) => !v);
-                }}
-                className="text-[11px] font-bold text-[#0284C7] dark:text-[#38BDF8] hover:underline inline-flex items-center gap-1"
-              >
-                <UserPlus className="w-3.5 h-3.5" />
-                <span>Save Contact</span>
-              </button>
-              {(dialNumber || dialSearchQuery) && (
+            <div className="flex items-center gap-1.5">
+              {dialNumber && (
                 <button
                   type="button"
                   onClick={() => {
                     setDialNumber('');
                     setDialSearchQuery('');
-                    setShowSaveContactForm(false);
                   }}
-                  className="text-[11px] font-bold text-[#667781] hover:text-[#EA0038]"
+                  className="min-h-[36px] px-2.5 rounded-full text-[11px] font-bold text-[#0369a1] dark:text-[#7dd3fc] hover:bg-sky-100/80 dark:hover:bg-[#202C33] transition-colors"
                 >
                   Clear
                 </button>
               )}
+              <button
+                type="button"
+                onClick={() => setShowDialPad(false)}
+                aria-label="Close dial pad"
+                className="w-9 h-9 rounded-full hover:bg-sky-100/80 dark:hover:bg-[#202C33] text-[#54656F] dark:text-[#AEBAC1] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
             </div>
           </div>
 
-          {/* Compact WhatsApp-Sized Number Display at Top */}
-          <div className="max-w-[300px] mx-auto space-y-2.5">
-            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl bg-sky-50/80 dark:bg-[#202C33] border border-sky-200/80 dark:border-[#2A3942]">
+          {/* Clean Number Display with Backspace */}
+          <div className="max-w-[296px] mx-auto space-y-2">
+            <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-2xl bg-sky-50/85 dark:bg-[#202C33] border border-sky-200/80 dark:border-[#2A3942]">
               <input
                 id="dial-input"
                 type="tel"
                 value={dialNumber}
                 onChange={(e) => setDialNumber(e.target.value.replace(/[^\d+*# -]/g, ''))}
-                placeholder="+94 77 123 4567"
-                className="flex-1 min-w-0 bg-transparent text-[22px] font-mono font-bold tracking-wider text-[#111B21] dark:text-[#E9EDEF] text-center focus:outline-none"
+                placeholder="Enter number"
+                className="flex-1 min-w-0 bg-transparent text-[22px] font-mono font-bold tracking-wider text-[#111B21] dark:text-[#E9EDEF] text-center focus:outline-none py-0.5"
               />
               {dialNumber && (
                 <button
                   type="button"
                   onClick={() => setDialNumber((n) => n.slice(0, -1))}
-                  className="w-9 h-9 rounded-full hover:bg-sky-100 dark:hover:bg-[#2A3942] text-[#54656F] dark:text-[#E9EDEF] flex items-center justify-center shrink-0"
+                  className="w-10 h-10 rounded-full hover:bg-sky-100 dark:hover:bg-[#2A3942] text-[#0369a1] dark:text-[#E9EDEF] flex items-center justify-center shrink-0"
                   aria-label="Backspace digit"
                 >
-                  <Delete className="w-4 h-4" />
+                  <Delete className="w-[18px] h-[18px]" />
                 </button>
               )}
             </div>
 
-            {/* Direct Contact / Number Search */}
-            <div className="relative">
-              <Search className="w-3.5 h-3.5 text-[#54656F] dark:text-[#8696A0] absolute left-3 top-2.5 pointer-events-none" />
-              <input
-                type="text"
-                value={dialSearchQuery}
-                onChange={(e) => setDialSearchQuery(e.target.value)}
-                placeholder="Search contacts or numbers..."
-                aria-label="Search contacts or phone numbers"
-                className="w-full pl-8 pr-3 py-1.5 rounded-xl bg-sky-50/80 dark:bg-[#202C33] border border-sky-200/80 dark:border-[#2A3942] text-xs font-medium text-[#111B21] dark:text-[#E9EDEF] placeholder:text-[#667781] dark:placeholder:text-[#8696A0] focus:outline-none focus:ring-2 focus:ring-[#0EA5E9]"
-              />
-            </div>
-          </div>
-
-          {showSaveContactForm && (
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                const cleanName = newContactName.trim();
-                const cleanPhone = dialNumber.trim();
-                if (!cleanPhone) {
-                  setMediaError('Enter a phone number on the dial pad first.');
-                  return;
-                }
-                if (!cleanName) {
-                  setMediaError('Enter a contact name before saving.');
-                  return;
-                }
-                setMediaError(null);
-                const nextList = [
-                  { id: `dc_${Date.now()}`, name: cleanName, phone: cleanPhone },
-                  ...savedDialContacts.filter((c) => c.phone !== cleanPhone),
-                ].slice(0, 30);
-                setSavedDialContacts(nextList);
-                try {
-                  localStorage.setItem('pk_dialpad_saved_contacts', JSON.stringify(nextList));
-                } catch {
-                  // Ignore storage quota issues
-                }
-                setNewContactName('');
-                setShowSaveContactForm(false);
-                setSaveContactNotice(`Saved "${cleanName}" (${cleanPhone}) to PK Chat Contacts.`);
-
-                // Also persist contact to Firestore so it syncs across Chats, Calls & devices
-                void (async () => {
-                  try {
-                    const digits = cleanPhone.replace(/\D/g, '');
-                    const phoneMatch =
-                      digits.length >= 6 ? await lookupUserByPhone(cleanPhone).catch(() => null) : null;
-                    const resolvedContactUid =
-                      phoneMatch?.userId && phoneMatch.userId !== userProfile?.uid
-                        ? phoneMatch.userId
-                        : `ext_${digits || Date.now()}`;
-                    await addContact({
-                      contactUid: resolvedContactUid,
-                      displayName: cleanName,
-                      phoneMasked: cleanPhone,
-                      country: userProfile?.country || 'Sri Lanka',
-                      preferredLanguage: userProfile?.preferredLanguage || 'en',
-                      preferredLanguageName: userProfile?.preferredLanguageName || 'English',
-                    });
-                  } catch {
-                    // Local Dial Pad contact cache remains saved cleanly
-                  }
-                })();
-              }}
-              className="max-w-[300px] mx-auto p-2.5 rounded-2xl bg-sky-50/85 dark:bg-blue-950/50 backdrop-blur-md border border-white/80 dark:border-blue-900 space-y-2"
-            >
-              <p className="text-[11px] font-bold text-slate-900 dark:text-blue-200">
-                Save {dialNumber} to Contacts
-              </p>
-              <div className="flex items-center gap-1.5">
+            {dialerPickerTab === 'contacts' && (
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-[#54656F] dark:text-[#8696A0] absolute left-3 top-2.5 pointer-events-none" />
                 <input
                   type="text"
-                  value={newContactName}
-                  onChange={(e) => setNewContactName(e.target.value)}
-                  placeholder="Contact name (e.g. Amma)"
-                  maxLength={50}
-                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl bg-white/80 dark:bg-slate-900 border border-[#7dd3fc]/75 dark:border-blue-800 text-xs text-slate-900 dark:text-white"
+                  value={dialSearchQuery}
+                  onChange={(e) => setDialSearchQuery(e.target.value)}
+                  placeholder="Search contacts..."
+                  aria-label="Search contacts or phone numbers"
+                  className="w-full pl-8 pr-3 py-2 rounded-xl bg-sky-50/80 dark:bg-[#202C33] border border-sky-200/80 dark:border-[#2A3942] text-xs font-medium text-[#111B21] dark:text-[#E9EDEF] placeholder:text-[#667781] dark:placeholder:text-[#8696A0] focus:outline-none focus:ring-2 focus:ring-[#0EA5E9]"
                 />
-                <button
-                  type="submit"
-                  className="px-3 py-1.5 rounded-xl pk-sky-glass-btn text-xs font-semibold shrink-0"
-                >
-                  Save
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowSaveContactForm(false)}
-                  className="px-2 py-1.5 rounded-xl bg-[#F0F2F5] dark:bg-[#202C33] border border-slate-200 dark:border-[#2A3942] text-xs font-semibold shrink-0"
-                >
-                  Cancel
-                </button>
               </div>
-            </form>
-          )}
+            )}
+          </div>
 
           {saveContactNotice && (
-            <div className="max-w-[300px] mx-auto px-3 py-1.5 rounded-xl bg-sky-100/85 dark:bg-sky-950/70 border border-[#38BDF8]/50 flex items-center justify-between gap-2 text-[11px] text-[#0C4A6E] dark:text-[#E0F2FE] font-semibold">
-              <span>{saveContactNotice}</span>
+            <div className="max-w-[296px] mx-auto px-3 py-1.5 rounded-xl bg-sky-100/85 dark:bg-sky-950/70 border border-[#38BDF8]/50 flex items-center justify-between gap-2 text-[11px] text-[#0C4A6E] dark:text-[#E0F2FE] font-semibold">
+              <span className="truncate">{saveContactNotice}</span>
               <button
                 type="button"
                 onClick={() => setSaveContactNotice(null)}
@@ -4652,10 +4561,10 @@ export function CallsView() {
             </div>
           )}
 
-          {/* WhatsApp-Exact Numeric Dial Pad (0-9, *, #) + Centered Call Button for Phone & Chromebook */}
+          {/* Clean Minimal 0-9 Numeric Dial Pad + Voice Call, Video Call & Backspace/Clear */}
           {dialerPickerTab === 'keypad' && (
           <>
-          <div className="w-full max-w-[292px] mx-auto grid grid-cols-3 gap-y-3.5 gap-x-5 place-items-center py-1.5">
+          <div className="w-full max-w-[276px] mx-auto grid grid-cols-3 gap-y-3 gap-x-4 place-items-center py-1">
             {[
               { d: '1', sub: '' },
               { d: '2', sub: 'ABC' },
@@ -4677,13 +4586,13 @@ export function CallsView() {
                 onDoubleClick={() => {
                   if (digit === '0') setDialNumber((n) => `${n.slice(0, -1)}+`.slice(0, 20));
                 }}
-                className="w-[70px] h-[70px] sm:w-[72px] sm:h-[72px] rounded-full pk-marble-key dark:bg-[#202C33] dark:border-[#2A3942] dark:hover:bg-[#2A3942] hover:brightness-105 flex flex-col items-center justify-center text-[#0C2D48] dark:text-[#E9EDEF] transition-transform active:scale-95 shadow-xs"
+                className="w-[64px] h-[64px] sm:w-[68px] sm:h-[68px] rounded-full pk-marble-key dark:bg-[#202C33] dark:border-[#2A3942] dark:hover:bg-[#2A3942] hover:brightness-105 flex flex-col items-center justify-center text-[#0C2D48] dark:text-[#E9EDEF] transition-transform active:scale-95 shadow-xs"
               >
-                <span className="text-[26px] font-semibold leading-none tabular-nums">
+                <span className="text-[24px] font-semibold leading-none tabular-nums">
                   {digit}
                 </span>
                 {sub && (
-                  <span className="text-[10px] font-bold tracking-[0.14em] text-[#0369A1]/80 dark:text-[#8696A0] mt-1 leading-none">
+                  <span className="text-[9.5px] font-bold tracking-[0.14em] text-[#0369A1]/80 dark:text-[#8696A0] mt-0.5 leading-none">
                     {sub}
                   </span>
                 )}
@@ -4691,8 +4600,8 @@ export function CallsView() {
             ))}
           </div>
 
-          {/* Centered 64px x 64px Call Button flanked by Video Call & Message */}
-          <div className="w-full max-w-[292px] mx-auto grid grid-cols-3 items-center justify-items-center pt-1.5 pb-1">
+          {/* Minimal Action Row: Video Call · Primary Voice Call · Backspace */}
+          <div className="w-full max-w-[276px] mx-auto grid grid-cols-3 items-center justify-items-center pt-1 pb-0.5">
             <button
               type="button"
               onClick={() => {
@@ -4706,7 +4615,7 @@ export function CallsView() {
               }}
               aria-label="Start Video Call"
               title="Video Call"
-              className="w-[52px] h-[52px] rounded-full bg-sky-50 dark:bg-[#202C33] hover:bg-sky-100 border border-sky-200/70 dark:border-white/10 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center shadow-xs transition-transform active:scale-95"
+              className="w-[52px] h-[52px] rounded-full bg-sky-50 dark:bg-[#202C33] hover:bg-sky-100 border border-sky-200/80 dark:border-white/10 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center shadow-xs transition-transform active:scale-95"
             >
               <Video className="w-[22px] h-[22px]" />
             </button>
@@ -4718,62 +4627,31 @@ export function CallsView() {
                   setMediaError('Enter a phone number on the dial pad first.');
                   return;
                 }
-                setSaveContactNotice(`Calling ${dialNumber}...`);
+                setSaveContactNotice(null);
                 setActiveScreen('audio_call');
                 setShowDialPad(false);
                 void handleStartLiveCall(undefined, 'audio');
               }}
               aria-label="Start Voice Call"
               title="Call"
-              className="w-[64px] h-[64px] rounded-full pk-sky-glass-btn flex items-center justify-center shadow-md transition-transform active:scale-95"
+              className="w-[62px] h-[62px] rounded-full pk-sky-glass-btn flex items-center justify-center shadow-md transition-transform active:scale-95"
             >
-              <Phone className="w-7 h-7" />
+              <Phone className="w-[26px] h-[26px]" />
             </button>
 
             <button
               type="button"
-              onClick={async () => {
-                const rawPhone = dialNumber.trim();
-                if (!rawPhone) {
-                  setMediaError('Enter a phone number on the dial pad first.');
-                  return;
-                }
-                setMediaError(null);
-                try {
-                  const found = await lookupUserByPhone(rawPhone);
-                  if (found) {
-                    const targetProfile = directoryProfiles.find((p) => p.uid === found.userId) || {
-                      uid: found.userId,
-                      fullName: found.fullName,
-                      about: 'PK Chat Member',
-                      avatarUrl: '',
-                      country: found.country,
-                      countryCode: 'LK',
-                      preferredLanguage: found.preferredLanguage,
-                      preferredLanguageName: found.preferredLanguageName,
-                      e2eePublicKey: '',
-                      onlineStatus: 'online' as const,
-                    };
-                    const chatId = await startDirectChat(targetProfile);
-                    setActiveChat(chatId, 'direct');
-                    setShowDialPad(false);
-                    setActiveScreen('individual_chat');
-                    return;
-                  }
-                  setSaveContactNotice(
-                    `${rawPhone} is not linked to a public PK Chat profile yet — saved speed dial contacts can be invited from Contacts.`
-                  );
-                } catch (err) {
-                  setMediaError(
-                    err instanceof Error ? err.message : 'Unable to look up phone number.'
-                  );
+              onClick={() => {
+                if (dialNumber) {
+                  setDialNumber((n) => n.slice(0, -1));
                 }
               }}
-              aria-label="Message Phone Number"
-              title="Message"
-              className="w-12 h-12 rounded-full bg-sky-50 dark:bg-[#202C33] hover:bg-sky-100 border border-sky-200/70 dark:border-white/10 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center shadow-xs transition-transform active:scale-95"
+              disabled={!dialNumber}
+              aria-label="Delete last digit"
+              title="Backspace"
+              className="w-[52px] h-[52px] rounded-full bg-sky-50 dark:bg-[#202C33] hover:bg-sky-100 disabled:opacity-40 border border-sky-200/80 dark:border-white/10 text-[#0369A1] dark:text-[#E9EDEF] flex items-center justify-center shadow-xs transition-transform active:scale-95"
             >
-              <MessageSquare className="w-5 h-5" />
+              <Delete className="w-5 h-5" />
             </button>
           </div>
           </>
@@ -4781,11 +4659,11 @@ export function CallsView() {
 
           {dialerPickerTab === 'contacts' && savedDialContacts.length === 0 && contacts.length === 0 && (
             <div className="py-6 px-4 text-center rounded-2xl bg-sky-50/70 dark:bg-[#202C33] text-xs text-[#667781] dark:text-[#8696A0]">
-              No PK Chat contacts saved yet. Switch to <span className="font-semibold text-[#0284C7] dark:text-[#38BDF8]">Dial Pad</span> to dial or save a phone number.
+              No PK Chat contacts saved yet. Switch to <span className="font-semibold text-[#0284C7] dark:text-[#38BDF8]">Dial Pad</span> to enter a number.
             </div>
           )}
 
-          {(savedDialContacts.length > 0 || contacts.length > 0) && (() => {
+          {dialerPickerTab === 'contacts' && (savedDialContacts.length > 0 || contacts.length > 0) && (() => {
             const q = (dialSearchQuery.trim() || dialNumber.trim()).toLowerCase();
             const filteredSaved = savedDialContacts.filter(
               (c) =>

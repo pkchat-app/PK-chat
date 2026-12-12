@@ -7,6 +7,14 @@ import './lib/backupRestore';
 import './lib/lightweightScaleHooks';
 import {appUpdater} from './lib/appUpdater';
 
-appUpdater.ensureServiceWorkerRegistered();
+try {
+  appUpdater.ensureServiceWorkerRegistered();
+} catch {
+  // Non-fatal in restricted preview iframes
+}
 
-createRoot(document.getElementById('root')!).render(<App />);
+const rootEl = document.getElementById('root');
+if (rootEl) {
+  createRoot(rootEl).render(<App />);
+}
+

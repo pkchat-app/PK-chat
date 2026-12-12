@@ -179,9 +179,10 @@ export function OnboardingFlow() {
   const [langSearch, setLangSearch] = useState('');
   const [birthDate, setBirthDate] = useState<string>(() => {
     try {
-      return window.localStorage.getItem('pk_user_dob') || '2000-01-01';
+      const saved = window.localStorage.getItem('pk_user_dob') || '';
+      return /^\d{4}-\d{2}-\d{2}$/.test(saved) ? saved : '';
     } catch {
-      return '2000-01-01';
+      return '';
     }
   });
 
@@ -591,6 +592,7 @@ export function OnboardingFlow() {
         phoneNumber: e164,
         phoneCountryCode: selectedCountry.dialCode,
         detectedCountry: detectedCountryName,
+        dateOfBirth: /^\d{4}-\d{2}-\d{2}$/.test(birthDate) ? birthDate : undefined,
         irisVerified: !isCameraBypassed && Boolean(resolvedAvatarUrl),
         eyeVerified: !isCameraBypassed && Boolean(resolvedAvatarUrl),
         eyePhotoUrl: !isCameraBypassed ? resolvedEyePath || undefined : undefined,
@@ -828,7 +830,7 @@ export function OnboardingFlow() {
         </div>
 
         <p className="text-[11px] font-medium text-slate-500 text-center">
-          PK Chat · Created by Prashanth &amp; Keransiya
+          PK Chat · Created by PRASANTH KERANSIYA
         </p>
       </div>
     );
@@ -1406,6 +1408,36 @@ export function OnboardingFlow() {
                   </div>
 
                   <div>
+                    <label htmlFor="onboarding-dob" className="block text-[11px] font-bold text-slate-700 mb-1">
+                      Date of Birth (Private — Never Shown on Profile or Chats)
+                    </label>
+                    <input
+                      id="onboarding-dob"
+                      type="date"
+                      value={birthDate}
+                      max={new Date().toISOString().split('T')[0]}
+                      onChange={(e) => {
+                        const nextDob = e.target.value;
+                        setBirthDate(nextDob);
+                        const age = computeAgeFromDob(nextDob);
+                        const isMinor = age !== null && age < 18;
+                        try {
+                          if (nextDob) {
+                            window.localStorage.setItem('pk_user_dob', nextDob);
+                          }
+                          window.localStorage.setItem('pk_minor_safety_mode', isMinor ? 'true' : 'false');
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#f4faff] border border-[#93c5fd] text-sm font-mono text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B57D0]"
+                    />
+                    <p className="mt-1 text-[11px] text-slate-600">
+                      Saved securely for birthday wishes only. You can update it anytime in Settings.
+                    </p>
+                  </div>
+
+                  <div>
                     <label className="block text-[11px] font-bold text-slate-700 mb-1">
                       Country / Dial Code (Locked to Detected Country)
                     </label>
@@ -1822,6 +1854,7 @@ export function OnboardingFlow() {
                 phoneNumber: pendingPhone || userAccount?.phoneNumber || undefined,
                 phoneCountryCode: selectedCountry.dialCode,
                 detectedCountry: multiCountry?.countryName || selectedCountry.name,
+                dateOfBirth: /^\d{4}-\d{2}-\d{2}$/.test(birthDate) ? birthDate : undefined,
                 irisVerified: Boolean(avatarUrl),
                 allowPhoneDiscovery: true,
                 userMode: 'general',

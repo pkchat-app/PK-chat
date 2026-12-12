@@ -7675,6 +7675,13 @@ Rules:
       }
     });
 
+    // Always serve /sw.js with no-store in dev/preview so browsers immediately pick up self-cleaning SW updates
+    app.get('/sw.js', (_req, res, next) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Service-Worker-Allowed', '/');
+      next();
+    });
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
