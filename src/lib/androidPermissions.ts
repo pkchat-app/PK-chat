@@ -284,3 +284,96 @@ export function formatMediaPermissionError(
   }
   return `${label} permission is required. Allow access in your device settings and try again.`;
 }
+
+export type PermissionPreflightState = 'granted' | 'denied' | 'prompt' | 'unknown';
+
+export interface CallPermissionPreflightResult {
+  microphone: PermissionPreflightState;
+  camera: PermissionPreflightState;
+  mediaDevicesAvailable: boolean;
+  canProceedAudio: boolean;
+  canProceedVideo: boolean;
+  warningMessage: string | null;
+}
+
+async function queryBrowserPermission(name: 'microphone' | 'camera'): Promise<PermissionPreflightState> {
+  if (typeof navigator === 'undefined' || !navigator.permissions?.query) {
+    return 'unknown';
+  }
+  try {
+    const status = await navigator.permissions.query({ name: name as PermissionName });
+    if (status.state === 'granted' || status.state === 'denied' || status.state === 'prompt') {
+      return status.state;
+    }
+  } catch {
+    // Some browsers/WebViews do not expose camera/microphone via Permissions API
+  }
+  return 'unknown';
+}
+
+export async function checkCallMediaPermissions(
+  wantVideo: boolean
+): Promise<CallPermissionPreflightResult> {
+  const mediaDevicesAvailable =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getUserMedia === 'function');
+
+  if (!mediaDevicesAvailable) {
+    return {
+      microphone: 'denied',
+      camera: wantVideo ? 'denied' : 'unknown',
+      mediaDevicesAvailable: false,
+      canProceedAudio: false,
+      canProceedVideo: false,
+      warningMessage: wantVideo
+        ? 'Camera & microphone are unavailable in this browser context. Open PK Chat over HTTPS or on Android.'
+        : 'Microphone is unavailable in this browser context. Open PK Chat over HTTPS or on Android.',
+    };
+  }
+
+  if (isNativeAndroidBridgeAvailable()) {
+    const nativeStatus = getAndroidPermissionStatus();
+    if (nativeStatus) {
+      const mic: PermissionPreflightState = nativeStatus.microphone ? 'granted' : 'prompt';
+      const cam: PermissionPreflightState = wantVideo
+        ? nativeStatus.camera
+          ? 'granted'
+          : 'prompt'
+        : 'unknown';
+      return {
+        microphone: mic,
+        camera: cam,
+        mediaDevicesAvailable: true,
+        canProceedAudio: true,
+        canProceedVideo: wantVideo,
+        warningMessage: null,
+      };
+    }
+  }
+
+  const [microphone, camera] = await Promise.all([
+    queryBrowserPermission('microphone'),
+    wantVideo ? queryBrowserPermission('camera') : Promise.resolve<PermissionPreflightState>('unknown'),
+  ]);
+
+  let warningMessage: string | null = null;
+  if (microphone === 'denied' && wantVideo && camera === 'denied') {
+    warningMessage =
+      'Microphone and Camera permissions are blocked. Allow access in browser/app settings to place your video call.';
+  } else if (microphone === 'denied') {
+    warningMessage =
+      'Microphone permission is blocked. Allow microphone access in browser/app settings to talk on calls.';
+  } else if (wantVideo && camera === 'denied') {
+    warningMessage =
+      'Camera permission is blocked — call can continue in voice-only mode or after enabling Camera.';
+  }
+
+  return {
+    microphone,
+    camera,
+    mediaDevicesAvailable: true,
+    canProceedAudio: microphone !== 'denied',
+    canProceedVideo: microphone !== 'denied' && camera !== 'denied',
+    warningMessage,
+  };
+}

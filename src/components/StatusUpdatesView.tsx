@@ -9,12 +9,14 @@ import {
   Eye,
   Film,
   Image as ImageIcon,
+  Loader2,
   Lock,
   Palette,
   Pause,
   Pencil,
   Play,
   Plus,
+  RefreshCw,
   Send,
   Settings,
   Shield,
@@ -30,6 +32,7 @@ import { StatusPrivacyMode, StatusUpdate } from '../types/pkchat';
 import {
   STATUS_QUICK_REACTIONS,
   STATUS_TEXT_BACKGROUNDS,
+  extractVideoThumbnailDataUrl,
   formatStatusRelativeTime,
   getStatusRemainingLabel,
   groupStatusesByAuthor,
@@ -54,35 +57,137 @@ import { SponsoredMarketplaceSection } from './SponsoredMarketplaceSection';
 import { PeopleFirstUpdatesCard } from './PeopleFirstUpdatesCard';
 import {
   HeartShowerParticle,
-  PkzBlueGlassHeart,
-  PkzHeartShowerOverlay,
+  PkChatBlueGlassHeart,
+  PkChatHeartShowerOverlay,
   createBlueGlassHeartShower,
-} from './PkzBlueGlassHeart';
+} from './PkChatBlueGlassHeart';
+
+const statusVideoThumbCache = new Map<string, string>();
+const MAX_VIDEO_THUMB_CACHE_ENTRIES = 80;
+
+function VideoFrameThumb({
+  thumbnailUrl,
+  mediaUrl,
+  alt,
+  className,
+}: {
+  thumbnailUrl?: string;
+  mediaUrl?: string;
+  alt: string;
+  className?: string;
+}) {
+  const [resolvedThumb, setResolvedThumb] = useState<string>(() => {
+    if (thumbnailUrl) return thumbnailUrl;
+    if (mediaUrl && statusVideoThumbCache.has(mediaUrl)) {
+      return statusVideoThumbCache.get(mediaUrl) || '';
+    }
+    return '';
+  });
+  const [videoElementFailed, setVideoElementFailed] = useState(false);
+
+  useEffect(() => {
+    setVideoElementFailed(false);
+    if (thumbnailUrl) {
+      setResolvedThumb(thumbnailUrl);
+      return;
+    }
+    if (!mediaUrl) {
+      setResolvedThumb('');
+      return;
+    }
+    const cached = statusVideoThumbCache.get(mediaUrl);
+    if (cached) {
+      setResolvedThumb(cached);
+      return;
+    }
+    let cancelled = false;
+    void extractVideoThumbnailDataUrl(mediaUrl, { timeoutMs: 3800 }).then(({ thumbnailDataUrl }) => {
+      if (cancelled || !thumbnailDataUrl) return;
+      if (statusVideoThumbCache.size >= MAX_VIDEO_THUMB_CACHE_ENTRIES) {
+        const firstKey = statusVideoThumbCache.keys().next().value;
+        if (firstKey) statusVideoThumbCache.delete(firstKey);
+      }
+      statusVideoThumbCache.set(mediaUrl, thumbnailDataUrl);
+      setResolvedThumb(thumbnailDataUrl);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [mediaUrl, thumbnailUrl]);
+
+  if (resolvedThumb) {
+    return (
+      <img
+        src={resolvedThumb}
+        alt={alt}
+        className={className}
+        referrerPolicy="no-referrer"
+      />
+    );
+  }
+
+  if (mediaUrl && !videoElementFailed) {
+    const frameUrl =
+      mediaUrl.startsWith('data:') || mediaUrl.includes('#t=')
+        ? mediaUrl
+        : `${mediaUrl}#t=0.2`;
+    return (
+      <video
+        src={frameUrl}
+        muted
+        playsInline
+        preload="metadata"
+        onError={() => setVideoElementFailed(true)}
+        className={className}
+      />
+    );
+  }
+
+  return (
+    <div className={`bg-gradient-to-br from-[#0284C7] to-[#0369A1] text-white flex items-center justify-center ${className || ''}`}>
+      <Film className="w-4 h-4" />
+    </div>
+  );
+}
 
 function StatusRingAvatar({
   src,
   name,
+  previewStatus,
   totalSegments,
   unseenSegments,
   isMine = false,
+  size = 'md',
 }: {
   src?: string;
   name?: string;
+  previewStatus?: StatusUpdate;
   totalSegments: number;
   unseenSegments: number;
   isMine?: boolean;
+  size?: 'sm' | 'md';
 }) {
   const count = Math.min(Math.max(0, totalSegments), 12);
-  // 54px circular image + frosted sky-glass ring => 66px total SVG box
-  const radius = 31.25;
+  const isSmall = size === 'sm';
+  // sm: 34px circular preview inside 42px SVG ring; md: 54px circular preview inside 66px SVG ring
+  const boxPx = isSmall ? 42 : 66;
+  const radius = isSmall ? 19.25 : 31.25;
   const circumference = 2 * Math.PI * radius;
-  const gap = count > 1 ? 5.5 : 0;
-  const segLen = count > 0 ? Math.max(6, (circumference - gap * count) / count) : circumference;
+  const gap = count > 1 ? (isSmall ? 4 : 5.5) : 0;
+  const segLen = count > 0 ? Math.max(4, (circumference - gap * count) / count) : circumference;
+  const innerSizeClass = isSmall ? 'w-[34px] h-[34px]' : 'w-[54px] h-[54px]';
+  const showPhotoPreview = previewStatus?.mediaType === 'image' && Boolean(previewStatus.mediaUrl);
+  const showVideoPreview =
+    previewStatus?.mediaType === 'video' &&
+    Boolean(previewStatus.thumbnailUrl || previewStatus.mediaUrl);
+  const showTextPreview = previewStatus?.mediaType === 'text';
 
   return (
     <div
       data-status-ring={count > 0 ? (isMine || unseenSegments > 0 ? 'unseen' : 'viewed') : 'none'}
-      className={`relative w-[66px] h-[66px] rounded-full flex items-center justify-center shrink-0 ${
+      className={`relative rounded-full flex items-center justify-center shrink-0 ${
+        isSmall ? 'w-[42px] h-[42px]' : 'w-[66px] h-[66px]'
+      } ${
         count > 0
           ? 'bg-sky-100/40 dark:bg-sky-900/25 backdrop-blur-md shadow-[0_0_12px_rgba(56,189,248,0.28)]'
           : ''
@@ -90,12 +195,14 @@ function StatusRingAvatar({
     >
       {count > 0 && (
         <svg
-          className="pointer-events-none absolute inset-0 w-[66px] h-[66px] -rotate-90 drop-shadow-[0_0_5px_rgba(56,189,248,0.55)]"
-          viewBox="0 0 66 66"
+          className={`pointer-events-none absolute inset-0 -rotate-90 drop-shadow-[0_0_5px_rgba(56,189,248,0.55)] ${
+            isSmall ? 'w-[42px] h-[42px]' : 'w-[66px] h-[66px]'
+          }`}
+          viewBox={`0 0 ${boxPx} ${boxPx}`}
           aria-hidden="true"
         >
           <defs>
-            <linearGradient id="pk-status-frost-blue-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+            <linearGradient id={`pk-status-frost-blue-grad-${size}`} x1="0%" y1="0%" x2="100%" y2="100%">
               <stop offset="0%" stopColor="#BAE6FD" />
               <stop offset="50%" stopColor="#38BDF8" />
               <stop offset="100%" stopColor="#0284C7" />
@@ -103,12 +210,12 @@ function StatusRingAvatar({
           </defs>
           {/* Frosted-glass translucent ice-blue halo */}
           <circle
-            cx="33"
-            cy="33"
+            cx={boxPx / 2}
+            cy={boxPx / 2}
             r={radius}
             fill="none"
             stroke="rgba(224, 242, 254, 0.55)"
-            strokeWidth="4.2"
+            strokeWidth={isSmall ? '3.2' : '4.2'}
           />
           {Array.from({ length: count }).map((_, idx) => {
             const isUnseen = isMine ? true : idx >= count - unseenSegments;
@@ -116,12 +223,16 @@ function StatusRingAvatar({
             return (
               <circle
                 key={idx}
-                cx="33"
-                cy="33"
+                cx={boxPx / 2}
+                cy={boxPx / 2}
                 r={radius}
                 fill="none"
-                stroke={isUnseen ? 'url(#pk-status-frost-blue-grad)' : 'rgba(125, 211, 252, 0.45)'}
-                strokeWidth="2.8"
+                stroke={
+                  isUnseen
+                    ? `url(#pk-status-frost-blue-grad-${size})`
+                    : 'rgba(125, 211, 252, 0.45)'
+                }
+                strokeWidth={isSmall ? '2.2' : '2.8'}
                 strokeLinecap="round"
                 strokeDasharray={`${segLen} ${circumference}`}
                 strokeDashoffset={offset}
@@ -130,7 +241,61 @@ function StatusRingAvatar({
           })}
         </svg>
       )}
-      <UserAvatar src={src} name={name} size="md" className="!w-[54px] !h-[54px] ring-2 ring-white/80 dark:ring-slate-900" />
+      {showPhotoPreview ? (
+        <div
+          className={`${innerSizeClass} rounded-full overflow-hidden ring-2 ring-white/80 dark:ring-slate-900 bg-slate-900 relative`}
+        >
+          <img
+            src={previewStatus?.mediaUrl}
+            alt={name || 'Status preview'}
+            className="w-full h-full object-cover"
+            referrerPolicy="no-referrer"
+          />
+        </div>
+      ) : showVideoPreview ? (
+        <div
+          className={`${innerSizeClass} rounded-full overflow-hidden ring-2 ring-white/80 dark:ring-slate-900 bg-slate-900 relative`}
+        >
+          <VideoFrameThumb
+            thumbnailUrl={previewStatus?.thumbnailUrl}
+            mediaUrl={previewStatus?.mediaUrl}
+            alt={name || 'Video status preview'}
+            className="w-full h-full object-cover"
+          />
+          {!isSmall && (
+            <span
+              aria-hidden="true"
+              className="absolute bottom-0.5 left-1 w-4 h-4 rounded-full bg-black/70 border border-white/60 flex items-center justify-center"
+            >
+              <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
+            </span>
+          )}
+        </div>
+      ) : showTextPreview ? (
+        <div
+          className={`${innerSizeClass} rounded-full overflow-hidden ring-2 ring-white/80 dark:ring-slate-900 flex items-center justify-center px-1.5 text-center text-white font-bold`}
+          style={{ backgroundColor: previewStatus?.backgroundColor || '#0284c7' }}
+        >
+          <span
+            className={`line-clamp-2 ${isSmall ? 'text-[7px]' : 'text-[8.5px]'} leading-[1.1] ${
+              previewStatus?.fontStyle === 'serif'
+                ? 'font-serif'
+                : previewStatus?.fontStyle === 'mono'
+                  ? 'font-mono'
+                  : 'font-sans'
+            }`}
+          >
+            {previewStatus?.textContent || 'Aa'}
+          </span>
+        </div>
+      ) : (
+        <UserAvatar
+          src={src}
+          name={name}
+          size={isSmall ? 'sm' : 'md'}
+          className={`${isSmall ? '!w-[34px] !h-[34px]' : '!w-[54px] !h-[54px]'} ring-2 ring-white/80 dark:ring-slate-900`}
+        />
+      )}
     </div>
   );
 }
@@ -182,12 +347,19 @@ export function StatusUpdatesView() {
   const [selectedFile, setSelectedFile] = useState<File | Blob | null>(null);
   const [selectedMime, setSelectedMime] = useState<string>('');
   const [previewObjectUrl, setPreviewObjectUrl] = useState<string>('');
+  const [selectedThumbnailUrl, setSelectedThumbnailUrl] = useState<string>('');
   const [caption, setCaption] = useState('');
   const [textContent, setTextContent] = useState('');
   const [bgIndex, setBgIndex] = useState(0);
   const [fontStyle, setFontStyle] = useState<'sans' | 'serif' | 'mono'>('sans');
   const [postingBusy, setPostingBusy] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
+  const [uploadStage, setUploadStage] = useState('');
+  const [slowConnectionNotice, setSlowConnectionNotice] = useState(false);
+  const [mediaPrepMessage, setMediaPrepMessage] = useState<string | null>(null);
+  const [previewVideoError, setPreviewVideoError] = useState<string | null>(null);
+  const [viewerVideoError, setViewerVideoError] = useState<string | null>(null);
+  const [selectedVideoDurationSec, setSelectedVideoDurationSec] = useState<number | null>(null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
   const [statusScheduleOpen, setStatusScheduleOpen] = useState(false);
@@ -198,11 +370,12 @@ export function StatusUpdatesView() {
   const [statusHeartShower, setStatusHeartShower] = useState<HeartShowerParticle[]>([]);
   const [viewerOpenNonce, setViewerOpenNonce] = useState(0);
   const heartShowerTimerRef = useRef<number | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // Camera capture (Photo Snapshot & Video Recording)
   const [cameraMode, setCameraMode] = useState<'idle' | 'photo' | 'video'>('idle');
   const [recordingVideo, setRecordingVideo] = useState(false);
-  const [, setRecordingSeconds] = useState(0);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
   const liveVideoRef = useRef<HTMLVideoElement | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -314,15 +487,34 @@ export function StatusUpdatesView() {
     };
   }, [statusAllowedDefault, statusExcludedDefault, statusPrivacyDefault]);
 
+  useEffect(() => {
+    if (!postingBusy) {
+      setSlowConnectionNotice(false);
+      return;
+    }
+    const slowTimer = window.setTimeout(() => {
+      setSlowConnectionNotice(true);
+    }, 4500);
+    return () => window.clearTimeout(slowTimer);
+  }, [postingBusy]);
+
   const resetComposer = () => {
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
     stopCameraResources();
     if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     setSelectedFile(null);
     setSelectedMime('');
     setPreviewObjectUrl('');
+    setSelectedThumbnailUrl('');
     setCaption('');
     setTextContent('');
     setUploadProgress(0);
+    setUploadStage('');
+    setSlowConnectionNotice(false);
+    setMediaPrepMessage(null);
+    setPreviewVideoError(null);
+    setSelectedVideoDurationSec(null);
     setStatusError(null);
     setStatusScheduleOpen(false);
     setStatusScheduleAt(toLocalDateTimeInputValue(getTonightMidnightDate()));
@@ -334,57 +526,183 @@ export function StatusUpdatesView() {
     setComposerOpen(true);
   };
 
-  const handleSelectGalleryFile = async (e: React.ChangeEvent<HTMLInputElement>, expected: 'image' | 'video') => {
+  const handleSelectGalleryFile = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+    expected: 'auto' | 'image' | 'video' = 'auto'
+  ) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
     setStatusError(null);
+    setPreviewVideoError(null);
+    setSelectedThumbnailUrl('');
+    setSelectedVideoDurationSec(null);
+
     if (file.size === 0) {
       setStatusError('Selected file appears to be empty.');
       return;
     }
-    const maxAllowedBytes = expected === 'video' ? MAX_STATUS_VIDEO_BYTES : MAX_DOC_IMAGE_BYTES;
+
+    const mimeLower = String(file.type || '').toLowerCase();
+    const isVideoFile =
+      mimeLower.startsWith('video/') ||
+      /\.(mp4|mov|webm|m4v|3gp|mkv|avi|ogv)$/i.test(file.name || '');
+    const isImageFile =
+      mimeLower.startsWith('image/') ||
+      /\.(jpe?g|png|webp|gif|bmp|avif|heic|heif)$/i.test(file.name || '');
+
+    let resolvedType: 'image' | 'video' | null = null;
+    if (expected === 'video') {
+      if (isImageFile && !isVideoFile) {
+        setStatusError('Selected file is an image. Choose a video (.mp4, .mov, .webm) or tap Gallery for photos.');
+        return;
+      }
+      resolvedType = isVideoFile || mimeLower === '' || mimeLower === 'application/octet-stream' ? 'video' : null;
+    } else if (isVideoFile) {
+      resolvedType = 'video';
+    } else if (isImageFile) {
+      resolvedType = 'image';
+    } else if (mimeLower === '' || mimeLower === 'application/octet-stream') {
+      resolvedType = expected === 'image' ? 'image' : null;
+    }
+
+    if (!resolvedType) {
+      setStatusError(
+        'Unsupported media file. Please choose a photo (JPG, PNG, WebP) or video (MP4, MOV, WebM).'
+      );
+      return;
+    }
+
+    const maxAllowedBytes = resolvedType === 'video' ? MAX_STATUS_VIDEO_BYTES : MAX_DOC_IMAGE_BYTES;
     if (file.size > maxAllowedBytes) {
       setStatusError(
-        `File is ${formatFileSize(file.size)}. Maximum supported Status ${expected} size is ${
-          expected === 'video' ? '100 MB' : '25 MB'
+        `File is ${formatFileSize(file.size)}. Maximum supported Status ${resolvedType} size is ${
+          resolvedType === 'video' ? '100 MB' : '25 MB'
         }.`
       );
       return;
     }
-    const avScan = await inspectFileWithDeepGuard(file, {
-      fileName: file.name,
-      mimeType: file.type,
-      mediaCategory: expected,
-    });
-    if (!avScan.safe) {
-      setStatusError(avScan.blockedReason || 'Blocked by Cyber Shield Anti-Malware scan.');
-      return;
-    }
-    if (expected === 'image') {
-      const previewUrlData = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(file);
+
+    setMediaPrepMessage(
+      resolvedType === 'video' ? 'Preparing selected video...' : 'Preparing selected photo...'
+    );
+    try {
+      const avScan = await inspectFileWithDeepGuard(file, {
+        fileName: file.name,
+        mimeType: file.type,
+        mediaCategory: resolvedType,
       });
-      if (previewUrlData) {
-        const imgSafety = await analyzeImageDataUrlForExplicitContent(previewUrlData, file.name);
-        if (!imgSafety.safe) {
-          setStatusError(
-            imgSafety.blockedReason ||
-              'Blocked by PK CHAT Explicit Content Shield: suggestive/explicit imagery is prohibited.'
-          );
-          return;
-        }
+      if (!avScan.safe) {
+        setStatusError(avScan.blockedReason || 'Blocked by Cyber Shield Anti-Malware scan.');
+        return;
       }
+
+      if (resolvedType === 'image') {
+        const previewUrlData = await new Promise<string>((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+          reader.onerror = () => resolve('');
+          reader.readAsDataURL(file);
+        });
+        if (previewUrlData) {
+          const imgSafety = await analyzeImageDataUrlForExplicitContent(previewUrlData, file.name);
+          if (!imgSafety.safe) {
+            setStatusError(
+              imgSafety.blockedReason ||
+                'Blocked by PK CHAT Explicit Content Shield: suggestive/explicit imagery is prohibited.'
+            );
+            return;
+          }
+        }
+        stopCameraResources();
+        if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+        setComposerMode('image');
+        setSelectedFile(file);
+        setSelectedMime(file.type || 'image/jpeg');
+        setPreviewObjectUrl(URL.createObjectURL(file));
+        return;
+      }
+
+      const videoObjectUrl = URL.createObjectURL(file);
+      const [probeResult, thumbResult] = await Promise.all([
+        new Promise<{ durationSec: number | null; playable: boolean }>((resolve) => {
+          const probe = document.createElement('video');
+          let settled = false;
+          const finish = (res: { durationSec: number | null; playable: boolean }) => {
+            if (settled) return;
+            settled = true;
+            window.clearTimeout(timer);
+            probe.onloadedmetadata = null;
+            probe.onerror = null;
+            probe.removeAttribute('src');
+            try {
+              probe.load();
+            } catch {
+              // ignore
+            }
+            resolve(res);
+          };
+          const timer = window.setTimeout(() => {
+            finish({ durationSec: null, playable: true });
+          }, 4500);
+          probe.preload = 'metadata';
+          probe.onloadedmetadata = () => {
+            const dur =
+              Number.isFinite(probe.duration) && probe.duration > 0
+                ? Math.round(probe.duration)
+                : null;
+            finish({ durationSec: dur, playable: true });
+          };
+          probe.onerror = () => {
+            finish({ durationSec: null, playable: false });
+          };
+          probe.src = videoObjectUrl;
+        }),
+        extractVideoThumbnailDataUrl(file, { timeoutMs: 4200 }),
+      ]);
+
+      const resolvedDurationSec = probeResult.durationSec ?? thumbResult.durationSec;
+      if (
+        resolvedDurationSec !== null &&
+        resolvedDurationSec > MAX_STATUS_VIDEO_SECONDS
+      ) {
+        URL.revokeObjectURL(videoObjectUrl);
+        const mins = Math.floor(resolvedDurationSec / 60);
+        const secs = resolvedDurationSec % 60;
+        setStatusError(
+          `Selected video is ${mins}m ${secs}s. Maximum Status video length is 3 minutes (${MAX_STATUS_VIDEO_SECONDS}s).`
+        );
+        return;
+      }
+
+      stopCameraResources();
+      if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+      setComposerMode('video');
+      setSelectedFile(file);
+      const lowerName = file.name.toLowerCase();
+      const inferredVideoMime =
+        file.type ||
+        (lowerName.endsWith('.webm')
+          ? 'video/webm'
+          : lowerName.endsWith('.mov')
+            ? 'video/quicktime'
+            : 'video/mp4');
+      setSelectedMime(inferredVideoMime);
+      setSelectedVideoDurationSec(resolvedDurationSec);
+      setSelectedThumbnailUrl(thumbResult.thumbnailDataUrl);
+      setPreviewObjectUrl(videoObjectUrl);
+      if (!probeResult.playable) {
+        setPreviewVideoError(
+          'Browser preview is unavailable for this video codec, or the file may be unsupported. MP4 (H.264) or WebM works best.'
+        );
+      }
+    } catch (err) {
+      setStatusError(
+        err instanceof Error ? err.message : 'Unable to prepare selected media file. Try another file.'
+      );
+    } finally {
+      setMediaPrepMessage(null);
     }
-    stopCameraResources();
-    if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
-    setComposerMode(expected);
-    setSelectedFile(file);
-    setSelectedMime(file.type || (expected === 'video' ? 'video/mp4' : 'image/jpeg'));
-    setPreviewObjectUrl(URL.createObjectURL(file));
   };
 
   const startLiveCamera = async (target: 'photo' | 'video') => {
@@ -493,9 +811,16 @@ export function StatusUpdatesView() {
         stopCameraResources();
         if (recordedBlob.size > 0) {
           if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
+          setComposerMode('video');
           setSelectedFile(recordedBlob);
           setSelectedMime(mime);
           setPreviewObjectUrl(URL.createObjectURL(recordedBlob));
+          void extractVideoThumbnailDataUrl(recordedBlob, { timeoutMs: 3800 }).then(
+            ({ thumbnailDataUrl, durationSec }) => {
+              if (thumbnailDataUrl) setSelectedThumbnailUrl(thumbnailDataUrl);
+              if (durationSec) setSelectedVideoDurationSec(durationSec);
+            }
+          );
         }
       };
       recorderRef.current = recorder;
@@ -530,13 +855,29 @@ export function StatusUpdatesView() {
       );
       return;
     }
+    if (composerMode !== 'text' && !selectedFile) {
+      setStatusError('Choose a photo or video first before posting Status.');
+      return;
+    }
+    uploadAbortRef.current?.abort();
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
     setPostingBusy(true);
     setUploadProgress(5);
+    setUploadStage(
+      composerMode === 'video'
+        ? 'Preparing Status video upload...'
+        : composerMode === 'image'
+          ? 'Preparing Status photo upload...'
+          : 'Publishing Status update...'
+    );
     try {
       await createStatusUpdate({
         mediaType: composerMode,
         fileOrBlob: composerMode === 'text' ? undefined : selectedFile || undefined,
         mimeTypeOverride: selectedMime,
+        thumbnailDataUrl:
+          composerMode === 'video' && selectedThumbnailUrl ? selectedThumbnailUrl : undefined,
         textContent: composerMode === 'text' ? textContent : undefined,
         backgroundColor: STATUS_TEXT_BACKGROUNDS[bgIndex].css,
         fontStyle,
@@ -545,14 +886,27 @@ export function StatusUpdatesView() {
         excludedViewerIds: statusExcludedDefault,
         allowedViewerIds: statusAllowedDefault,
         onProgress: setUploadProgress,
+        onStageChange: setUploadStage,
+        signal: controller.signal,
       });
       setStatusBanner('Your Status update is live for 24 hours!');
       setComposerOpen(false);
       resetComposer();
     } catch (err) {
-      setStatusError(err instanceof Error ? err.message : 'Unable to post Status update.');
+      const msg =
+        err instanceof Error
+          ? err.message
+          : composerMode === 'video'
+            ? 'Unable to upload Status video. Please check your connection and try again.'
+            : 'Unable to post Status update.';
+      setStatusError(msg);
     } finally {
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
       setPostingBusy(false);
+      setSlowConnectionNotice(false);
+      setUploadStage('');
     }
   };
 
@@ -572,7 +926,7 @@ export function StatusUpdatesView() {
       return;
     }
     if (composerMode !== 'text' && !selectedFile) {
-      setStatusError('Choose a photo first before scheduling.');
+      setStatusError('Choose a photo or video first before scheduling.');
       return;
     }
     const targetDate = new Date(statusScheduleAt);
@@ -582,6 +936,8 @@ export function StatusUpdatesView() {
     }
 
     setPostingBusy(true);
+    setUploadProgress(15);
+    setUploadStage('Preparing scheduled Status...');
     try {
       let mediaDataUrl = '';
       if (composerMode === 'image' && selectedFile) {
@@ -592,9 +948,21 @@ export function StatusUpdatesView() {
                 type: selectedMime || 'image/jpeg',
               });
         mediaDataUrl = await compressChatThemePhoto(fileObj);
+        setUploadProgress(80);
+      } else if (composerMode === 'video' && selectedFile) {
+        const { uploadStatusMedia } = await import('../lib/statusMedia');
+        const uploaded = await uploadStatusMedia({
+          uid,
+          mediaType: 'video',
+          fileOrBlob: selectedFile,
+          mimeTypeOverride: selectedMime,
+          onProgress: setUploadProgress,
+          onStageChange: setUploadStage,
+        });
+        mediaDataUrl = uploaded.mediaUrl;
       }
 
-      const finalMsg = bodyText || '🎉 Scheduled PK Chat Status';
+      const finalMsg = bodyText || '🎉 Scheduled PK CHAT Status';
       await schedulePKPost({
         postType: 'status',
         receiverId: uid,
@@ -630,6 +998,7 @@ export function StatusUpdatesView() {
       setStatusError(err instanceof Error ? err.message : 'Unable to schedule status.');
     } finally {
       setPostingBusy(false);
+      setUploadStage('');
     }
   };
 
@@ -753,6 +1122,7 @@ export function StatusUpdatesView() {
 
   // Mark status as viewed when opened
   useEffect(() => {
+    setViewerVideoError(null);
     if (activeStory && activeStory.userId !== uid) {
       markStatusViewed(activeStory.statusId);
     }
@@ -1018,19 +1388,19 @@ export function StatusUpdatesView() {
 
   return (
     <div className="relative px-3 sm:px-5 lg:px-8 py-3 sm:py-4 pb-28 max-w-3xl mx-auto space-y-3">
-      {/* Hidden gallery inputs for one-tap WhatsApp Photo/Video status selection */}
+      {/* Hidden gallery inputs for WhatsApp-style Photo & Video status selection */}
       <input
         ref={galleryPhotoInputRef}
         type="file"
-        accept="image/jpeg,image/jpg,image/png,image/webp,image/*"
-        onChange={(e) => handleSelectGalleryFile(e, 'image')}
+        accept="image/*,video/*,.mp4,.mov,.webm,.m4v,.3gp,.mkv"
+        onChange={(e) => void handleSelectGalleryFile(e, 'auto')}
         className="hidden"
       />
       <input
         ref={galleryVideoInputRef}
         type="file"
-        accept="video/*,.mp4,.webm,.mov,.m4v"
-        onChange={(e) => handleSelectGalleryFile(e, 'video')}
+        accept="video/*,.mp4,.mov,.webm,.m4v,.3gp,.mkv"
+        onChange={(e) => void handleSelectGalleryFile(e, 'video')}
         className="hidden"
       />
 
@@ -1095,6 +1465,7 @@ export function StatusUpdatesView() {
               <StatusRingAvatar
                 src={profileMedia?.avatarDataUrl || userProfile?.avatarUrl}
                 name={userProfile?.fullName}
+                previewStatus={myStatuses[myStatuses.length - 1]}
                 totalSegments={myStatuses.length}
                 unseenSegments={myStatuses.length}
                 isMine
@@ -1119,8 +1490,8 @@ export function StatusUpdatesView() {
             <button
               type="button"
               onClick={() => openComposer('image')}
-              title="Add Photo Status"
-              aria-label="Add Photo Status"
+              title="Add Photo or Video Status"
+              aria-label="Add Photo or Video Status"
               className="w-10 h-10 rounded-full bg-sky-50 dark:bg-[#202C33] hover:bg-sky-100 text-[#0284C7] dark:text-[#38BDF8] flex items-center justify-center transition-colors"
             >
               <Camera className="w-[18px] h-[18px]" />
@@ -1137,7 +1508,7 @@ export function StatusUpdatesView() {
           </div>
         </div>
 
-        {/* Owner Active Status Pills (with quick Eye view count & delete) */}
+        {/* Owner Active Status Pills (with circular video/photo/text frame + view count & delete) */}
         {myStatuses.length > 0 && (
           <div className="px-3.5 pb-2.5 pt-1 border-t border-slate-100 dark:border-[#222E35] divide-y divide-slate-100 dark:divide-[#222E35]">
             {myStatuses.map((st, idx) => (
@@ -1157,14 +1528,31 @@ export function StatusUpdatesView() {
                   className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
                 >
                   {st.mediaType === 'image' && st.mediaUrl ? (
-                    <img src={st.mediaUrl} alt="Status" className="w-9 h-9 rounded-full object-cover shrink-0 border-2 border-[#0EA5E9]" />
+                    <img src={st.mediaUrl} alt="Status" className="w-10 h-10 rounded-full object-cover shrink-0 border-2 border-[#0EA5E9]" />
                   ) : st.mediaType === 'video' ? (
-                    <div className="w-9 h-9 rounded-full pk-sky-glass-btn flex items-center justify-center shrink-0">
-                      <Film className="w-4 h-4" />
+                    <div className="relative w-10 h-10 rounded-full overflow-hidden shrink-0 border-2 border-[#0EA5E9] bg-slate-900">
+                      <VideoFrameThumb
+                        thumbnailUrl={st.thumbnailUrl}
+                        mediaUrl={st.mediaUrl}
+                        alt={st.caption || 'Video status'}
+                        className="w-full h-full object-cover"
+                      />
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-0 right-0 w-4 h-4 rounded-full bg-black/75 border border-white/70 flex items-center justify-center"
+                      >
+                        <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
+                      </span>
                     </div>
                   ) : (
                     <div
-                      className="w-9 h-9 rounded-full text-white flex items-center justify-center text-[11px] font-bold shrink-0"
+                      className={`w-10 h-10 rounded-full text-white flex items-center justify-center text-[11px] font-bold shrink-0 border-2 border-[#0EA5E9] ${
+                        st.fontStyle === 'serif'
+                          ? 'font-serif'
+                          : st.fontStyle === 'mono'
+                            ? 'font-mono'
+                            : 'font-sans'
+                      }`}
                       style={{ backgroundColor: st.backgroundColor || '#0284C7' }}
                     >
                       Aa
@@ -1247,6 +1635,7 @@ export function StatusUpdatesView() {
                     <StatusRingAvatar
                       src={grp.authorAvatar}
                       name={grp.authorName}
+                      previewStatus={latestStory}
                       totalSegments={grp.statuses.length}
                       unseenSegments={grp.unseenCount}
                     />
@@ -1279,7 +1668,7 @@ export function StatusUpdatesView() {
                             : 'bg-white/85 dark:bg-slate-800/80 border-sky-200/80 dark:border-slate-700 hover:border-cyan-400'
                         }`}
                       >
-                        <PkzBlueGlassHeart size={20} filled={isLatestLiked} glow={isLatestLiked} />
+                        <PkChatBlueGlassHeart size={20} filled={isLatestLiked} glow={isLatestLiked} />
                       </button>
                     )}
                     <button
@@ -1324,6 +1713,7 @@ export function StatusUpdatesView() {
                       <StatusRingAvatar
                         src={grp.authorAvatar}
                         name={grp.authorName}
+                        previewStatus={latestStory}
                         totalSegments={grp.statuses.length}
                         unseenSegments={0}
                       />
@@ -1356,7 +1746,7 @@ export function StatusUpdatesView() {
                               : 'bg-white/85 dark:bg-slate-800/80 border-sky-200/80 dark:border-slate-700 hover:border-cyan-400'
                           }`}
                         >
-                          <PkzBlueGlassHeart size={20} filled={isLatestLiked} glow={isLatestLiked} />
+                          <PkChatBlueGlassHeart size={20} filled={isLatestLiked} glow={isLatestLiked} />
                         </button>
                       )}
                       <button
@@ -1379,7 +1769,7 @@ export function StatusUpdatesView() {
       {/* Top-to-Bottom Falling Glossy Cyan-Blue 3D Glass Heart Shower When Liking Directly from Status Bar */}
       {!activeStory && statusHeartShower.length > 0 && (
         <div className="pointer-events-none fixed inset-0 z-[70] overflow-hidden">
-          <PkzHeartShowerOverlay particles={statusHeartShower} className="z-30" />
+          <PkChatHeartShowerOverlay particles={statusHeartShower} className="z-30" />
         </div>
       )}
 
@@ -1389,7 +1779,7 @@ export function StatusUpdatesView() {
       {/* Sponsored Public Status & Business Marketplace (Strictly Separate from My Contacts Status) */}
       <SponsoredMarketplaceSection
         uid={uid}
-        userName={userProfile?.fullName || 'PK Chat User'}
+        userName={userProfile?.fullName || userAccount?.phoneNumber || 'Friend'}
         userCountry={userProfile?.country || 'Sri Lanka'}
         userCountryCode={userProfile?.countryCode || 'LK'}
         userLanguage={userProfile?.preferredLanguageName || 'English'}
@@ -1415,8 +1805,8 @@ export function StatusUpdatesView() {
           <button
             type="button"
             onClick={() => openComposer('image')}
-            aria-label="New Photo Status"
-            title="Add photo status"
+            aria-label="New Photo or Video Status"
+            title="Add photo or video status"
             className="w-[56px] h-[56px] rounded-[16px] pk-sky-glass-btn flex items-center justify-center transition-transform active:scale-95"
           >
             <Camera className="w-6 h-6" />
@@ -1434,7 +1824,7 @@ export function StatusUpdatesView() {
               paddingBottom: 'max(1rem, env(safe-area-inset-bottom, 0px))',
             }}
           >
-            {/* Top Toolbar: Close + T Font Switcher + Palette Color Switcher */}
+            {/* Top Toolbar: Close + Photo/Video Switch + Font Style + Palette Color Switcher */}
             <div className="px-4 py-2 flex items-center justify-between gap-2">
               <button
                 type="button"
@@ -1443,13 +1833,26 @@ export function StatusUpdatesView() {
                   resetComposer();
                   setComposerOpen(false);
                 }}
-                className="w-11 h-11 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center"
+                className="w-11 h-11 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center shrink-0"
                 aria-label="Close Text Status"
               >
                 <X className="w-6 h-6" />
               </button>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
+                <button
+                  type="button"
+                  disabled={postingBusy}
+                  onClick={() => {
+                    setStatusError(null);
+                    setComposerMode(selectedFile && selectedMime.startsWith('video/') ? 'video' : 'image');
+                  }}
+                  aria-label="Switch to Photo or Video Status"
+                  className="px-3 py-2 rounded-full bg-black/25 hover:bg-black/40 border border-white/25 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <ImageIcon className="w-4 h-4" />
+                  <span>Photo / Video</span>
+                </button>
                 <button
                   type="button"
                   onClick={() =>
@@ -1459,16 +1862,27 @@ export function StatusUpdatesView() {
                   }
                   aria-label="Switch status font style"
                   title={`Font style: ${fontStyle}`}
-                  className="w-11 h-11 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center font-bold text-lg"
+                  className="h-11 px-3.5 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center gap-1.5 font-bold text-sm"
                 >
-                  T
+                  <span
+                    className={`text-base ${
+                      fontStyle === 'serif'
+                        ? 'font-serif'
+                        : fontStyle === 'mono'
+                          ? 'font-mono'
+                          : 'font-sans'
+                    }`}
+                  >
+                    T
+                  </span>
+                  <span className="text-[11px] uppercase tracking-wide opacity-90">{fontStyle}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setBgIndex((i) => (i + 1) % STATUS_TEXT_BACKGROUNDS.length)}
                   aria-label="Switch background color"
                   title="Switch background color"
-                  className="w-11 h-11 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center"
+                  className="w-11 h-11 rounded-full bg-black/20 hover:bg-black/35 flex items-center justify-center shrink-0"
                 >
                   <Palette className="w-5 h-5" />
                 </button>
@@ -1497,6 +1911,24 @@ export function StatusUpdatesView() {
                   {statusError}
                 </p>
               )}
+            </div>
+
+            {/* Background Gradient Swatch Selector Row */}
+            <div className="px-4 pb-2 flex items-center justify-center gap-2 overflow-x-auto">
+              {STATUS_TEXT_BACKGROUNDS.map((bg, idx) => (
+                <button
+                  key={bg.id}
+                  type="button"
+                  onClick={() => setBgIndex(idx)}
+                  aria-label={`Select ${bg.label} background`}
+                  title={bg.label}
+                  className={`w-7 h-7 rounded-full bg-gradient-to-br ${bg.gradient} border-2 transition-transform shrink-0 ${
+                    idx === bgIndex
+                      ? 'border-white scale-115 shadow-lg ring-2 ring-white/50'
+                      : 'border-white/50 opacity-80 hover:opacity-100'
+                  }`}
+                />
+              ))}
             </div>
 
             {/* Optional Scheduled Status Bar (Tonight 12:00 AM preset) */}
@@ -1590,82 +2022,193 @@ export function StatusUpdatesView() {
                   resetComposer();
                   setComposerOpen(false);
                 }}
-                className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center"
+                className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center shrink-0"
                 aria-label="Close Photo Status"
               >
                 <X className="w-6 h-6" />
               </button>
 
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 sm:gap-2 flex-wrap justify-end">
                 <button
                   type="button"
+                  disabled={postingBusy}
                   onClick={() => {
                     stopCameraResources();
-                    setComposerMode('image');
                     galleryPhotoInputRef.current?.click();
                   }}
-                  className="px-3.5 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
+                  className="px-3 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
                 >
                   <ImageIcon className="w-4 h-4 text-[#38BDF8]" />
                   <span>Gallery</span>
                 </button>
                 <button
                   type="button"
+                  disabled={postingBusy}
                   onClick={() => {
                     setComposerMode('image');
                     if (cameraMode === 'photo') {
-                      handleSnapCameraPhoto();
+                      void handleSnapCameraPhoto();
                     } else {
                       void startLiveCamera('photo');
                     }
                   }}
-                  className="px-3.5 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
+                  className="px-3 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
                 >
                   <Camera className="w-4 h-4 text-[#38BDF8]" />
                   <span>{cameraMode === 'photo' ? 'Snap' : 'Camera'}</span>
                 </button>
                 <button
                   type="button"
+                  disabled={postingBusy}
                   onClick={() => {
                     stopCameraResources();
-                    setComposerMode('video');
                     galleryVideoInputRef.current?.click();
                   }}
-                  className="px-3 py-2 rounded-full bg-white/10 hover:bg-white/20 text-xs font-semibold flex items-center gap-1"
+                  className="px-3 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
                 >
-                  <Video className="w-4 h-4" />
-                  <span className="hidden sm:inline">Video</span>
+                  <Video className="w-4 h-4 text-[#38BDF8]" />
+                  <span>Video</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={postingBusy}
+                  onClick={() => {
+                    stopCameraResources();
+                    setStatusError(null);
+                    setComposerMode('text');
+                  }}
+                  aria-label="Switch to Text Status"
+                  className="px-3 py-2 rounded-full bg-white/12 hover:bg-white/20 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-[#38BDF8]" />
+                  <span>Text</span>
                 </button>
               </div>
             </div>
 
             {/* Center Full-Screen Dark Media Preview */}
             <div className="flex-1 flex flex-col items-center justify-center px-4 overflow-hidden relative">
-              {cameraMode === 'photo' || cameraMode === 'video' ? (
+              {mediaPrepMessage ? (
+                <div className="flex flex-col items-center justify-center gap-3 p-6 rounded-2xl bg-white/10 border border-sky-400/30 text-center max-w-xs">
+                  <Loader2 className="w-8 h-8 text-[#38BDF8] animate-spin" />
+                  <p className="text-sm font-semibold text-white">{mediaPrepMessage}</p>
+                </div>
+              ) : cameraMode === 'photo' || cameraMode === 'video' ? (
                 <div className="relative w-full max-w-2xl aspect-[3/4] max-h-[65vh] rounded-2xl overflow-hidden bg-black border border-white/15">
                   <video ref={liveVideoRef} autoPlay playsInline muted className="w-full h-full object-cover" />
+                  <div className="absolute top-3 right-3 flex items-center gap-1 p-1 rounded-full bg-black/65 border border-white/20 text-[11px] font-semibold">
+                    <button
+                      type="button"
+                      disabled={recordingVideo}
+                      onClick={() => void startLiveCamera('photo')}
+                      className={`px-2.5 py-1 rounded-full transition-colors ${
+                        cameraMode === 'photo' ? 'pk-sky-glass-btn text-white' : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      Photo
+                    </button>
+                    <button
+                      type="button"
+                      disabled={recordingVideo}
+                      onClick={() => void startLiveCamera('video')}
+                      className={`px-2.5 py-1 rounded-full transition-colors ${
+                        cameraMode === 'video' ? 'pk-sky-glass-btn text-white' : 'text-white/75 hover:text-white'
+                      }`}
+                    >
+                      Video
+                    </button>
+                  </div>
+                  {cameraMode === 'video' && (
+                    <div className="absolute top-3 left-3 px-2.5 py-1 rounded-full bg-black/70 border border-white/20 text-xs font-mono flex items-center gap-1.5">
+                      <span className={`w-2 h-2 rounded-full ${recordingVideo ? 'bg-rose-500 animate-pulse' : 'bg-sky-400'}`} />
+                      <span>
+                        {recordingVideo ? `REC ${recordingSeconds}s / ${MAX_STATUS_VIDEO_SECONDS}s` : 'Ready to record'}
+                      </span>
+                    </div>
+                  )}
                   <div className="absolute bottom-4 inset-x-0 flex justify-center">
                     <button
                       type="button"
                       onClick={() =>
-                        cameraMode === 'photo' ? handleSnapCameraPhoto() : handleToggleVideoRecord()
+                        cameraMode === 'photo' ? void handleSnapCameraPhoto() : handleToggleVideoRecord()
                       }
-                      className="w-16 h-16 rounded-full border-4 border-white pk-sky-glass-btn flex items-center justify-center shadow-xl"
-                      aria-label="Capture photo"
+                      className={`w-16 h-16 rounded-full border-4 border-white flex items-center justify-center shadow-xl ${
+                        recordingVideo ? 'bg-rose-600 hover:bg-rose-700' : 'pk-sky-glass-btn'
+                      }`}
+                      aria-label={cameraMode === 'photo' ? 'Capture photo' : recordingVideo ? 'Stop recording' : 'Start recording'}
                     >
-                      <Camera className="w-6 h-6 text-white" />
+                      {cameraMode === 'photo' ? (
+                        <Camera className="w-6 h-6 text-white" />
+                      ) : recordingVideo ? (
+                        <Pause className="w-6 h-6 text-white" />
+                      ) : (
+                        <Video className="w-6 h-6 text-white" />
+                      )}
                     </button>
                   </div>
                 </div>
               ) : previewObjectUrl ? (
                 composerMode === 'video' ? (
-                  <video
-                    src={previewObjectUrl}
-                    controls
-                    playsInline
-                    preload="metadata"
-                    className="max-h-[68vh] max-w-full rounded-xl"
-                  />
+                  previewVideoError ? (
+                    <div className="max-w-sm w-full p-5 rounded-2xl bg-[#111B21] border border-amber-400/40 text-center space-y-3">
+                      {selectedThumbnailUrl ? (
+                        <img
+                          src={selectedThumbnailUrl}
+                          alt="Video frame preview"
+                          className="w-24 h-24 rounded-full object-cover mx-auto border-2 border-[#38BDF8]"
+                        />
+                      ) : (
+                        <div className="w-12 h-12 rounded-full bg-amber-500/20 border border-amber-400/40 flex items-center justify-center mx-auto">
+                          <Film className="w-6 h-6 text-amber-300" />
+                        </div>
+                      )}
+                      <p className="text-sm font-bold text-white truncate">
+                        {selectedFile instanceof File ? selectedFile.name : 'Selected video'}
+                      </p>
+                      <p className="text-xs text-amber-200 leading-relaxed">{previewVideoError}</p>
+                      <div className="flex items-center justify-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => galleryVideoInputRef.current?.click()}
+                          className="px-4 py-2 rounded-full pk-sky-glass-btn text-xs font-bold"
+                        >
+                          Choose Another Video
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center gap-2 max-w-full">
+                      <video
+                        src={previewObjectUrl}
+                        poster={selectedThumbnailUrl || undefined}
+                        controls
+                        playsInline
+                        preload="metadata"
+                        onError={() =>
+                          setPreviewVideoError(
+                            'Video preview failed in this browser. Select an MP4 (H.264) or WebM video under 100 MB.'
+                          )
+                        }
+                        className="max-h-[64vh] max-w-full rounded-xl bg-black"
+                      />
+                      {selectedFile && (
+                        <p className="text-[11px] text-white/75 font-medium flex items-center gap-1.5">
+                          {selectedThumbnailUrl && (
+                            <img
+                              src={selectedThumbnailUrl}
+                              alt="Video thumbnail"
+                              className="w-5 h-5 rounded-full object-cover border border-[#38BDF8]"
+                            />
+                          )}
+                          <span>
+                            {selectedFile instanceof File ? `${selectedFile.name} · ` : ''}
+                            {formatFileSize(selectedFile.size)}
+                            {selectedVideoDurationSec ? ` · ${selectedVideoDurationSec}s` : ''}
+                          </span>
+                        </p>
+                      )}
+                    </div>
+                  )
                 ) : (
                   <img
                     src={previewObjectUrl}
@@ -1674,21 +2217,29 @@ export function StatusUpdatesView() {
                   />
                 )
               ) : (
-                <div className="text-center space-y-4 max-w-xs">
+                <div className="text-center space-y-4 max-w-sm">
                   <div className="w-20 h-20 rounded-full bg-sky-500/15 border border-sky-400/30 flex items-center justify-center mx-auto">
-                    <ImageIcon className="w-10 h-10 text-[#38BDF8]" />
+                    <Film className="w-10 h-10 text-[#38BDF8]" />
                   </div>
-                  <p className="text-sm text-white/85 font-medium">
-                    Choose a photo from Gallery or take a live photo. Automatically compressed under 250 KB for Realtime Database.
+                  <p className="text-sm text-white/85 font-medium leading-relaxed">
+                    Choose a photo or video from Gallery, capture live, or type a colorful text status. Supports JPG, PNG, MP4, MOV &amp; WebM videos up to 100 MB.
                   </p>
-                  <div className="flex items-center justify-center gap-2.5">
+                  <div className="flex flex-wrap items-center justify-center gap-2">
                     <button
                       type="button"
                       onClick={() => galleryPhotoInputRef.current?.click()}
                       className="px-4 py-2.5 rounded-full pk-sky-glass-btn text-xs font-bold flex items-center gap-1.5"
                     >
                       <ImageIcon className="w-4 h-4" />
-                      <span>Choose Photo</span>
+                      <span>Photo / Video</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => galleryVideoInputRef.current?.click()}
+                      className="px-4 py-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Video className="w-4 h-4 text-[#38BDF8]" />
+                      <span>Select Video</span>
                     </button>
                     <button
                       type="button"
@@ -1696,17 +2247,36 @@ export function StatusUpdatesView() {
                       className="px-4 py-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5"
                     >
                       <Camera className="w-4 h-4" />
-                      <span>Open Camera</span>
+                      <span>Camera</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStatusError(null);
+                        setComposerMode('text');
+                      }}
+                      className="px-4 py-2.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold flex items-center gap-1.5"
+                    >
+                      <Pencil className="w-4 h-4 text-[#38BDF8]" />
+                      <span>Type Text</span>
                     </button>
                   </div>
                 </div>
               )}
 
               {postingBusy && (
-                <div className="mt-4 w-full max-w-md p-3 rounded-2xl bg-black/75 border border-sky-400/30 space-y-1.5">
-                  <div className="flex justify-between text-xs font-semibold text-[#38BDF8]">
-                    <span>Compressing (&lt;250KB) &amp; saving to Realtime Database...</span>
-                    <span className="font-mono tabular-nums">{uploadProgress}%</span>
+                <div className="mt-4 w-full max-w-md p-3 rounded-2xl bg-black/80 border border-sky-400/35 space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-xs font-semibold text-[#38BDF8]">
+                    <span className="flex items-center gap-1.5 min-w-0 truncate">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span className="truncate">
+                        {uploadStage ||
+                          (composerMode === 'video'
+                            ? 'Uploading Status video...'
+                            : 'Uploading Status photo...')}
+                      </span>
+                    </span>
+                    <span className="font-mono tabular-nums shrink-0">{uploadProgress}%</span>
                   </div>
                   <div className="h-2 w-full rounded-full bg-white/20 overflow-hidden">
                     <div
@@ -1714,12 +2284,38 @@ export function StatusUpdatesView() {
                       style={{ width: `${uploadProgress}%` }}
                     />
                   </div>
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-white/75">
+                    <span>
+                      {slowConnectionNotice
+                        ? 'Slow connection — uploading safely in chunks, please keep PK CHAT open.'
+                        : composerMode === 'video'
+                          ? 'Keep this screen open until your video finishes uploading.'
+                          : 'Preparing your Status update...'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => uploadAbortRef.current?.abort()}
+                      className="px-2.5 py-0.5 rounded-full bg-white/15 hover:bg-white/25 text-white font-semibold shrink-0"
+                    >
+                      Cancel
+                    </button>
+                  </div>
                 </div>
               )}
 
               {statusError && (
-                <div className="mt-3 max-w-md px-3.5 py-2 rounded-xl bg-rose-950/85 border border-rose-500/40 text-xs text-rose-200">
-                  {statusError}
+                <div className="mt-3 max-w-md px-3.5 py-2.5 rounded-xl bg-rose-950/85 border border-rose-500/40 text-xs text-rose-200 flex items-center justify-between gap-2">
+                  <span>{statusError}</span>
+                  {selectedFile && !postingBusy && (
+                    <button
+                      type="button"
+                      onClick={() => void handlePublishStatus()}
+                      className="px-2.5 py-1 rounded-lg bg-rose-500/30 hover:bg-rose-500/50 text-white font-bold shrink-0 flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Retry</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -1731,7 +2327,7 @@ export function StatusUpdatesView() {
                   <div className="flex items-center justify-between gap-2 text-xs">
                     <span className="font-bold text-[#38BDF8] flex items-center gap-1.5">
                       <Clock className="w-4 h-4" />
-                      <span>Schedule Photo Status</span>
+                      <span>Schedule Photo or Video Status</span>
                     </span>
                     <button
                       type="button"
@@ -1746,7 +2342,7 @@ export function StatusUpdatesView() {
                       type="datetime-local"
                       value={statusScheduleAt}
                       onChange={(e) => setStatusScheduleAt(e.target.value)}
-                      aria-label="Schedule photo status date and time"
+                      aria-label="Schedule media status date and time"
                       className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-black/50 border border-white/20 text-xs text-white focus:outline-none focus:border-[#38BDF8]"
                     />
                     <button
@@ -1774,7 +2370,7 @@ export function StatusUpdatesView() {
                 <button
                   type="button"
                   onClick={() => setStatusScheduleOpen((v) => !v)}
-                  aria-label="Schedule Photo Status"
+                  aria-label="Schedule Media Status"
                   title="Schedule Status (Tonight 12:00 AM)"
                   className={`w-11 h-11 rounded-full flex items-center justify-center shrink-0 border transition-colors ${
                     statusScheduleOpen
@@ -1786,9 +2382,9 @@ export function StatusUpdatesView() {
                 </button>
                 <button
                   type="button"
-                  disabled={postingBusy || recordingVideo || !selectedFile}
+                  disabled={postingBusy || recordingVideo || !selectedFile || Boolean(mediaPrepMessage)}
                   onClick={handlePublishStatus}
-                  aria-label="Send Photo Status"
+                  aria-label="Send Status"
                   className="w-12 h-12 rounded-full pk-sky-glass-btn disabled:opacity-40 flex items-center justify-center shrink-0 transition-transform active:scale-95"
                 >
                   <Send className="w-5 h-5" />
@@ -1998,7 +2594,15 @@ export function StatusUpdatesView() {
             {/* Author Header */}
             <div className="flex items-center justify-between text-white">
               <div className="flex items-center gap-2.5 min-w-0">
-                <UserAvatar src={activeStory.authorAvatar} name={activeStory.authorName} size="sm" />
+                <StatusRingAvatar
+                  size="sm"
+                  src={activeStory.authorAvatar}
+                  name={activeStory.authorName}
+                  previewStatus={activeStory}
+                  totalSegments={viewerStack.length}
+                  unseenSegments={Math.max(1, viewerStack.length - viewerIndex)}
+                  isMine={activeStory.userId === uid}
+                />
                 <div className="min-w-0">
                   <p className="text-sm font-bold truncate">
                     {activeStory.userId === uid ? 'My Status' : activeStory.authorName}
@@ -2118,15 +2722,53 @@ export function StatusUpdatesView() {
                 className="max-h-[72vh] max-w-full rounded-2xl object-contain"
                 referrerPolicy="no-referrer"
               />
+            ) : viewerVideoError ? (
+              <div className="relative z-20 max-w-sm w-full p-5 rounded-2xl bg-[#111B21]/95 border border-amber-400/40 text-center space-y-3">
+                {activeStory.thumbnailUrl ? (
+                  <img
+                    src={activeStory.thumbnailUrl}
+                    alt="Video status thumbnail"
+                    className="w-16 h-16 rounded-full object-cover mx-auto border-2 border-[#38BDF8]"
+                  />
+                ) : (
+                  <Film className="w-8 h-8 text-amber-300 mx-auto" />
+                )}
+                <p className="text-xs text-amber-100 leading-relaxed">{viewerVideoError}</p>
+                <div className="flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setViewerVideoError(null);
+                      storyVideoRef.current?.load();
+                    }}
+                    className="px-3.5 py-2 rounded-full pk-sky-glass-btn text-xs font-bold"
+                  >
+                    Retry Video
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleNextStory}
+                    className="px-3.5 py-2 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-semibold"
+                  >
+                    Next Status
+                  </button>
+                </div>
+              </div>
             ) : (
               <video
                 ref={storyVideoRef}
                 src={activeStory.mediaUrl}
+                poster={activeStory.thumbnailUrl || undefined}
                 controls
                 autoPlay
                 playsInline
                 preload="metadata"
                 onEnded={handleNextStory}
+                onError={() =>
+                  setViewerVideoError(
+                    'Unable to play this Status video right now. Check your connection or tap Retry.'
+                  )
+                }
                 onTimeUpdate={(e) => {
                   const vid = e.currentTarget;
                   if (vid.duration > 0) {
@@ -2144,7 +2786,7 @@ export function StatusUpdatesView() {
             )}
 
             {/* Top-to-Bottom Falling Glossy Cyan-Blue 3D Glass Heart Shower */}
-            <PkzHeartShowerOverlay particles={statusHeartShower} className="z-30" />
+            <PkChatHeartShowerOverlay particles={statusHeartShower} className="z-30" />
           </div>
 
           {/* Caption + Owner Viewers / Viewer Reaction + Reply Bar */}
@@ -2169,7 +2811,7 @@ export function StatusUpdatesView() {
                   </span>
                   {activeStoryHeartLikeCount > 0 && (
                     <span className="inline-flex items-center gap-1 ml-1 pl-2 border-l border-white/30">
-                      <PkzBlueGlassHeart size={15} filled glow={false} />
+                      <PkChatBlueGlassHeart size={15} filled glow={false} />
                       <span>{activeStoryHeartLikeCount}</span>
                     </span>
                   )}
@@ -2232,7 +2874,7 @@ export function StatusUpdatesView() {
                                           title="Liked your status"
                                           className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-white/95 dark:bg-slate-900 shadow-[0_2px_8px_rgba(6,182,212,0.55)] ring-1 ring-cyan-300/80 flex items-center justify-center"
                                         >
-                                          <PkzBlueGlassHeart size={14} filled glow={false} />
+                                          <PkChatBlueGlassHeart size={14} filled glow={false} />
                                         </span>
                                       )}
                                     </div>
@@ -2287,7 +2929,7 @@ export function StatusUpdatesView() {
                         }`}
                       >
                         {isHeart ? (
-                          <PkzBlueGlassHeart filled={Boolean(isMine)} size={22} />
+                          <PkChatBlueGlassHeart filled={Boolean(isMine)} size={22} />
                         ) : (
                           emoji
                         )}
@@ -2333,7 +2975,7 @@ export function StatusUpdatesView() {
                             : 'bg-sky-500/25 border border-cyan-200/45 hover:bg-sky-400/40'
                         }`}
                       >
-                        <PkzBlueGlassHeart filled={isLiked} size={26} />
+                        <PkChatBlueGlassHeart filled={isLiked} size={26} />
                       </button>
                     );
                   })()}

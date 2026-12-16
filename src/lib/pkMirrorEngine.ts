@@ -360,7 +360,18 @@ export function resolveFestivalGreetings(now = new Date(), userName?: string): F
   const month = now.getMonth() + 1;
   const day = now.getDate();
   const mmdd = `${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-  const greetingName = userName?.trim() ? `Dear ${userName.trim()} and family` : 'Dear friend and family';
+  const rawTrimmedName = (userName || '').trim();
+  const cleanGreetingName =
+    !rawTrimmedName ||
+    /^friend$/i.test(rawTrimmedName) ||
+    /^jeradkaran\d*$/i.test(rawTrimmedName) ||
+    /^jeradprasanth\d*$/i.test(rawTrimmedName) ||
+    /^pk\s*(?:chat\s*)?(user|member)$/i.test(rawTrimmedName) ||
+    rawTrimmedName.includes('@') ||
+    /^\+?[\d\s().-]{6,}$/.test(rawTrimmedName)
+      ? ''
+      : rawTrimmedName;
+  const greetingName = cleanGreetingName ? `Dear ${cleanGreetingName} and family` : 'Dear friend and family';
 
   const tomorrow = new Date(now);
   tomorrow.setDate(now.getDate() + 1);

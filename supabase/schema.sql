@@ -314,6 +314,7 @@ create table if not exists public.statuses (
   background_color text default '#0284c7',
   font_style text default 'sans',
   media_url text,
+  thumbnail_url text,
   media_mime_type text,
   storage_path text,
   caption text,
@@ -337,6 +338,7 @@ alter table if exists public.statuses add column if not exists text_content text
 alter table if exists public.statuses add column if not exists background_color text default '#0284c7';
 alter table if exists public.statuses add column if not exists font_style text default 'sans';
 alter table if exists public.statuses add column if not exists media_url text;
+alter table if exists public.statuses add column if not exists thumbnail_url text;
 alter table if exists public.statuses add column if not exists media_mime_type text;
 alter table if exists public.statuses add column if not exists storage_path text;
 alter table if exists public.statuses add column if not exists caption text;
@@ -355,7 +357,7 @@ create index if not exists idx_statuses_expires_at on public.statuses (expires_a
 create index if not exists idx_statuses_updated_at on public.statuses (updated_at desc);
 
 -- ============================================================================
--- 4b. public.status_likes (Blue-Red PKZ Heart Status Like Records)
+-- 4b. public.status_likes (Blue-Red PK CHAT Heart Status Like Records)
 -- ============================================================================
 create table if not exists public.status_likes (
   id text primary key default gen_random_uuid()::text,
@@ -1124,7 +1126,7 @@ create policy "statuses_delete_own"
   to authenticated
   using (auth.uid()::text = user_id::text);
 
--- status_likes (PKZ Heart Likes — owner & strictly authorized status viewers can read; user writes own like row)
+-- status_likes (PK CHAT Heart Likes — owner & strictly authorized status viewers can read; user writes own like row)
 drop policy if exists "status_likes_select_authorized" on public.status_likes;
 create policy "status_likes_select_authorized"
   on public.status_likes for select

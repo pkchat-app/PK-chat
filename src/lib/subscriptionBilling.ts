@@ -12,52 +12,60 @@ export {
 } from './pkCoreController';
 
 /**
- * PK CHAT - VIP FREE ACCESS NUMBERS
- * Strictly designated VIP phone allowlist (no names stored or displayed next to VIP numbers).
+ * PK CHAT - Subscription & Google Play Billing Policy
+ * No hardcoded VIP or founder phone numbers are included.
+ * All users receive 1 year (365 days) of usage after download/start,
+ * followed by $5/year billed through Google Play Billing (card linked to Google Play account).
+ * Paid Ad Status packages ($5 / $10 / $100 for 2 months unlimited) always bill via Google Play Billing
+ * both within and after the 1-year period.
  */
-export const VIP_FOUNDER_FREE_ACCESS_NUMBERS = [
-  '+94717860693',
-  '+94760852503',
-  '+94712197111',
-  '+94753440226',
-] as const;
+export const VIP_FOUNDER_FREE_ACCESS_NUMBERS = [] as const;
 
-export const STANDARD_FREE_TRIAL_DAYS = PK_CONFIG.billing.trialDays; // 3 months (90 days)
+export const STANDARD_FREE_TRIAL_DAYS = PK_CONFIG.billing.trialDays; // 1 year (365 days)
 export const STANDARD_ANNUAL_RENEWAL_DAYS = 365; // 12 months (1 year)
-export const STANDARD_ANNUAL_PRICE_USD = PK_CONFIG.billing.annualSubscriptionUSD;
-export const UNLIMITED_ADS_ANNUAL_PRICE_USD = PK_CONFIG.billing.ads.unlimitedAnnualUSD;
-export const UNLIMITED_ADS_DURATION_DAYS = 365;
+export const STANDARD_ANNUAL_PRICE_USD = PK_CONFIG.billing.annualSubscriptionUSD; // $5/year
+export const UNLIMITED_ADS_2MONTH_PRICE_USD = PK_CONFIG.billing.ads.unlimited2MonthsUSD; // $100
+export const UNLIMITED_ADS_ANNUAL_PRICE_USD = UNLIMITED_ADS_2MONTH_PRICE_USD; // compatibility alias
+export const UNLIMITED_ADS_DURATION_DAYS = PK_CONFIG.billing.ads.unlimitedDurationDays; // 60 days (2 months)
 
 export const GOOGLE_PLAY_BILLING_CONFIG = {
   billingLibraryVersion: '8.0.0',
   supportedLibraryRange: '8.0.0+ / 9.x',
-  annualSubscriptionSku: 'pk_pro_annual_10usd',
-  smallAdPublishSku: 'pk_ad_small_5usd',
-  largeAdPublishSku: 'pk_ad_large_10usd',
-  unlimitedAdsAnnualSku: 'pk_ad_unlimited_100usd',
+  annualSubscriptionSku: 'pk_pro_annual_5usd',
+  smallAdPublishSku: 'pk_ad_single_5usd',
+  largeAdPublishSku: 'pk_ad_pack2_10usd',
+  unlimitedAdsAnnualSku: 'pk_ad_unlimited_2m_100usd',
+  unlimitedAds2MonthSku: 'pk_ad_unlimited_2m_100usd',
   defaultSmallAdPriceUsd: 5,
   defaultLargeAdPriceUsd: 10,
-  defaultUnlimitedAdPriceUsd: UNLIMITED_ADS_ANNUAL_PRICE_USD,
+  defaultUnlimitedAdPriceUsd: UNLIMITED_ADS_2MONTH_PRICE_USD,
   generalSubscription: {
-    sku: 'pk_pro_annual_10usd',
+    sku: 'pk_pro_annual_5usd',
     priceUsd: STANDARD_ANNUAL_PRICE_USD,
     trialDays: STANDARD_FREE_TRIAL_DAYS,
     renewalDays: STANDARD_ANNUAL_RENEWAL_DAYS,
   },
   adTiers: {
     small: {
-      sku: 'pk_ad_small_5usd',
+      sku: 'pk_ad_single_5usd',
       priceUsd: 5,
+      units: 1,
+      maxVideoSeconds: 30,
+      label: '$5 Single Ad Status (up to 30s)',
     },
     large: {
-      sku: 'pk_ad_large_10usd',
+      sku: 'pk_ad_pack2_10usd',
       priceUsd: 10,
+      units: 2,
+      maxVideoSeconds: 60,
+      label: '$10 Two-Ad Status Pack (or 31–60s video)',
     },
   },
   unlimitedPackage: {
-    sku: 'pk_ad_unlimited_100usd',
-    priceUsd: UNLIMITED_ADS_ANNUAL_PRICE_USD,
+    sku: 'pk_ad_unlimited_2m_100usd',
+    priceUsd: UNLIMITED_ADS_2MONTH_PRICE_USD,
     durationDays: UNLIMITED_ADS_DURATION_DAYS,
+    label: '$100 Unlimited Ad Statuses (2 Months / 60 Days)',
   },
 } as const;
 
@@ -98,35 +106,29 @@ export function normalizePhoneDigits(phone?: string | null): string {
 }
 
 /**
- * Checks whether a phone number matches one of the VIP numbers
- * across canonical E.164 (+947XXXXXXXX), 947XXXXXXXX, 00947XXXXXXXX,
- * local (07XXXXXXXX), or 9-digit local core formats.
+ * Always returns false — no hardcoded VIP or founder phone bypasses exist.
  */
-export function isVipFounderFreeNumber(phone?: string | null): boolean {
-  return resolveAccessProfile(phone || '').isVip;
+export function isVipFounderFreeNumber(_phone?: string | null): boolean {
+  return false;
 }
 
-export function isAdminPrivilegedNumber(phone?: string | null): boolean {
-  return resolveAccessProfile(phone || '').isAdmin;
+export function isAdminPrivilegedNumber(_phone?: string | null): boolean {
+  return false;
 }
 
-export function hasFreeVipStatusAndAdAccess(phone?: string | null): boolean {
-  return resolveAccessProfile(phone || '').hasLifetimeFreeAccess;
+export function hasFreeVipStatusAndAdAccess(_phone?: string | null): boolean {
+  return false;
 }
 
 /**
  * Subscription Check Logic:
- * - 4 VIP numbers: Lifetime 100% free ($0.00) access across subscription, business ads, and video status.
- * - Regular users: 90-day (3-month) free trial, then $10/year (once every 12 months) via Google Play Billing ONLY.
+ * - All users: 1-year (365-day) free usage window after download/start,
+ *   then $5/year via Google Play Billing (card linked to user's Google Play account).
  */
 export function verifyUserSubscriptionBilling(
-  userPhoneNumber: string | null | undefined,
+  _userPhoneNumber: string | null | undefined,
   trialDaysCompleted: number
 ): boolean {
-  if (isVipFounderFreeNumber(userPhoneNumber)) {
-    return true; // Subscription fee bypassed completely
-  }
-
   const safeDays = Number.isFinite(trialDaysCompleted) ? Math.max(0, trialDaysCompleted) : 0;
   return safeDays <= STANDARD_FREE_TRIAL_DAYS;
 }
@@ -177,20 +179,6 @@ export function getSubscriptionEntitlement(params: {
   nowMs?: number;
 }): SubscriptionEntitlement {
   const { phoneNumber, subscription, nowMs = Date.now() } = params;
-  const isVipFounder = isVipFounderFreeNumber(phoneNumber);
-
-  if (isVipFounder) {
-    return {
-      isVipFounder: true,
-      hasAccess: true,
-      requiresPaidSubscription: false,
-      trialDaysCompleted: 0,
-      trialDaysRemaining: Infinity,
-      annualPriceUsd: 0,
-      badgeLabel: 'VIP Access · Lifetime 100% Free ($0)',
-      summaryText: '100% free ($0.00) VIP access across Subscription, Business Ads, and Video Status.',
-    };
-  }
 
   const trialDaysCompleted = computeTrialDaysCompleted(subscription?.trialStartAt, nowMs);
   const trialDaysRemaining = Math.max(0, STANDARD_FREE_TRIAL_DAYS - trialDaysCompleted);
@@ -213,8 +201,9 @@ export function getSubscriptionEntitlement(params: {
       trialDaysCompleted,
       trialDaysRemaining: 0,
       annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
-      badgeLabel: 'Active · $10/year (12 Months)',
-      summaryText: 'PK CHAT Annual Subscription active ($10.00 once every 12 months via Google Play Store Billing).',
+      badgeLabel: 'Active · $5/year (Google Play Billing)',
+      summaryText:
+        'PK CHAT Annual Subscription active ($5.00/year billed via the payment card on your Google Play account). Paid Ad Status packages bill separately via Google Play Billing.',
     };
   }
 
@@ -226,8 +215,8 @@ export function getSubscriptionEntitlement(params: {
       trialDaysCompleted,
       trialDaysRemaining,
       annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
-      badgeLabel: `90-Day (3-Month) Free Trial · ${trialDaysRemaining}d left`,
-      summaryText: `Free 3-month (90-day) trial active (${trialDaysRemaining} days remaining), then $10.00/year (once every 12 months) via Google Play Store Billing.`,
+      badgeLabel: `1-Year Free Usage · ${trialDaysRemaining}d left`,
+      summaryText: `1-year (365-day) free app usage active (${trialDaysRemaining} days remaining), then $5.00/year via Google Play Billing (payment card on your Google Play account). Paid Ad Status packages ($5 / $10 / $100 for 2 months) use Google Play Billing anytime.`,
     };
   }
 
@@ -238,7 +227,8 @@ export function getSubscriptionEntitlement(params: {
     trialDaysCompleted,
     trialDaysRemaining: 0,
     annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
-    badgeLabel: '3-Month Trial Ended · $10/year Required',
-    summaryText: '90-day (3-month) free trial completed. Activate $10.00/year Google Play Store Billing subscription (once every 12 months) to continue.',
+    badgeLabel: '1-Year Window Ended · $5/year Required',
+    summaryText:
+      'Your 1-year free app usage window has completed. Activate the $5.00/year subscription via Google Play Billing (using the card linked to your Google Play account) to continue.',
   };
 }

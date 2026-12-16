@@ -412,11 +412,11 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             onClick={() => setActiveScreen('chat_list')}
             className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap text-left min-h-[44px] shrink-0 group"
           >
-            <span className="relative flex items-center justify-center w-8 h-8 rounded-full bg-[#01123A] p-0.5 ring-2 ring-[#0284c7]/35 dark:ring-[#38bdf8]/90 shadow-[0_2px_10px_rgba(2,132,199,0.28)] group-hover:scale-105 transition-transform shrink-0">
+            <span className="relative flex items-center justify-center w-8 h-8 aspect-square rounded-lg overflow-hidden bg-black shadow-[0_2px_10px_rgba(2,132,199,0.28)] group-hover:scale-105 transition-transform shrink-0">
               <img
                 src={BRAND_LOGO_URL}
                 alt="PK CHAT"
-                className="w-full h-full rounded-full object-cover"
+                className="w-full h-full object-contain"
                 referrerPolicy="no-referrer"
               />
             </span>

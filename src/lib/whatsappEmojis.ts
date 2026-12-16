@@ -83,7 +83,7 @@ export const PK_EXCLUSIVE_MOMENTS: readonly PkExclusiveMomentEmoji[] = [
     effect: 'night',
   },
   {
-    id: 'pkz_i_love_you',
+    id: 'pk_chat_i_love_you',
     glyph: '🩵',
     label: 'PK I love you',
     sublabel: 'Blue Glass Heart',

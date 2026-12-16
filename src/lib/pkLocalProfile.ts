@@ -11,6 +11,7 @@ export interface PkLocalProfileSnapshot {
   uid: string;
   phoneNumber: string;
   fullName: string;
+  hasCustomName?: boolean;
   about: string;
   bio: string;
   statusMessage: string;
@@ -23,10 +24,13 @@ export interface PkLocalProfileSnapshot {
   updatedAtIso: string;
 }
 
+const PK_CUSTOM_NAME_FLAG_PREFIX = 'pkchat_custom_name_v1:';
+
 const DEFAULT_LOCAL_PROFILE: PkLocalProfileSnapshot = {
   uid: 'pkchat_local_user',
   phoneNumber: '',
-  fullName: 'PK Chat User',
+  fullName: 'Friend',
+  hasCustomName: false,
   about: 'Hey there! I am using PK Chat.',
   bio: '',
   statusMessage: '',
@@ -67,6 +71,161 @@ function safeSetStorageItem(key: string, value: string): void {
   }
 }
 
+function safeRemoveStorageItem(key: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+function hasSavedCustomNameFlagForUid(uid?: string | null): boolean {
+  const clean = String(uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  if (!clean || clean === 'pkchat_local_user') return false;
+  return safeGetStorageItem(`${PK_CUSTOM_NAME_FLAG_PREFIX}${clean}`) === '1';
+}
+
+function setSavedCustomNameFlagForUid(uid: string | undefined | null, enabled: boolean): void {
+  const clean = String(uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  if (!clean || clean === 'pkchat_local_user') return;
+  if (enabled) {
+    safeSetStorageItem(`${PK_CUSTOM_NAME_FLAG_PREFIX}${clean}`, '1');
+  } else {
+    safeRemoveStorageItem(`${PK_CUSTOM_NAME_FLAG_PREFIX}${clean}`);
+  }
+}
+
+export function getNeutralProfileFallback(phoneNumber?: string | null): string {
+  const cleanPhone = sanitizeLocalPhoneNumber(phoneNumber || '');
+  return cleanPhone || 'Friend';
+}
+
+export function isPlaceholderOrHandleDisplayName(
+  name?: string | null,
+  email?: string | null,
+  options?: { allowConfirmedCustom?: boolean }
+): boolean {
+  const clean = String(name || '').trim();
+  if (!clean) return true;
+  if (/^friend$/i.test(clean)) return true;
+  if (/^pk\s*(?:chat\s*)?(user|member|contact|caller)$/i.test(clean)) return true;
+  if (/^jeradkaran\d*$/i.test(clean) || /^jeradprasanth\d*$/i.test(clean)) return true;
+  if (clean.includes('@')) return true;
+  if (/^\+?[\d\s().-]{6,}$/.test(clean)) return true;
+  if (!options?.allowConfirmedCustom && /^prasan?th\s+keransiya$/i.test(clean)) {
+    return true;
+  }
+  const cleanEmail = String(email || '').trim().toLowerCase();
+  if (cleanEmail) {
+    const localPart = (cleanEmail.split('@')[0] || '').toLowerCase();
+    if (localPart && clean.toLowerCase() === localPart) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveWhatsAppStyleDisplayName(params: {
+  explicitName?: string | null;
+  remoteName?: string | null;
+  localName?: string | null;
+  hasCustomName?: boolean;
+  phoneNumber?: string | null;
+  email?: string | null;
+  fallback?: string;
+}): { displayName: string; hasCustomName: boolean } {
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+
+  // 1) Explicit name typed by the user in Onboarding or Profile Settings
+  const explicitTrimmed = String(params.explicitName || '').trim();
+  if (explicitTrimmed) {
+    const isRejectedExplicit =
+      /^friend$/i.test(explicitTrimmed) ||
+      /^pk\s*(?:chat\s*)?(user|member|contact|caller)$/i.test(explicitTrimmed) ||
+      /^jeradkaran\d*$/i.test(explicitTrimmed) ||
+      /^jeradprasanth\d*$/i.test(explicitTrimmed) ||
+      explicitTrimmed.includes('@') ||
+      (cleanEmail && explicitTrimmed.toLowerCase() === (cleanEmail.split('@')[0] || '').toLowerCase());
+    if (!isRejectedExplicit) {
+      return { displayName: explicitTrimmed.slice(0, 100), hasCustomName: true };
+    }
+  }
+
+  // 2) Previously confirmed local custom name or saved remote custom name (never email/Google metadata/founder fallback)
+  const localTrimmed = String(params.localName || '').trim();
+  if (
+    localTrimmed &&
+    !isPlaceholderOrHandleDisplayName(localTrimmed, cleanEmail, {
+      allowConfirmedCustom: Boolean(params.hasCustomName),
+    })
+  ) {
+    return { displayName: localTrimmed.slice(0, 100), hasCustomName: true };
+  }
+
+  const remoteTrimmed = String(params.remoteName || '').trim();
+  if (
+    remoteTrimmed &&
+    !isPlaceholderOrHandleDisplayName(remoteTrimmed, cleanEmail, {
+      allowConfirmedCustom: Boolean(params.hasCustomName),
+    })
+  ) {
+    return { displayName: remoteTrimmed.slice(0, 100), hasCustomName: true };
+  }
+
+  // 3) Neutral fallback: phone number or 'Friend'
+  const neutral =
+    getNeutralProfileFallback(params.phoneNumber) ||
+    (params.fallback || '').trim() ||
+    'Friend';
+  return { displayName: neutral.slice(0, 100), hasCustomName: false };
+}
+
+export function resolveProperDisplayName(params: {
+  explicitName?: string | null;
+  metaName?: string | null;
+  remoteName?: string | null;
+  localName?: string | null;
+  hasCustomName?: boolean;
+  phoneNumber?: string | null;
+  email?: string | null;
+  fallback?: string;
+}): string {
+  // metaName & email are intentionally never used to populate a user's PK CHAT display name
+  return resolveWhatsAppStyleDisplayName({
+    explicitName: params.explicitName,
+    remoteName: params.remoteName,
+    localName: params.localName,
+    hasCustomName: params.hasCustomName,
+    phoneNumber: params.phoneNumber,
+    email: params.email,
+    fallback: params.fallback,
+  }).displayName;
+}
+
+export function getDisplayNameForUi(
+  fullName?: string | null,
+  phoneNumber?: string | null,
+  fallback = 'Friend'
+): string {
+  const clean = String(fullName || '').trim();
+  if (
+    clean &&
+    !/^pk\s*(?:chat\s*)?(user|member)$/i.test(clean) &&
+    !/^jeradkaran\d*$/i.test(clean) &&
+    !/^jeradprasanth\d*$/i.test(clean) &&
+    !clean.includes('@')
+  ) {
+    return clean;
+  }
+  return sanitizeLocalPhoneNumber(phoneNumber || '') || fallback;
+}
+
 export function sanitizeLocalPhoneNumber(raw: string): string {
   const trimmed = String(raw || '').trim();
   if (!trimmed) return '';
@@ -83,13 +242,22 @@ export function loadLocalProfileSnapshot(): PkLocalProfileSnapshot {
   if (rawProfile) {
     try {
       const parsed = JSON.parse(rawProfile) as Partial<PkLocalProfileSnapshot>;
+      const uid = parsed.uid || DEFAULT_LOCAL_PROFILE.uid;
       const mergedPhone = sanitizeLocalPhoneNumber(parsed.phoneNumber || directPhone);
+      const storedFlag =
+        parsed.hasCustomName === true || hasSavedCustomNameFlagForUid(uid);
+      const resolved = resolveWhatsAppStyleDisplayName({
+        localName: parsed.fullName,
+        hasCustomName: storedFlag,
+        phoneNumber: mergedPhone,
+      });
       return {
         ...DEFAULT_LOCAL_PROFILE,
         ...parsed,
-        uid: parsed.uid || DEFAULT_LOCAL_PROFILE.uid,
+        uid,
         phoneNumber: mergedPhone,
-        fullName: (parsed.fullName || DEFAULT_LOCAL_PROFILE.fullName).trim().slice(0, 100),
+        fullName: resolved.displayName,
+        hasCustomName: resolved.hasCustomName,
         about: (parsed.about || DEFAULT_LOCAL_PROFILE.about).slice(0, 240),
         bio: (parsed.bio || '').slice(0, 300),
         statusMessage: (parsed.statusMessage || '').slice(0, 240),
@@ -104,6 +272,8 @@ export function loadLocalProfileSnapshot(): PkLocalProfileSnapshot {
   return {
     ...DEFAULT_LOCAL_PROFILE,
     phoneNumber: directPhone,
+    fullName: getNeutralProfileFallback(directPhone),
+    hasCustomName: false,
   };
 }
 
@@ -111,21 +281,54 @@ export function saveLocalProfileSnapshot(
   patch: Partial<PkLocalProfileSnapshot>
 ): PkLocalProfileSnapshot {
   const current = loadLocalProfileSnapshot();
+  const nextUid = (patch.uid || current.uid || DEFAULT_LOCAL_PROFILE.uid).trim();
   const nextPhone =
     patch.phoneNumber !== undefined
       ? sanitizeLocalPhoneNumber(patch.phoneNumber)
       : current.phoneNumber;
+
+  let nextName: string;
+  let nextHasCustomName: boolean;
+
+  if (patch.fullName !== undefined) {
+    const trimmedPatchName = patch.fullName.trim();
+    if (!trimmedPatchName) {
+      nextName = getNeutralProfileFallback(nextPhone);
+      nextHasCustomName = false;
+    } else {
+      const resolved = resolveWhatsAppStyleDisplayName({
+        explicitName: trimmedPatchName,
+        hasCustomName: patch.hasCustomName,
+        phoneNumber: nextPhone,
+      });
+      nextName = resolved.displayName;
+      nextHasCustomName =
+        patch.hasCustomName !== undefined ? Boolean(patch.hasCustomName) && resolved.hasCustomName : resolved.hasCustomName;
+    }
+  } else {
+    const resolved = resolveWhatsAppStyleDisplayName({
+      localName: current.fullName,
+      hasCustomName: patch.hasCustomName ?? (current.hasCustomName || hasSavedCustomNameFlagForUid(nextUid)),
+      phoneNumber: nextPhone,
+    });
+    nextName = resolved.displayName;
+    nextHasCustomName = resolved.hasCustomName;
+  }
+
   const next: PkLocalProfileSnapshot = {
     ...current,
     ...patch,
+    uid: nextUid,
     phoneNumber: nextPhone,
-    fullName: (patch.fullName ?? current.fullName).trim().slice(0, 100) || 'PK Chat User',
+    fullName: nextName.slice(0, 100) || 'Friend',
+    hasCustomName: nextHasCustomName,
     about: (patch.about ?? current.about).slice(0, 240),
     bio: (patch.bio ?? current.bio).slice(0, 300),
     statusMessage: (patch.statusMessage ?? current.statusMessage).slice(0, 240),
     avatarUrl: (patch.avatarUrl ?? current.avatarUrl).slice(0, 200000),
     updatedAtIso: new Date().toISOString(),
   };
+  setSavedCustomNameFlagForUid(nextUid, nextHasCustomName);
   safeSetStorageItem(PK_LOCAL_PHONE_KEY, next.phoneNumber);
   safeSetStorageItem(PK_LOCAL_PROFILE_KEY, JSON.stringify(next));
   return next;
@@ -136,14 +339,74 @@ export function saveLocalPhoneNumber(rawPhone: string): PkLocalProfileSnapshot {
   return saveLocalProfileSnapshot({ phoneNumber: cleanPhone });
 }
 
-export function loadLocalCallRecords(): CallRecord[] {
-  const raw = safeGetStorageItem(PK_LOCAL_CALLS_KEY);
+function sanitizeStorageUid(uid?: string | null): string {
+  const clean = String(uid || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 96);
+  return clean || 'pkchat_local_user';
+}
+
+function resolveActiveStorageUid(explicitUid?: string | null): string {
+  if (explicitUid && explicitUid.trim()) {
+    return sanitizeStorageUid(explicitUid);
+  }
+  const snap = loadLocalProfileSnapshot();
+  return sanitizeStorageUid(snap.uid);
+}
+
+function scopedKey(baseKey: string, uid?: string | null): string {
+  const safeUid = resolveActiveStorageUid(uid);
+  return `${baseKey}:${safeUid}`;
+}
+
+export function getDialpadContactsStorageKey(uid?: string | null): string | null {
+  const clean = String(uid || '').trim();
+  if (!clean || clean === 'pkchat_local_user') return null;
+  return `pk_dialpad_saved_contacts:${sanitizeStorageUid(clean)}`;
+}
+
+export function getEmergencyContactsStorageKey(uid?: string | null): string | null {
+  const clean = String(uid || '').trim();
+  if (!clean || clean === 'pkchat_local_user') return null;
+  return `pk_emergency_contacts_v1:${sanitizeStorageUid(clean)}`;
+}
+
+export function clearPkLocalLegacyCaches(): void {
+  const keysToClear = [
+    PK_LOCAL_PHONE_KEY,
+    PK_LOCAL_PROFILE_KEY,
+    PK_LOCAL_CALLS_KEY,
+    PK_LOCAL_CHATS_KEY,
+    PK_LOCAL_MESSAGES_KEY,
+    PK_LOCAL_CONTACTS_KEY,
+    'pkchat_local_statuses_v1',
+    'pk_dialpad_saved_contacts',
+    'pk_emergency_contacts_v1',
+  ];
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      for (const k of keysToClear) {
+        window.localStorage.removeItem(k);
+      }
+    }
+  } catch {
+    // Ignore storage access restrictions
+  }
+}
+
+export function loadLocalCallRecords(uid?: string | null): CallRecord[] {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return [];
+  const raw = safeGetStorageItem(scopedKey(PK_LOCAL_CALLS_KEY, effectiveUid));
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
+    const safeUid = sanitizeStorageUid(effectiveUid);
     return (parsed.slice(0, 80) as CallRecord[])
       .filter((r) => Boolean(r && typeof r === 'object'))
+      .filter((r) => {
+        if (r.callerId === effectiveUid || r.callerId === safeUid) return true;
+        return Array.isArray(r.participantIds) && (r.participantIds.includes(effectiveUid) || r.participantIds.includes(safeUid));
+      })
       .map((r, idx) => ({
         ...r,
         callId:
@@ -157,71 +420,53 @@ export function loadLocalCallRecords(): CallRecord[] {
   }
 }
 
-export function saveLocalCallRecords(records: CallRecord[]): void {
-  safeSetStorageItem(PK_LOCAL_CALLS_KEY, JSON.stringify(records.slice(0, 80)));
+export function saveLocalCallRecords(records: CallRecord[], uid?: string | null): void {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return;
+  safeSetStorageItem(scopedKey(PK_LOCAL_CALLS_KEY, effectiveUid), JSON.stringify(records.slice(0, 80)));
 }
 
 export function loadLocalDirectChats(uid: string): DirectChat[] {
-  const raw = safeGetStorageItem(PK_LOCAL_CHATS_KEY);
+  const effectiveUid = String(uid || '').trim();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return [];
+  const raw = safeGetStorageItem(scopedKey(PK_LOCAL_CHATS_KEY, effectiveUid));
   if (raw) {
     try {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed.slice(0, 60) as DirectChat[];
+      if (Array.isArray(parsed)) {
+        return (parsed.slice(0, 60) as DirectChat[]).filter(
+          (c) =>
+            Boolean(c && typeof c === 'object') &&
+            (c.createdBy === effectiveUid ||
+              (Array.isArray(c.participantIds) && c.participantIds.includes(effectiveUid)))
+        );
       }
     } catch {
-      // Fall through to defaults
+      // Return empty on parse failure to protect user isolation
     }
   }
-  const nowIso = new Date().toISOString();
-  return [
-    {
-      chatId: 'pk_chat_arun',
-      participantIds: [uid, 'pk_contact_arun'],
-      createdBy: uid,
-      title: 'Arun Kumar',
-      lastMessage: 'Hi! Ready for a quick PK Chat call?',
-      lastSenderId: 'pk_contact_arun',
-      updatedAt: nowIso,
-      e2eeEnabled: true,
-    },
-    {
-      chatId: 'pk_chat_meera',
-      participantIds: [uid, 'pk_contact_meera'],
-      createdBy: uid,
-      title: 'Meera Nair',
-      lastMessage: 'Good morning! Send me a voice note when free.',
-      lastSenderId: 'pk_contact_meera',
-      updatedAt: nowIso,
-      e2eeEnabled: true,
-    },
-    {
-      chatId: 'pk_chat_family',
-      participantIds: [uid, 'pk_contact_karthik'],
-      createdBy: uid,
-      title: 'Karthik Raj',
-      lastMessage: 'See you this evening! 👋',
-      lastSenderId: 'pk_contact_karthik',
-      updatedAt: nowIso,
-      e2eeEnabled: true,
-    },
-  ];
+  return [];
 }
 
-export function saveLocalDirectChats(chats: DirectChat[]): void {
-  safeSetStorageItem(PK_LOCAL_CHATS_KEY, JSON.stringify(chats.slice(0, 60)));
+export function saveLocalDirectChats(chats: DirectChat[], uid?: string | null): void {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return;
+  safeSetStorageItem(scopedKey(PK_LOCAL_CHATS_KEY, effectiveUid), JSON.stringify(chats.slice(0, 60)));
 }
 
 export function loadLocalContacts(uid: string): ContactRecord[] {
-  const raw = safeGetStorageItem(PK_LOCAL_CONTACTS_KEY);
+  const effectiveUid = String(uid || '').trim();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return [];
+  const raw = safeGetStorageItem(scopedKey(PK_LOCAL_CONTACTS_KEY, effectiveUid));
   if (raw) {
     try {
       const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed) && parsed.length > 0) {
+      if (Array.isArray(parsed)) {
         return (parsed.slice(0, 120) as ContactRecord[])
-          .filter((c) => Boolean(c && typeof c === 'object'))
+          .filter((c) => Boolean(c && typeof c === 'object') && (!c.ownerId || c.ownerId === effectiveUid))
           .map((c, idx) => ({
             ...c,
+            ownerId: c.ownerId || effectiveUid,
             id:
               typeof c.id === 'string' && c.id.trim()
                 ? c.id.trim()
@@ -233,64 +478,39 @@ export function loadLocalContacts(uid: string): ContactRecord[] {
           }));
       }
     } catch {
-      // Fall through to built-in starter contacts
+      // Return empty on parse failure to avoid cross-user bleed
     }
   }
-  return [
-    {
-      id: 'pk_contact_rec_arun',
-      ownerId: uid,
-      contactUid: 'pk_contact_arun',
-      displayName: 'Arun Kumar',
-      phoneMasked: '+94 77 234 5678',
-      country: 'Sri Lanka',
-      preferredLanguage: 'en',
-      blocked: false,
-      reported: false,
-    },
-    {
-      id: 'pk_contact_rec_meera',
-      ownerId: uid,
-      contactUid: 'pk_contact_meera',
-      displayName: 'Meera Nair',
-      phoneMasked: '+94 71 456 7890',
-      country: 'Sri Lanka',
-      preferredLanguage: 'ta',
-      blocked: false,
-      reported: false,
-    },
-    {
-      id: 'pk_contact_rec_karthik',
-      ownerId: uid,
-      contactUid: 'pk_contact_karthik',
-      displayName: 'Karthik Raj',
-      phoneMasked: '+91 98401 22334',
-      country: 'India',
-      preferredLanguage: 'ta',
-      blocked: false,
-      reported: false,
-    },
-  ];
+  return [];
 }
 
-export function saveLocalContacts(contacts: ContactRecord[]): void {
-  safeSetStorageItem(PK_LOCAL_CONTACTS_KEY, JSON.stringify(contacts.slice(0, 120)));
+export function saveLocalContacts(contacts: ContactRecord[], uid?: string | null): void {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return;
+  safeSetStorageItem(scopedKey(PK_LOCAL_CONTACTS_KEY, effectiveUid), JSON.stringify(contacts.slice(0, 120)));
 }
 
-export function loadLocalMessages(): ChatMessage[] {
-  const raw = safeGetStorageItem(PK_LOCAL_MESSAGES_KEY);
+export function loadLocalMessages(uid?: string | null): ChatMessage[] {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return [];
+  const raw = safeGetStorageItem(scopedKey(PK_LOCAL_MESSAGES_KEY, effectiveUid));
   if (!raw) return [];
   try {
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed.slice(-300) as ChatMessage[];
+    return (parsed.slice(-300) as ChatMessage[]).filter((m) => {
+      if (!m || typeof m !== 'object') return false;
+      if (m.senderId === effectiveUid) return true;
+      return Array.isArray(m.participantIds) && m.participantIds.includes(effectiveUid);
+    });
   } catch {
     return [];
   }
 }
 
-export function saveLocalMessages(messages: ChatMessage[]): void {
-  // Strip overly large inline data payloads if quota is tight
+export function saveLocalMessages(messages: ChatMessage[], uid?: string | null): void {
+  const effectiveUid = uid !== undefined ? uid : resolveActiveStorageUid();
+  if (!effectiveUid || effectiveUid === 'pkchat_local_user') return;
   const trimmed = messages.slice(-250);
-  safeSetStorageItem(PK_LOCAL_MESSAGES_KEY, JSON.stringify(trimmed));
+  safeSetStorageItem(scopedKey(PK_LOCAL_MESSAGES_KEY, effectiveUid), JSON.stringify(trimmed));
 }

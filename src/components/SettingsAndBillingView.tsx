@@ -60,12 +60,13 @@ import {
 import { usePkChat } from '../context/PkChatContext';
 import {
   GOOGLE_PLAY_BILLING_CONFIG,
+  STANDARD_ANNUAL_PRICE_USD,
   STANDARD_FREE_TRIAL_DAYS,
-  UNLIMITED_ADS_ANNUAL_PRICE_USD,
+  UNLIMITED_ADS_2MONTH_PRICE_USD,
+  UNLIMITED_ADS_DURATION_DAYS,
   USER_MODE_CHANGED_EVENT,
   getActiveUserMode,
   getSubscriptionEntitlement,
-  hasFreeVipStatusAndAdAccess,
   setActiveUserMode,
 } from '../lib/subscriptionBilling';
 import { detectExplicitSexualContent, securityShield } from '../lib/securityShield';
@@ -76,6 +77,8 @@ import {
   fetchAdvertiserUnlimitedPassStatus,
   translateText,
 } from '../lib/api';
+import { PLAY_BILLING_PRODUCTS, type PlayBillingProductSpec } from '../lib/googlePlayBilling';
+import { GooglePlayBillingCheckoutModal } from './GooglePlayBillingCheckoutModal';
 import { renderMonogramAvatarDataUrl } from '../lib/chatMediaUtils';
 import {
   AUDIO_SETTINGS_CHANGED_EVENT,
@@ -105,6 +108,11 @@ import {
   setSelectedRingtonePreset,
   stopRingingLoop,
 } from '../lib/audioTones';
+import {
+  getDisplayNameForUi,
+  isPlaceholderOrHandleDisplayName,
+  loadLocalProfileSnapshot,
+} from '../lib/pkLocalProfile';
 import {
   AdvertiserUnlimitedPassStatus,
   PkChatUserMode,
@@ -336,7 +344,16 @@ export function SettingsAndBillingView() {
   const [billingProvider, setBillingProvider] = useState<'google_play_test'>('google_play_test');
 
   // Personal Profile Customization state (synchronized with Supabase profiles & localStorage)
-  const [editName, setEditName] = useState(userProfile?.fullName || '');
+  const [editName, setEditName] = useState(() => {
+    const snap = loadLocalProfileSnapshot();
+    const candidate = (userProfile?.fullName || '').trim();
+    const isCustom =
+      Boolean(candidate) &&
+      !isPlaceholderOrHandleDisplayName(candidate, userAccount?.email, {
+        allowConfirmedCustom: Boolean(snap.hasCustomName),
+      });
+    return isCustom ? candidate : '';
+  });
   const [editPhone, setEditPhone] = useState(userAccount?.phoneNumber || '');
   const [editAbout, setEditAbout] = useState(profileMedia?.about || userProfile?.about || '');
   const [editBio, setEditBio] = useState(profileMedia?.bio || userProfile?.bio || '');
@@ -387,7 +404,14 @@ export function SettingsAndBillingView() {
 
   // Synchronize remote cross-device profile updates into editor fields cleanly
   useEffect(() => {
-    if (userProfile?.fullName) setEditName(userProfile.fullName);
+    const snap = loadLocalProfileSnapshot();
+    const candidate = (userProfile?.fullName || '').trim();
+    const isCustom =
+      Boolean(candidate) &&
+      !isPlaceholderOrHandleDisplayName(candidate, userAccount?.email, {
+        allowConfirmedCustom: Boolean(snap.hasCustomName),
+      });
+    setEditName(isCustom ? candidate : '');
     if (userAccount?.phoneNumber) setEditPhone(userAccount.phoneNumber);
     setEditAbout(profileMedia?.about ?? userProfile?.about ?? 'Hey there! I am using PK CHAT.');
     setEditBio(profileMedia?.bio ?? userProfile?.bio ?? '');
@@ -1531,7 +1555,7 @@ export function SettingsAndBillingView() {
       try {
         await Promise.all([
           saveProfileCustomization({
-            fullName: editName.trim() || userProfile?.fullName || 'PK Chat User',
+            fullName: editName.trim(),
             ...(editPhone.trim() ? { phoneNumber: editPhone.trim() } : {}),
             about: editAbout,
             bio: editBio,
@@ -1893,13 +1917,13 @@ export function SettingsAndBillingView() {
               >
                 <UserAvatar
                   src={currentAvatar}
-                  name={userProfile?.fullName || 'PK Chat Member'}
+                  name={getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber)}
                   size="lg"
                   className="!w-[64px] !h-[64px] ring-2 ring-[#38BDF8]/60 shrink-0"
                 />
                 <div className="min-w-0 flex-1">
                   <p className="text-[18px] font-semibold text-[#0C2D48] dark:text-white truncate leading-snug">
-                    {userProfile?.fullName || 'PK Chat Member'}
+                    {getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber)}
                   </p>
                   {reservedUsername && (
                     <p className="text-[12px] font-mono font-bold text-[#0284C7] dark:text-[#38BDF8] truncate">
@@ -2408,7 +2432,7 @@ export function SettingsAndBillingView() {
                 <div className="relative rounded-full bg-[#d8eeff] dark:bg-slate-900 border-4 border-[#e3f3ff] dark:border-slate-900 shadow-lg shrink-0">
                   <UserAvatar
                     src={currentAvatar}
-                    name={userProfile?.fullName || 'PK CHAT User'}
+                    name={getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber)}
                     size="xl"
                   />
                   <button
@@ -2427,7 +2451,7 @@ export function SettingsAndBillingView() {
                 </div>
                 <div className="pb-1">
                   <h2 className="text-lg font-bold text-slate-900 dark:text-white">
-                    {userProfile?.fullName}
+                    {getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber)}
                   </h2>
                   {userAccount?.phoneNumber && (
                     <p className="text-xs font-mono font-semibold text-[#0284c7] dark:text-[#38bdf8]">
@@ -3077,7 +3101,7 @@ export function SettingsAndBillingView() {
                   disabled={profileSyncLoading}
                   onClick={() => {
                     const dataUrl = renderMonogramAvatarDataUrl(
-                      userProfile?.fullName || 'PK',
+                      getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber, 'PK'),
                       theme
                     );
                     if (!dataUrl) return;
@@ -3103,18 +3127,18 @@ export function SettingsAndBillingView() {
             <div className="grid sm:grid-cols-2 gap-4">
               <div>
                 <label className="block text-xs font-medium text-slate-500 mb-1">
-                  Display Name (Custom — Editable Anytime)
+                  Display Name (WhatsApp Style · Optional)
                 </label>
                 <input
                   type="text"
                   maxLength={100}
                   value={editName}
                   onChange={(e) => setEditName(e.target.value)}
-                  placeholder="Enter your custom display name"
+                  placeholder="Enter your custom display name (or leave blank for Friend / phone)"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-[#eef8ff]/85 dark:bg-slate-950 border border-[#7dd3fc]/70 dark:border-slate-800 text-sm"
                 />
                 <p className="text-[11px] text-slate-500 mt-1">
-                  Not locked to Gmail — set any name you want contacts to see.
+                  Independent from your email — set any display name contacts and PK Chat Official see.
                 </p>
               </div>
               <div>
@@ -4527,8 +4551,8 @@ export function SettingsAndBillingView() {
                       rp: { name: 'PK CHAT' },
                       user: {
                         id: userIdBytes,
-                        name: userProfile?.fullName || userAccount?.phoneNumber || 'pkchat-user',
-                        displayName: userProfile?.fullName || 'PK CHAT User',
+                        name: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber, 'pkchat-user'),
+                        displayName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
                       },
                       pubKeyCredParams: [
                         { alg: -7, type: 'public-key' },
@@ -4750,6 +4774,7 @@ function BillingAndUserModeSection({
   const [remoteConfig, setRemoteConfig] = useState<RemoteAdPricingConfig | null>(null);
   const [unlimitedPass, setUnlimitedPass] = useState<AdvertiserUnlimitedPassStatus | null>(null);
   const [unlimitedBusy, setUnlimitedBusy] = useState(false);
+  const [pendingPlayProduct, setPendingPlayProduct] = useState<PlayBillingProductSpec | null>(null);
 
   useEffect(() => {
     setUserMode(getActiveUserMode(userUid));
@@ -4768,12 +4793,12 @@ function BillingAndUserModeSection({
 
   const smallPrice = remoteConfig?.smallAdPriceUsd ?? GOOGLE_PLAY_BILLING_CONFIG.adTiers.small.priceUsd;
   const largePrice = remoteConfig?.largeAdPriceUsd ?? GOOGLE_PLAY_BILLING_CONFIG.adTiers.large.priceUsd;
-  const unlimitedPrice = remoteConfig?.unlimitedAdPriceUsd ?? UNLIMITED_ADS_ANNUAL_PRICE_USD;
-  const annualPrice = remoteConfig?.annualProPriceUsd ?? 10;
+  const unlimitedPrice = remoteConfig?.unlimitedAdPriceUsd ?? UNLIMITED_ADS_2MONTH_PRICE_USD;
+  const unlimitedDays = remoteConfig?.unlimitedAdDurationDays ?? UNLIMITED_ADS_DURATION_DAYS;
+  const annualPrice = remoteConfig?.annualProPriceUsd ?? STANDARD_ANNUAL_PRICE_USD;
   const trialDays = Math.max(STANDARD_FREE_TRIAL_DAYS, remoteConfig?.freeTrialDays ?? STANDARD_FREE_TRIAL_DAYS);
   const billingLibVersion =
     remoteConfig?.billingLibraryVersion ?? GOOGLE_PLAY_BILLING_CONFIG.billingLibraryVersion;
-  const vipAllFree = hasFreeVipStatusAndAdAccess(userPhone) || entitlement.isVipFounder;
 
   return (
     <div className="p-4 lg:p-8 space-y-6">
@@ -4783,9 +4808,7 @@ function BillingAndUserModeSection({
             {isPaymentTab ? 'Payment Status & Billing History' : 'PK CHAT Google Play Billing & Dual-Mode Plans'}
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-400">
-            {vipAllFree
-              ? 'VIP Founder Lifetime 100% Free Access active · Subscription, Business Ads & Video Status fees bypassed completely ($0.00).'
-              : `${trialDays}-day (3-month) free trial · Then $${annualPrice.toFixed(2)}/year (once every 12 months) via Google Play Store Billing ONLY · Ads: $${smallPrice}/$${largePrice} or $${unlimitedPrice}/year Unlimited Ads & Videos.`}
+            1-year ({trialDays}-day) free app usage after download/start · Then ${annualPrice.toFixed(2)}/year via Google Play Billing (payment card on your Google Play account) · Paid Ad Statuses: ${smallPrice} single, ${largePrice} two-ad pack, or ${unlimitedPrice} for 2 months Unlimited.
           </p>
         </div>
         <div className="inline-flex gap-1 p-1 bg-[#cdeaff]/80 dark:bg-slate-800 border border-[#7dd3fc]/70 rounded-xl self-start">
@@ -4814,10 +4837,10 @@ function BillingAndUserModeSection({
           <div>
             <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
               <Briefcase className="w-4 h-4 text-[#0284c7]" />
-              <span>Dual User Mode · Google Play Store Billing ONLY ({billingLibVersion}+)</span>
+              <span>Dual User Mode · Google Play Billing Card Checkout ({billingLibVersion}+)</span>
             </h2>
             <p className="text-xs text-slate-600 mt-0.5">
-              Zero upfront fees on download, login, or entering Business Mode. Pay-per-ad ($5/$10) or choose $100/year Unlimited Ads &amp; Videos via Google Play Store Billing ONLY.
+              Paid Ad Status packages (${smallPrice} single / ${largePrice} 2-ad pack / ${unlimitedPrice} for 2 months Unlimited) bill via your Google Play account card both within and after the 1-year period.
             </p>
           </div>
           <button
@@ -4825,7 +4848,7 @@ function BillingAndUserModeSection({
             onClick={() => setActiveScreen('status_updates')}
             className="px-4 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold self-start sm:self-center"
           >
-            Open Sponsored Business Studio
+            Open Paid Ad Status Studio
           </button>
         </div>
 
@@ -4849,7 +4872,7 @@ function BillingAndUserModeSection({
               </span>
             </div>
             <p className="text-xs text-slate-600 mt-1">
-              Chat, Calls, Offline Compass, SOS &amp; 130+ Language Translation · {trialDays}-day (3-month) free trial, then ${annualPrice}/year ({GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku}).
+              Chat, Calls, Offline Compass, SOS &amp; 130+ Language Translation · 1-year ({trialDays}-day) free usage, then ${annualPrice}/year via Google Play Billing ({GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku}).
             </p>
           </button>
 
@@ -4872,92 +4895,61 @@ function BillingAndUserModeSection({
               </span>
             </div>
             <p className="text-xs text-slate-600 mt-1">
-              $0 profile setup · Pay ${smallPrice} (Small Ad), ${largePrice} (Large Ad), or ${unlimitedPrice}/year Unlimited Ads &amp; Videos ({GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku}).
+              ${smallPrice} Single Ad Status (up to 30s), ${largePrice} Two-Ad Pack (or 31–60s video), or ${unlimitedPrice} for 2 Months ({unlimitedDays} days) Unlimited Ad Statuses.
             </p>
           </button>
         </div>
 
-        {/* $100/Year Unlimited Ads & Videos Card */}
+        {/* $100 for 2 Months Unlimited Ad Statuses Card */}
         <div className="p-4 rounded-2xl bg-[#eef8ff]/90 border border-[#7dd3fc] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-0.5 text-xs">
             <p className="font-bold text-slate-900">
-              Unlimited Business Ads &amp; Videos Pass ({GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku})
+              Unlimited Paid Ad Statuses Pass — 2 Months ({GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku})
             </p>
             <p className="text-slate-600">
-              {vipAllFree
-                ? 'VIP Founder Free Access Active — $0.00 Free Unlimited Ads & Video Statuses.'
-                : unlimitedPass?.active
-                ? `Active via Google Play Billing until ${unlimitedPass.expiresAt ? new Date(unlimitedPass.expiresAt).toLocaleDateString() : '12 months'}. All Ads & Video Statuses publish at $0.00.`
-                : `Publish unlimited ads & videos across any target country or All Country for 1 full year ($${unlimitedPrice}.00 USD via Google Play Store Billing ONLY).`}
-            </p>
-          </div>
-          {!vipAllFree && (
-            <button
-              type="button"
-              disabled={unlimitedBusy || unlimitedPass?.active || !userUid}
-              onClick={async () => {
-                if (!userUid) return;
-                setUnlimitedBusy(true);
-                setBillingError(null);
-                try {
-                  const res = await activateAdvertiserUnlimitedPass({
-                    uid: userUid,
-                    sellerPhone: userPhone,
-                    playBillingPurchaseToken: `gpb_unlim_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                  });
-                  setUnlimitedPass(res);
-                } catch (err) {
-                  setBillingError(
-                    err instanceof Error ? err.message : 'Unable to activate $100/year Unlimited Pass.'
-                  );
-                } finally {
-                  setUnlimitedBusy(false);
-                }
-              }}
-              className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap"
-            >
               {unlimitedPass?.active
-                ? 'Unlimited Pass Active ✓'
-                : unlimitedBusy
-                ? 'Activating...'
-                : `Activate $${unlimitedPrice}/yr Unlimited (Play Billing)`}
-            </button>
-          )}
+                ? `Active via Google Play Billing until ${unlimitedPass.expiresAt ? new Date(unlimitedPass.expiresAt).toLocaleDateString() : '60 days'}. Publish unlimited ad statuses across any country or district.`
+                : `Publish unlimited Photo & Video Ad Statuses across Public, All Country, Selected Countries, or Sri Lanka Districts for 2 months (${unlimitedDays} days) at $${unlimitedPrice}.00 USD via your Google Play account card.`}
+            </p>
+            {typeof unlimitedPass?.adCreditsRemaining === 'number' && unlimitedPass.adCreditsRemaining > 0 && (
+              <p className="text-[11px] font-semibold text-[#0284c7]">
+                Prepaid Ad Status Credits Remaining: {unlimitedPass.adCreditsRemaining} unit(s)
+              </p>
+            )}
+          </div>
+          <button
+            type="button"
+            disabled={unlimitedBusy || unlimitedPass?.active || !userUid}
+            onClick={() => {
+              if (!userUid) return;
+              setBillingError(null);
+              setPendingPlayProduct({
+                ...PLAY_BILLING_PRODUCTS.ad_unlimited_2m_100usd,
+                priceUsd: unlimitedPrice,
+                durationDays: unlimitedDays,
+              });
+            }}
+            className="px-4 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-bold whitespace-nowrap"
+          >
+            {unlimitedPass?.active
+              ? '2-Month Unlimited Active ✓'
+              : unlimitedBusy
+              ? 'Activating...'
+              : `Pay $${unlimitedPrice} / 2 Months Unlimited (Play Billing)`}
+          </button>
         </div>
       </div>
-
-      {vipAllFree && (
-        <div className="p-5 rounded-3xl bg-gradient-to-r from-[#1d4ed8] via-[#2563eb] to-[#0284c7] text-white shadow-[0_8px_24px_rgba(37,99,235,0.28)] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-          <div className="space-y-1">
-            <p className="text-xs font-bold uppercase tracking-wider text-sky-100">
-              VIP Founder Free Access · Subscription, Business Ads &amp; Video Statuses
-            </p>
-            <h2 className="text-xl font-bold">Lifetime 100% Free Access Verified</h2>
-            <p className="text-xs text-sky-50">{entitlement.summaryText}</p>
-          </div>
-          <span className="px-4 py-2 rounded-2xl bg-white/15 border border-white/30 text-sm font-bold whitespace-nowrap self-start sm:self-center">
-            $0.00 · Lifetime Free
-          </span>
-        </div>
-      )}
 
       <div className="grid lg:grid-cols-12 gap-6">
         <div className="lg:col-span-5 bg-[#e3f3ff]/78 dark:bg-slate-900 backdrop-blur-2xl border border-[#7dd3fc]/75 dark:border-slate-800 rounded-3xl p-6 space-y-5 shadow-[0_8px_28px_rgba(2,132,199,0.12)]">
           <div>
             <p className="text-xs font-semibold text-blue-700 dark:text-blue-400">
-              Google Play Store Billing ONLY · Library {billingLibVersion}+ · SKU {GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku}
+              Google Play Billing · Library {billingLibVersion}+ · SKU {GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku}
             </p>
-            <h2 className="mt-1 text-xl font-bold">PK CHAT Global Pass</h2>
+            <h2 className="mt-1 text-xl font-bold">PK CHAT Annual Subscription</h2>
             <p className="mt-2 text-3xl font-bold tabular-nums">
-              {vipAllFree ? (
-                <>
-                  $0.00 <span className="text-sm font-normal text-[#0284c7] dark:text-[#38bdf8]">/ lifetime (VIP Founder)</span>
-                </>
-              ) : (
-                <>
-                  ${annualPrice.toFixed(2)} <span className="text-sm font-normal text-slate-500">/ year (12 months)</span>
-                </>
-              )}
+              ${annualPrice.toFixed(2)}{' '}
+              <span className="text-sm font-normal text-slate-500">/ year (after 1st year free)</span>
             </p>
             <p className="mt-1 text-xs text-[#0284c7] dark:text-[#38bdf8] font-medium">
               {entitlement.summaryText}
@@ -4966,14 +4958,14 @@ function BillingAndUserModeSection({
 
           <div>
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400 mb-1.5">
-              Billing Provider (Google Play Store Billing ONLY)
+              Billing Provider (Card Linked to Your Google Play Account)
             </label>
             <select
               value={billingProvider}
               onChange={(e) => setBillingProvider(e.target.value as 'google_play_test')}
               className="w-full px-3.5 py-2.5 rounded-xl bg-[#eef8ff]/85 dark:bg-slate-950 border border-[#7dd3fc]/70 dark:border-slate-800 text-xs"
             >
-              <option value="google_play_test">Google Play Store Billing ONLY (Library 8.0.0+)</option>
+              <option value="google_play_test">Google Play Billing (Saved Card on Google Play Account)</option>
             </select>
           </div>
 
@@ -4983,87 +4975,57 @@ function BillingAndUserModeSection({
                 {billingError}
               </p>
             )}
-            {entitlement.isVipFounder ? (
-              <button
-                disabled={billingBusy}
-                onClick={async () => {
-                  setBillingError(null);
-                  setBillingBusy(true);
-                  try {
-                    await performSubscriptionAction('verify_vip_founder', billingProvider);
-                  } catch (err) {
-                    setBillingError(
-                      err instanceof Error ? err.message : 'Unable to sync VIP Founder pass.'
-                    );
-                  } finally {
-                    setBillingBusy(false);
-                  }
-                }}
-                className="w-full py-3 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold"
-              >
-                Sync VIP Founder Lifetime Free Pass
-              </button>
-            ) : (
-              <>
-                <button
-                  disabled={billingBusy}
-                  onClick={async () => {
-                    setBillingError(null);
-                    setBillingBusy(true);
-                    try {
-                      await performSubscriptionAction('start_trial', billingProvider);
-                    } catch (err) {
-                      setBillingError(
-                        err instanceof Error ? err.message : 'Unable to start free trial.'
-                      );
-                    } finally {
-                      setBillingBusy(false);
-                    }
-                  }}
-                  className="w-full py-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-sm font-semibold"
-                >
-                  Start / Refresh {trialDays}-Day Free Trial
-                </button>
-                <button
-                  disabled={billingBusy}
-                  onClick={async () => {
-                    setBillingError(null);
-                    setBillingBusy(true);
-                    try {
-                      await performSubscriptionAction('subscribe_annual', billingProvider);
-                    } catch (err) {
-                      setBillingError(
-                        err instanceof Error ? err.message : 'Unable to activate subscription.'
-                      );
-                    } finally {
-                      setBillingBusy(false);
-                    }
-                  }}
-                  className="w-full py-3 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold"
-                >
-                  Activate ${annualPrice}/year via Google Play Billing
-                </button>
-                <button
-                  disabled={billingBusy}
-                  onClick={async () => {
-                    setBillingError(null);
-                    setBillingBusy(true);
-                    try {
-                      await performSubscriptionAction('cancel', billingProvider);
-                    } catch (err) {
-                      setBillingError(
-                        err instanceof Error ? err.message : 'Unable to cancel auto-renewal.'
-                      );
-                    } finally {
-                      setBillingBusy(false);
-                    }
-                  }}
-                  className="w-full py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 disabled:opacity-60 text-xs font-semibold"
-                >
-                  Cancel Auto-Renewal
-                </button>
-              </>
-            )}
+            <button
+              disabled={billingBusy}
+              onClick={async () => {
+                setBillingError(null);
+                setBillingBusy(true);
+                try {
+                  await performSubscriptionAction('start_trial', billingProvider);
+                } catch (err) {
+                  setBillingError(
+                    err instanceof Error ? err.message : 'Unable to start 1-year free usage window.'
+                  );
+                } finally {
+                  setBillingBusy(false);
+                }
+              }}
+              className="w-full py-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-sm font-semibold"
+            >
+              Start / Sync 1-Year ({trialDays}-Day) Free Usage
+            </button>
+            <button
+              disabled={billingBusy}
+              onClick={() => {
+                setBillingError(null);
+                setPendingPlayProduct({
+                  ...PLAY_BILLING_PRODUCTS.app_annual_5usd,
+                  priceUsd: annualPrice,
+                });
+              }}
+              className="w-full py-3 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-sm font-semibold"
+            >
+              Pay ${annualPrice}/year via Google Play Card Checkout
+            </button>
+            <button
+              disabled={billingBusy}
+              onClick={async () => {
+                setBillingError(null);
+                setBillingBusy(true);
+                try {
+                  await performSubscriptionAction('cancel', billingProvider);
+                } catch (err) {
+                  setBillingError(
+                    err instanceof Error ? err.message : 'Unable to cancel auto-renewal.'
+                  );
+                } finally {
+                  setBillingBusy(false);
+                }
+              }}
+              className="w-full py-2.5 rounded-xl border border-slate-300 dark:border-slate-700 disabled:opacity-60 text-xs font-semibold"
+            >
+              Cancel Auto-Renewal
+            </button>
           </div>
         </div>
 
@@ -5072,20 +5034,61 @@ function BillingAndUserModeSection({
             <div>
               <p className="text-xs text-slate-500">Current Subscription Status</p>
               <p className="text-lg font-bold capitalize">
-                {entitlement.isVipFounder
-                  ? 'VIP Founder · Lifetime 100% Free'
-                  : `${subscription?.status || 'trialing'} · ${subscription?.plan === 'pro_monthly' ? `$${annualPrice}/year` : `${trialDays}-day free trial`}`}
+                {subscription?.plan === 'pro_monthly' && subscription?.status === 'active'
+                  ? `Active · $${annualPrice}/year (Google Play Billing)`
+                  : `1-Year Free Usage · Then $${annualPrice}/year`}
               </p>
             </div>
             <div className="text-right text-xs text-slate-500">
-              <p>
-                {entitlement.isVipFounder
-                  ? 'Fee: $0.00 Forever'
-                  : `Auto-Renew: ${subscription?.autoRenew ? 'Enabled' : 'Cancelled'}`}
-              </p>
+              <p>Auto-Renew: {subscription?.autoRenew ? 'Enabled' : 'Cancelled'}</p>
               <p>{entitlement.badgeLabel}</p>
             </div>
           </div>
+
+          <GooglePlayBillingCheckoutModal
+            product={pendingPlayProduct}
+            accountLabel={userPhone || undefined}
+            onClose={() => setPendingPlayProduct(null)}
+            onSuccess={async (receipt) => {
+              setPendingPlayProduct(null);
+              setBillingError(null);
+              if (receipt.productId === 'ad_unlimited_2m_100usd') {
+                if (!userUid) return;
+                setUnlimitedBusy(true);
+                try {
+                  const res = await activateAdvertiserUnlimitedPass({
+                    uid: userUid,
+                    sellerPhone: userPhone,
+                    playBillingPurchaseToken: receipt.purchaseToken,
+                  });
+                  setUnlimitedPass(res);
+                } catch (err) {
+                  setBillingError(
+                    err instanceof Error
+                      ? err.message
+                      : 'Unable to activate $100 (2 Months) Unlimited Ad Status pass.'
+                  );
+                } finally {
+                  setUnlimitedBusy(false);
+                }
+                return;
+              }
+              setBillingBusy(true);
+              try {
+                await performSubscriptionAction(
+                  'subscribe_annual',
+                  billingProvider,
+                  receipt.purchaseToken
+                );
+              } catch (err) {
+                setBillingError(
+                  err instanceof Error ? err.message : 'Unable to activate $5/year subscription.'
+                );
+              } finally {
+                setBillingBusy(false);
+              }
+            }}
+          />
 
           <div>
             <h3 className="text-sm font-bold mb-3">Payment History</h3>

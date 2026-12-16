@@ -14,12 +14,20 @@ import { StatusPrivacyMode, StatusUpdate } from '../types/pkchat';
 
 export const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
 const SAFE_INLINE_MEDIA_CHARS = 250000;
-const LOCAL_STATUSES_STORAGE_KEY = 'pkchat_local_statuses_v1';
+const LOCAL_STATUSES_STORAGE_KEY_PREFIX = 'pkchat_local_statuses_v1';
 
-export function loadLocalStatuses(): StatusUpdate[] {
+function getScopedStatusesKey(ownerUid?: string | null): string {
+  const clean = String(ownerUid || '').trim();
+  if (!clean || clean === 'pkchat_local_user') return '';
+  return `${LOCAL_STATUSES_STORAGE_KEY_PREFIX}:${clean.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64)}`;
+}
+
+export function loadLocalStatuses(ownerUid?: string | null): StatusUpdate[] {
   if (typeof window === 'undefined' || !window.localStorage) return [];
+  const scopedKey = getScopedStatusesKey(ownerUid);
+  if (!scopedKey) return [];
   try {
-    const raw = window.localStorage.getItem(LOCAL_STATUSES_STORAGE_KEY);
+    const raw = window.localStorage.getItem(scopedKey);
     if (!raw) return [];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [];
@@ -32,28 +40,43 @@ export function loadLocalStatuses(): StatusUpdate[] {
   }
 }
 
-export function saveLocalStatuses(statuses: StatusUpdate[]): void {
+export function saveLocalStatuses(statuses: StatusUpdate[], ownerUid?: string | null): void {
   if (typeof window === 'undefined' || !window.localStorage) return;
+  const scopedKey = getScopedStatusesKey(ownerUid);
+  if (!scopedKey) return;
   try {
     const now = Date.now();
     const active = statuses
       .filter((s) => s && typeof s.statusId === 'string' && isStatusActive(s, now))
       .slice(-30);
     try {
-      window.localStorage.setItem(LOCAL_STATUSES_STORAGE_KEY, JSON.stringify(active));
+      window.localStorage.setItem(scopedKey, JSON.stringify(active));
     } catch {
-      // Quota fallback: keep latest 10 statuses without oversized inline data URLs
+      // Quota fallback: keep latest 10 statuses while retaining compact thumbnails and stripping oversized inline videos
       const compact = active.slice(-10).map((s) => ({
         ...s,
         mediaUrl:
           s.mediaUrl && s.mediaUrl.startsWith('data:') && s.mediaUrl.length > 48_000
             ? undefined
             : s.mediaUrl,
+        thumbnailUrl:
+          s.thumbnailUrl && s.thumbnailUrl.startsWith('data:') && s.thumbnailUrl.length > 48_000
+            ? undefined
+            : s.thumbnailUrl,
       }));
-      window.localStorage.setItem(LOCAL_STATUSES_STORAGE_KEY, JSON.stringify(compact));
+      window.localStorage.setItem(scopedKey, JSON.stringify(compact));
     }
   } catch {
     // Ignore storage quota errors cleanly
+  }
+}
+
+export function clearLegacyLocalStatuses(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(LOCAL_STATUSES_STORAGE_KEY_PREFIX);
+  } catch {
+    // Non-fatal
   }
 }
 
@@ -324,6 +347,154 @@ export async function compressStatusImageFile(file: File): Promise<{
   throw new Error('Could not compress image under 250 KB.');
 }
 
+export async function extractVideoThumbnailDataUrl(
+  source: File | Blob | string,
+  options?: { timeoutMs?: number }
+): Promise<{ thumbnailDataUrl: string; durationSec: number | null }> {
+  if (typeof document === 'undefined' || typeof window === 'undefined') {
+    return { thumbnailDataUrl: '', durationSec: null };
+  }
+  const timeoutMs = options?.timeoutMs ?? 4500;
+  let objectUrl = '';
+  let targetUrl = '';
+  const isBlobSource = typeof source !== 'string';
+
+  if (isBlobSource) {
+    if (!source || source.size === 0) {
+      return { thumbnailDataUrl: '', durationSec: null };
+    }
+    objectUrl = URL.createObjectURL(source);
+    targetUrl = objectUrl;
+  } else {
+    targetUrl = String(source || '').trim();
+    if (!targetUrl) {
+      return { thumbnailDataUrl: '', durationSec: null };
+    }
+  }
+
+  return await new Promise<{ thumbnailDataUrl: string; durationSec: number | null }>((resolve) => {
+    const vid = document.createElement('video');
+    let settled = false;
+    let seekFallbackTimer: number | null = null;
+    let capturedDuration: number | null = null;
+
+    const cleanup = () => {
+      if (seekFallbackTimer !== null) {
+        window.clearTimeout(seekFallbackTimer);
+        seekFallbackTimer = null;
+      }
+      window.clearTimeout(overallTimer);
+      vid.onloadedmetadata = null;
+      vid.onloadeddata = null;
+      vid.onseeked = null;
+      vid.onerror = null;
+      try {
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+      } catch {
+        // ignore cleanup error
+      }
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+      }
+    };
+
+    const finish = (thumbnailDataUrl: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ thumbnailDataUrl, durationSec: capturedDuration });
+    };
+
+    const captureFrame = (): string => {
+      const vw = vid.videoWidth || 0;
+      const vh = vid.videoHeight || 0;
+      if (vw <= 0 || vh <= 0) return '';
+      for (const [maxDim, quality] of [
+        [240, 0.74],
+        [180, 0.62],
+        [140, 0.5],
+      ] as const) {
+        const scale = Math.min(1, maxDim / Math.max(vw, vh));
+        const width = Math.max(24, Math.round(vw * scale));
+        const height = Math.max(24, Math.round(vh * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return '';
+        ctx.fillStyle = '#0F172A';
+        ctx.fillRect(0, 0, width, height);
+        try {
+          ctx.drawImage(vid, 0, 0, width, height);
+          const encoded = canvas.toDataURL('image/jpeg', quality);
+          if (encoded.startsWith('data:image/jpeg') && encoded.length <= 42_000) {
+            return encoded;
+          }
+        } catch {
+          return '';
+        }
+      }
+      return '';
+    };
+
+    const overallTimer = window.setTimeout(() => {
+      const fallbackFrame = captureFrame();
+      finish(fallbackFrame);
+    }, timeoutMs);
+
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.preload = 'auto';
+    if (!isBlobSource && /^https?:\/\//i.test(targetUrl)) {
+      vid.crossOrigin = 'anonymous';
+    }
+
+    vid.onloadedmetadata = () => {
+      if (Number.isFinite(vid.duration) && vid.duration > 0) {
+        capturedDuration = Math.round(vid.duration);
+      }
+      if (Number.isFinite(vid.duration) && vid.duration > 0.25) {
+        const seekTarget = Math.min(0.45, Math.max(0.08, vid.duration * 0.1));
+        try {
+          vid.currentTime = seekTarget;
+          seekFallbackTimer = window.setTimeout(() => {
+            const frame = captureFrame();
+            if (frame) finish(frame);
+          }, 1200);
+        } catch {
+          // Wait for loadeddata
+        }
+      }
+    };
+
+    vid.onseeked = () => {
+      const frame = captureFrame();
+      if (frame) finish(frame);
+    };
+
+    vid.onloadeddata = () => {
+      // If duration wasn't seekable or seeked won't fire, capture current frame safely after a short beat
+      if (!Number.isFinite(vid.duration) || vid.duration <= 0.25) {
+        const frame = captureFrame();
+        if (frame) finish(frame);
+      } else if (seekFallbackTimer === null) {
+        seekFallbackTimer = window.setTimeout(() => {
+          const frame = captureFrame();
+          if (frame) finish(frame);
+        }, 900);
+      }
+    };
+
+    vid.onerror = () => {
+      finish('');
+    };
+
+    vid.src = targetUrl;
+  });
+}
+
 export interface MediaUploadProgressDetail {
   pct: number;
   loadedBytes: number;
@@ -331,7 +502,7 @@ export interface MediaUploadProgressDetail {
 }
 
 const CHUNKED_UPLOAD_SLICE_BYTES = 2 * 1024 * 1024;
-const MEDIA_REQUEST_TIMEOUT_MS = 30_000;
+const MEDIA_REQUEST_TIMEOUT_MS = 45_000;
 const SUPABASE_DIRECT_UPLOAD_MAX_BYTES = 50 * 1024 * 1024; // 50 MB direct Supabase Storage cap
 const CHAT_MEDIA_STORAGE_BUCKETS = [CHAT_MEDIA_BUCKET, 'statuses', VOICE_MESSAGES_BUCKET] as const;
 
@@ -481,6 +652,17 @@ async function uploadChunkedToServerRelay(params: {
   const baseHeaders: Record<string, string> = {
     'Content-Type': 'application/json',
   };
+  let bearerHeader: Record<string, string> = {};
+  try {
+    const { data: sessionData } = await getSupabaseClient().auth.getSession();
+    const accessToken = sessionData?.session?.access_token;
+    if (accessToken) {
+      baseHeaders.Authorization = `Bearer ${accessToken}`;
+      bearerHeader = { Authorization: `Bearer ${accessToken}` };
+    }
+  } catch {
+    // No active session token available
+  }
 
   onProgress?.(1);
   onProgressDetail?.({ pct: 1, loadedBytes: 0, totalBytes: blobOrFile.size });
@@ -609,6 +791,7 @@ async function uploadChunkedToServerRelay(params: {
     fetch(resolveApiUrl(`/api/media/upload/${encodeURIComponent(uploadId)}`), {
       method: 'DELETE',
       headers: {
+        ...bearerHeader,
         'x-upload-token': uploadToken,
       },
     }).catch(() => {});
@@ -621,19 +804,38 @@ export async function uploadStatusMedia(params: {
   mediaType: 'image' | 'video';
   fileOrBlob: File | Blob;
   mimeTypeOverride?: string;
+  thumbnailDataUrl?: string;
   onProgress?: (pct: number) => void;
+  onProgressDetail?: (detail: MediaUploadProgressDetail) => void;
+  onStageChange?: (stage: string) => void;
+  signal?: AbortSignal;
 }): Promise<{
   mediaUrl: string;
   mediaMimeType: string;
   storagePath: string;
   storedInStorage: boolean;
+  thumbnailUrl?: string;
 }> {
-  const { uid, mediaType, fileOrBlob, mimeTypeOverride, onProgress } = params;
+  const {
+    uid,
+    mediaType,
+    fileOrBlob,
+    mimeTypeOverride,
+    thumbnailDataUrl,
+    onProgress,
+    onProgressDetail,
+    onStageChange,
+    signal,
+  } = params;
   if (!uid) {
     throw new Error('User profile required to upload Status updates.');
   }
+  if (signal?.aborted) {
+    throw new Error('Upload canceled by user.');
+  }
 
   if (mediaType === 'image') {
+    onStageChange?.('Optimizing photo for fast delivery...');
     onProgress?.(10);
     const imageFile =
       fileOrBlob instanceof File
@@ -643,6 +845,7 @@ export async function uploadStatusMedia(params: {
           });
     const { dataUrl } = await compressStatusImageFile(imageFile);
 
+    onStageChange?.('Uploading Status photo...');
     onProgress?.(45);
     const { blob, mimeType } = dataUrlToBlob(dataUrl);
     const supabaseUploaded = await uploadStatusMediaToSupabaseStorage({
@@ -650,8 +853,10 @@ export async function uploadStatusMedia(params: {
       blob,
       mimeType,
       mediaType: 'image',
+      signal,
     });
     if (supabaseUploaded) {
+      onStageChange?.('Finalizing Status photo...');
       onProgress?.(100);
       return {
         mediaUrl: supabaseUploaded.publicUrl,
@@ -661,6 +866,7 @@ export async function uploadStatusMedia(params: {
       };
     }
 
+    onStageChange?.('Saving compressed Status photo...');
     onProgress?.(75);
     const localRes = await saveCompressedStatusImageToRtdb({
       uid,
@@ -694,25 +900,71 @@ export async function uploadStatusMedia(params: {
         : 'video/mp4';
   const ext = safeMime === 'video/webm' ? 'webm' : safeMime === 'video/quicktime' ? 'mov' : 'mp4';
 
-  onProgress?.(20);
+  let resolvedThumbnailUrl =
+    thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/') ? thumbnailDataUrl : '';
+  if (!resolvedThumbnailUrl) {
+    onStageChange?.('Generating video preview thumbnail...');
+    onProgress?.(8);
+    const extracted = await extractVideoThumbnailDataUrl(fileOrBlob, { timeoutMs: 3200 });
+    resolvedThumbnailUrl = extracted.thumbnailDataUrl;
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    if (fileOrBlob.size <= 185 * 1024) {
+      onStageChange?.('Offline — saving small video locally...');
+      onProgress?.(55);
+      const dataUrl = await readAsDataUrl(fileOrBlob);
+      if (dataUrl.length <= SAFE_INLINE_MEDIA_CHARS) {
+        const localRes = await saveCompressedStatusImageToRtdb({
+          uid,
+          dataUrl,
+          mimeType: safeMime,
+          expiresAtMs: Date.now() + STATUS_TTL_MS,
+        });
+        onProgress?.(100);
+        return {
+          mediaUrl: dataUrl,
+          mediaMimeType: safeMime,
+          storagePath: localRes.rtdbPath,
+          storedInStorage: false,
+          ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
+        };
+      }
+    }
+    throw new Error('You appear to be offline. Reconnect to upload your Status video.');
+  }
+
+  onStageChange?.('Uploading Status video...');
+  onProgress?.(15);
+  onProgressDetail?.({
+    pct: 15,
+    loadedBytes: Math.round(fileOrBlob.size * 0.15),
+    totalBytes: fileOrBlob.size,
+  });
+
   const supabaseVideo = await uploadStatusMediaToSupabaseStorage({
     uid,
     blob: fileOrBlob,
     mimeType: safeMime,
     mediaType: 'video',
+    signal,
   });
   if (supabaseVideo) {
+    onStageChange?.('Finalizing Status video...');
     onProgress?.(100);
+    onProgressDetail?.({ pct: 100, loadedBytes: fileOrBlob.size, totalBytes: fileOrBlob.size });
     return {
       mediaUrl: supabaseVideo.publicUrl,
       mediaMimeType: safeMime,
       storagePath: supabaseVideo.storagePath,
       storedInStorage: true,
+      ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
     };
   }
 
   if (fileOrBlob.size <= 185 * 1024) {
-    onProgress?.(45);
+    onStageChange?.('Saving compact Status video...');
+    onProgress?.(55);
     const dataUrl = await readAsDataUrl(fileOrBlob);
     if (dataUrl.length <= SAFE_INLINE_MEDIA_CHARS) {
       const localRes = await saveCompressedStatusImageToRtdb({
@@ -722,29 +974,51 @@ export async function uploadStatusMedia(params: {
         expiresAtMs: Date.now() + STATUS_TTL_MS,
       });
       onProgress?.(100);
+      onProgressDetail?.({ pct: 100, loadedBytes: fileOrBlob.size, totalBytes: fileOrBlob.size });
       return {
         mediaUrl: dataUrl,
         mediaMimeType: safeMime,
         storagePath: localRes.rtdbPath,
         storedInStorage: false,
+        ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
       };
     }
   }
 
-  const relay = await uploadChunkedToServerRelay({
-    uid,
-    kind: 'vid',
-    blobOrFile: fileOrBlob,
-    fileName: `status_${Date.now()}.${ext}`,
-    mimeType: safeMime,
-    onProgress,
-  });
-  return {
-    mediaUrl: relay.url,
-    mediaMimeType: relay.mimeType,
-    storagePath: '',
-    storedInStorage: false,
-  };
+  onStageChange?.('Slow or restricted cloud link — uploading video in chunks...');
+  try {
+    const relay = await uploadChunkedToServerRelay({
+      uid,
+      kind: 'vid',
+      blobOrFile: fileOrBlob,
+      fileName: `status_${Date.now()}.${ext}`,
+      mimeType: safeMime,
+      onProgress,
+      onProgressDetail,
+      signal,
+    });
+    onStageChange?.('Finalizing Status video...');
+    return {
+      mediaUrl: relay.url,
+      mediaMimeType: relay.mimeType,
+      storagePath: '',
+      storedInStorage: false,
+      ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
+    };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : '';
+    if (/canceled|cancelled/i.test(rawMsg)) {
+      throw err instanceof Error ? err : new Error('Video upload canceled.');
+    }
+    if (/timed out|timeout|network|failed to fetch|offline/i.test(rawMsg)) {
+      throw new Error(
+        'Video upload failed or timed out on a slow connection. Check your internet signal or try a shorter/smaller MP4 video.'
+      );
+    }
+    throw new Error(
+      rawMsg || 'Unable to upload Status video right now. Please try an MP4 or WebM video under 100 MB.'
+    );
+  }
 }
 
 export async function deleteStatusMediaFromStorage(storagePath?: string): Promise<void> {

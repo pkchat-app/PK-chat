@@ -1,6 +1,6 @@
 import React, { useId } from 'react';
 
-export interface PkzBlueGlassHeartProps {
+export interface PkChatBlueGlassHeartProps {
   className?: string;
   size?: number;
   filled?: boolean;
@@ -9,22 +9,22 @@ export interface PkzBlueGlassHeartProps {
 }
 
 /**
- * PK Chat Signature Glossy Cyan-Blue 3D Glass Heart.
+ * PK CHAT Signature Glossy Cyan-Blue 3D Glass Heart.
  * Strictly cyan-to-sapphire translucent crystal finish — never green, never plain red.
  */
-export const PkzBlueGlassHeart: React.FC<PkzBlueGlassHeartProps> = ({
+export const PkChatBlueGlassHeart: React.FC<PkChatBlueGlassHeartProps> = ({
   className = '',
   size = 24,
   filled = true,
-  label = 'PKZ glossy cyan-blue 3D glass heart',
+  label = 'PK CHAT glossy cyan-blue 3D glass heart',
   glow = true,
 }) => {
   const uid = useId().replace(/:/g, '');
-  const bodyGradId = `pkzGlassBody_${uid}`;
-  const innerGlowId = `pkzGlassInner_${uid}`;
-  const specGradId = `pkzGlassSpec_${uid}`;
-  const rimGradId = `pkzGlassRim_${uid}`;
-  const causticId = `pkzGlassCaustic_${uid}`;
+  const bodyGradId = `pkGlassBody_${uid}`;
+  const innerGlowId = `pkGlassInner_${uid}`;
+  const specGradId = `pkGlassSpec_${uid}`;
+  const rimGradId = `pkGlassRim_${uid}`;
+  const causticId = `pkGlassCaustic_${uid}`;
 
   return (
     <svg
@@ -133,7 +133,7 @@ export interface HeartShowerParticle {
   rotateDeg: number;
 }
 
-export function createBlueGlassHeartShower(count = 20, seedPrefix = 'pkz'): HeartShowerParticle[] {
+export function createBlueGlassHeartShower(count = 20, seedPrefix = 'pkchat'): HeartShowerParticle[] {
   return Array.from({ length: count }, (_, idx) => {
     const lane = ((idx + 0.5) / count) * 88 + 6;
     const jitter = ((idx * 37) % 11) - 5;
@@ -152,7 +152,7 @@ export function createBlueGlassHeartShower(count = 20, seedPrefix = 'pkz'): Hear
 /**
  * Reusable top-to-bottom falling glossy cyan-blue 3D glass heart shower overlay.
  */
-export const PkzHeartShowerOverlay: React.FC<{
+export const PkChatHeartShowerOverlay: React.FC<{
   particles: HeartShowerParticle[];
   className?: string;
 }> = ({ particles, className = '' }) => {
@@ -171,13 +171,13 @@ export const PkzHeartShowerOverlay: React.FC<{
               top: '-48px',
               animationDelay: `${item.delayMs}ms`,
               animationDuration: `${item.durationMs}ms`,
-              ['--pkz-drift' as string]: `${item.driftPx}px`,
-              ['--pkz-rot' as string]: `${item.rotateDeg}deg`,
+              ['--pk-heart-drift' as string]: `${item.driftPx}px`,
+              ['--pk-heart-rot' as string]: `${item.rotateDeg}deg`,
             } as React.CSSProperties
           }
-          className="absolute animate-pkz-heart-fall-top-bottom will-change-transform"
+          className="absolute animate-pk-heart-fall-top-bottom will-change-transform"
         >
-          <PkzBlueGlassHeart size={item.sizePx} filled glow />
+          <PkChatBlueGlassHeart size={item.sizePx} filled glow />
         </span>
       ))}
     </div>

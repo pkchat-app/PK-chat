@@ -493,7 +493,17 @@ export function buildOfficialInboxGreetings(params: {
   now?: Date;
 }): OfficialGreetingMessage[] {
   const now = params.now || new Date();
-  const cleanUserName = (params.fullName || '').trim();
+  const rawUserName = (params.fullName || '').trim();
+  const cleanUserName =
+    !rawUserName ||
+    /^friend$/i.test(rawUserName) ||
+    /^jeradkaran\d*$/i.test(rawUserName) ||
+    /^jeradprasanth\d*$/i.test(rawUserName) ||
+    /^pk\s*(?:chat\s*)?(user|member)$/i.test(rawUserName) ||
+    rawUserName.includes('@') ||
+    /^\+?[\d\s().-]{6,}$/.test(rawUserName)
+      ? ''
+      : rawUserName;
   const familyGreeting = cleanUserName ? `Dear ${cleanUserName} and family` : 'Dear friend and family';
 
   // Prefer GPS-detected country when location permission is granted; safely fall back to profile region

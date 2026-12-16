@@ -159,21 +159,15 @@ export function drawPkBrandLogoOnCanvas(
     drawPkUnityEmblemOnCanvas(ctx, centerX, centerY, badgeDiameter);
     return;
   }
-  const r = badgeDiameter / 2;
+  const half = badgeDiameter / 2;
+  const cornerRadius = Math.max(4, Math.round(badgeDiameter * 0.16));
   ctx.save();
   ctx.beginPath();
-  ctx.arc(centerX, centerY, r, 0, Math.PI * 2);
-  ctx.fillStyle = '#FFFFFF';
+  ctx.roundRect(centerX - half, centerY - half, badgeDiameter, badgeDiameter, cornerRadius);
+  ctx.fillStyle = '#000000';
   ctx.fill();
-  ctx.lineWidth = Math.max(2, badgeDiameter * 0.05);
-  ctx.strokeStyle = '#0284C7';
-  ctx.stroke();
-
-  const innerR = r * 0.88;
-  ctx.beginPath();
-  ctx.arc(centerX, centerY, innerR, 0, Math.PI * 2);
   ctx.clip();
-  ctx.drawImage(logoImg, centerX - innerR, centerY - innerR, innerR * 2, innerR * 2);
+  ctx.drawImage(logoImg, centerX - half, centerY - half, badgeDiameter, badgeDiameter);
   ctx.restore();
 }
 
@@ -253,14 +247,14 @@ export function PkQrCodeGraphic({ value, size = 236, onCanvasReady }: PkQrCodeGr
       >
         {!logoImgFailed ? (
           <div
-            className="rounded-full bg-white p-0.5 border-2 border-[#0284C7] shadow-md overflow-hidden"
+            className="rounded-lg aspect-square bg-black shadow-md overflow-hidden"
             style={{ width: emblemSize, height: emblemSize }}
           >
             <img
               src={BRAND_LOGO_URL}
               alt="PK Chat Emblem"
               onError={() => setLogoImgFailed(true)}
-              className="w-full h-full rounded-full object-cover"
+              className="w-full h-full object-contain"
               referrerPolicy="no-referrer"
             />
           </div>

@@ -270,7 +270,7 @@ async function main() {
 
   await runCase('phoneAuth: normalizePhoneToE164 & detectInitialCountryCodeFromLocale handle global regions', () => {
     assert.equal(normalizePhoneToE164('077 123 4567', '+94'), '+94771234567');
-    assert.equal(normalizePhoneToE164('+94 71 786 0693', '+94'), '+94717860693');
+    assert.equal(normalizePhoneToE164('+94 77 000 1234', '+94'), '+94770001234');
     assert.equal(normalizePhoneToE164('94771234567', '+94'), '+94771234567');
     assert.equal(detectInitialCountryCodeFromLocale('en-GB'), 'GB');
     assert.equal(detectInitialCountryCodeFromLocale('ta-IN'), 'IN');
@@ -527,33 +527,18 @@ async function main() {
     assert.ok(res.status === 401 || res.status === 403, `Expected 401/403, got ${res.status}`);
   });
 
-  await runCase('subscriptionBilling: all 4 VIP numbers get lifetime free bypass & standard users get 90-day (3-month) trial', async () => {
-    assert.deepEqual([...VIP_FOUNDER_FREE_ACCESS_NUMBERS], [
-      '+94717860693',
-      '+94760852503',
-      '+94712197111',
-      '+94753440226',
-    ]);
-    assert.equal(STANDARD_FREE_TRIAL_DAYS, 90);
+  await runCase('subscriptionBilling: zero hardcoded VIP numbers & standard users get 1-year (365-day) free usage then $5/year', async () => {
+    assert.deepEqual([...VIP_FOUNDER_FREE_ACCESS_NUMBERS], []);
+    assert.equal(STANDARD_FREE_TRIAL_DAYS, 365);
     assert.equal(STANDARD_ANNUAL_RENEWAL_DAYS, 365);
     assert.equal(UNLIMITED_ADS_ANNUAL_PRICE_USD, 100);
-    for (const num of VIP_FOUNDER_FREE_ACCESS_NUMBERS) {
-      const local0 = `0${num.slice(3)}`;
-      assert.equal(isVipFounderFreeNumber(num), true);
-      assert.equal(isVipFounderFreeNumber(local0), true);
-      assert.equal(isVipFounderFreeNumber(`00${num.slice(1)}`), true);
-      assert.equal(hasFreeVipStatusAndAdAccess(num), true);
-      assert.equal(hasFreeVipStatusAndAdAccess(local0), true);
-      assert.equal(verifyUserSubscriptionBilling(num, 3650), true);
-      assert.equal(verifyUserSubscriptionBilling(local0, 3650), true);
-    }
     assert.equal(isVipFounderFreeNumber('+94770001111'), false);
     assert.equal(hasFreeVipStatusAndAdAccess('0770001111'), false);
-    assert.equal(verifyUserSubscriptionBilling('0770001111', 90), true);
-    assert.equal(verifyUserSubscriptionBilling('0770001111', 91), false);
+    assert.equal(verifyUserSubscriptionBilling('0770001111', 365), true);
+    assert.equal(verifyUserSubscriptionBilling('0770001111', 366), false);
   });
 
-  await runCase('HTTP POST /api/subscriptions/validate activates 90-day trial & bypasses billing for all 4 VIP numbers', async () => {
+  await runCase('HTTP POST /api/subscriptions/validate activates 1-year free window with zero VIP bypasses', async () => {
     const res = await fetch(`${baseUrl}/api/subscriptions/validate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -571,32 +556,7 @@ async function main() {
     assert.equal(json.plan, 'trial');
     assert.equal(json.status, 'trialing');
     assert.equal(json.vipFounderBypass, false);
-    assert.ok(json.description?.includes('90-Day'));
-
-    for (const vipPhone of ['+94717860693', '+94760852503', '+94712197111', '+94753440226']) {
-      const vipRes = await fetch(`${baseUrl}/api/subscriptions/validate`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          action: 'verify_vip_founder',
-          provider: 'google_play_test',
-          phoneNumber: vipPhone,
-        }),
-      });
-      assert.equal(vipRes.status, 200);
-      const vipJson = (await vipRes.json()) as {
-        valid?: boolean;
-        vipFounderBypass?: boolean;
-        plan?: string;
-        status?: string;
-        monthlyPriceUsd?: number;
-      };
-      assert.equal(vipJson.valid, true);
-      assert.equal(vipJson.vipFounderBypass, true);
-      assert.equal(vipJson.plan, 'free');
-      assert.equal(vipJson.status, 'active');
-      assert.equal(vipJson.monthlyPriceUsd, 0);
-    }
+    assert.ok(json.description?.includes('1-Year'));
 
     const nonVipRes = await fetch(`${baseUrl}/api/subscriptions/validate`, {
       method: 'POST',
@@ -820,13 +780,10 @@ async function main() {
       'pk_personal_sos_contacts',
       JSON.stringify([
         { name: 'Family', number: '0785554321' },
-        { name: 'Founder Seed', number: '+94717860693' },
         { name: 'Helpline', number: '119' },
       ])
     );
 
-    assert.equal(isPreseededNonUserSosNumber('0717860693'), true);
-    assert.equal(isPreseededNonUserSosNumber('0717868693'), true);
     assert.equal(isPreseededNonUserSosNumber('119'), true);
     assert.equal(isPreseededNonUserSosNumber('0785554321'), false);
 
@@ -840,7 +797,6 @@ async function main() {
     assert.equal(localStorage.getItem('selected_country'), null);
     const remainingPersonal = localStorage.getItem('pk_personal_sos_contacts') || '';
     assert.ok(remainingPersonal.includes('0785554321'));
-    assert.equal(remainingPersonal.includes('0717860693'), false);
     assert.equal(remainingPersonal.includes('119'), false);
 
     const emptyResult = await autoDeleteCountryEmergencyData('');
@@ -950,8 +906,8 @@ async function main() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         uid,
-        fullName: 'Prashanth keransiya',
-        phoneNumber: '+94717860693',
+        fullName: 'Test User',
+        phoneNumber: '+94770001234',
         country: 'Sri Lanka',
         countryCode: 'LK',
         preferredLanguage: 'ta',
@@ -1709,7 +1665,7 @@ async function main() {
     removeOfflineOutboxItem('q_msg_1');
     assert.equal(getOfflineOutbox('user_outbox_1').length, 0);
 
-    assert.equal(buildTelDialUri('+94 75-344-0226'), 'tel:+94753440226');
+    assert.equal(buildTelDialUri('+94 77-000-5678'), 'tel:+94770005678');
     assert.equal(buildTelDialUri('12'), null);
 
     const guardedFiles = [
@@ -2076,13 +2032,13 @@ async function main() {
     assert.equal(lkCtx.source, 'timezone');
 
     const validLk = validatePhoneMatchesOperatingCountry({
-      rawPhone: '071 786 0693',
+      rawPhone: '077 000 1234',
       selectedCountryCode: 'LK',
       selectedDialCode: '+94',
       operatingContext: lkCtx,
     });
     assert.equal(validLk.valid, true);
-    assert.equal(validLk.e164, '+94717860693');
+    assert.equal(validLk.e164, '+94770001234');
 
     const mismatchUkInLk = validatePhoneMatchesOperatingCountry({
       rawPhone: '7700900123',
@@ -2229,13 +2185,10 @@ async function main() {
     assert.ok(settingsSrc.includes('Help (Help Center, App Stores & Contact Us)'));
     assert.equal(/Toggle Dark Mode|Enable Dark Mode/i.test(settingsSrc), false);
 
-    assert.equal(STANDARD_FREE_TRIAL_DAYS, 90);
-    assert.equal(STANDARD_ANNUAL_PRICE_USD, 10);
-    for (const num of ['+94717860693']) {
-      assert.equal(isVipFounderFreeNumber(num), true);
-      assert.equal(isVipFounderFreeNumber(num.replace('+', '')), true);
-      assert.equal(hasFreeVipStatusAndAdAccess(num), true);
-    }
+    assert.equal(STANDARD_FREE_TRIAL_DAYS, 365);
+    assert.equal(STANDARD_ANNUAL_PRICE_USD, 5);
+    assert.equal(isVipFounderFreeNumber('+94770001234'), false);
+    assert.equal(hasFreeVipStatusAndAdAccess('+94770001234'), false);
   });
 
   await runCase('PK Live Class Speaker/Grid View, Beauty Filter, Host Controls UI & /api/class/:roomId/host-action API', async () => {
@@ -2728,9 +2681,9 @@ async function main() {
     assert.ok(audioSrc.includes('playPrimaryDefaultNotificationFile'));
     assert.ok(incomingSrc.includes('pk_full_ringtone.mp3'));
 
-    // Zero names next to VIP numbers
+    // Zero hardcoded VIP phone numbers or names
     const vipSubBlock = billingSrc.slice(0, 750);
-    assert.ok(vipSubBlock.includes('+94717860693'));
+    assert.equal(vipSubBlock.includes('VIP_FOUNDER_FREE_ACCESS_NUMBERS = []'), true);
     assert.equal(/Prashanth|Wife|Nithya|Priya|Kamal/i.test(vipSubBlock), false);
 
     // Strictly Google Play Store Billing ONLY in billing UI & payout modal
@@ -2844,33 +2797,37 @@ async function main() {
     assert.equal(unlimPubJson.ad.pricePaidUsd, 0);
     assert.deepEqual(unlimPubJson.ad.targetCountries, ['All Country']);
 
-    // Publish second multi-country ad from designated VIP phone (0717860693) with $0 & no purchase token
-    const vipSellerUid = `e2e_vip_${Date.now()}`;
+    // Publish second multi-country ad via Google Play Billing checkout ($5 single ad status)
+    const stdSellerUid = `e2e_std_${Date.now()}`;
     await fetch(`${baseUrl}/api/ads/business-profile`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ownerUid: vipSellerUid,
+        ownerUid: stdSellerUid,
         businessName: 'Lanka Digital Academy',
         category: 'Education & Coaching',
         country: 'Sri Lanka',
+        privatePhone: '+94770001111',
+        privateEmail: 'academy@example.com',
       }),
     });
     await fetch(`${baseUrl}/api/ads/verify-selfie`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        ownerUid: vipSellerUid,
+        ownerUid: stdSellerUid,
         selfieDataUrl: `data:image/jpeg;base64,${sampleImgB64}`,
-        phoneNumber: '+94717860693',
+        phoneNumber: '+94770001111',
+        email: 'academy@example.com',
       }),
     });
     const vipPubRes = await fetch(`${baseUrl}/api/ads/publish`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        sellerUid: vipSellerUid,
-        sellerPhone: '0717860693',
+        sellerUid: stdSellerUid,
+        sellerPhone: '+94770001111',
+        sellerEmail: 'academy@example.com',
         businessName: 'Lanka Digital Academy',
         category: 'Education & Coaching',
         title: '130-Language Spoken Workshop',
@@ -2881,14 +2838,18 @@ async function main() {
         targetCountry: 'Sri Lanka',
         targetCountries: ['Sri Lanka', 'India', 'United Kingdom'],
         targetLanguage: 'English',
+        packageSelection: 'single_5usd',
+        playBillingPurchaseToken: `gpb_single_${Date.now()}`,
+        playBillingSku: 'pk_ad_single_5usd',
+        amountUsd: 5,
       }),
     });
     assert.equal(vipPubRes.status, 200);
     const vipPubJson = (await vipPubRes.json()) as {
       ad: { adId: string; pricePaidUsd: number; playBillingSku: string; targetCountries?: string[] };
     };
-    assert.equal(vipPubJson.ad.pricePaidUsd, 0);
-    assert.equal(vipPubJson.ad.playBillingSku, 'pk_vip_free_bypass');
+    assert.equal(vipPubJson.ad.pricePaidUsd, 5);
+    assert.equal(vipPubJson.ad.playBillingSku, 'pk_ad_single_5usd');
     assert.deepEqual(vipPubJson.ad.targetCountries, ['Sri Lanka', 'India', 'United Kingdom']);
 
     // Multi-country & All Country query check for Japan viewer
@@ -2903,7 +2864,7 @@ async function main() {
     const sameSeller = getAdsBySameSeller(
       [
         Object.assign({}, unlimPubJson.ad, { sellerUid: sellerUnlimUid }),
-        Object.assign({}, vipPubJson.ad, { sellerUid: vipSellerUid }),
+        Object.assign({}, vipPubJson.ad, { sellerUid: stdSellerUid }),
       ] as unknown as Parameters<typeof getAdsBySameSeller>[0],
       sellerUnlimUid
     );
@@ -2920,47 +2881,34 @@ async function main() {
 
   await runCase('Unified Core Engine & Business Track Controller + /api/system/readiness E2E', async () => {
     assert.equal(PK_CONFIG.brandName, 'PK Chat');
-    assert.equal(PK_CONFIG.billing.trialDays, 90);
-    assert.equal(PK_CONFIG.billing.annualSubscriptionUSD, 10);
+    assert.equal(PK_CONFIG.billing.trialDays, 365);
+    assert.equal(PK_CONFIG.billing.annualSubscriptionUSD, 5);
     assert.equal(PK_CONFIG.billing.ads.smallUSD, 5);
     assert.equal(PK_CONFIG.billing.ads.largeUSD, 10);
-    assert.equal(PK_CONFIG.billing.ads.unlimitedAnnualUSD, 100);
+    assert.equal(PK_CONFIG.billing.ads.unlimited2MonthsUSD, 100);
     assert.deepEqual([...PK_CONFIG.navigationTabs], ['Home', 'Chats', 'Updates', 'Calls']);
 
-    // Phone normalization & VIP/Admin resolution (local 07... vs +947...)
-    assert.equal(normalizePhoneNumber('+94 71 786 0693'), '94717860693');
-    const adminProfile = resolveAccessProfile('+94717860693');
-    assert.equal(adminProfile.isVip, true);
-    assert.equal(adminProfile.isAdmin, true);
-    assert.equal(adminProfile.hasLifetimeFreeAccess, true);
-    assert.equal(adminProfile.trialDays, 0);
-    assert.equal(adminProfile.annualFeeUSD, 0);
-
-    for (const vipRaw of ['0717860693', '+94717860693', '0760852503', '+94760852503', '0712197111', '+94712197111', '0753440226', '+94753440226']) {
-      const vipProf = resolveAccessProfile(vipRaw);
-      assert.equal(vipProf.isVip, true);
-      assert.equal(vipProf.isExemptFromAdFees, true);
-      assert.equal(vipProf.isExemptFromStatusLimits, true);
-    }
-
+    // Phone normalization & standard access profile (zero hardcoded VIP/Admin numbers)
+    assert.equal(normalizePhoneNumber('+94 77 000 1122'), '94770001122');
     const stdProf = resolveAccessProfile('+94770001122');
     assert.equal(stdProf.isVip, false);
     assert.equal(stdProf.isAdmin, false);
-    assert.equal(stdProf.trialDays, 90);
-    assert.equal(stdProf.annualFeeUSD, 10);
+    assert.equal(stdProf.hasLifetimeFreeAccess, false);
+    assert.equal(stdProf.trialDays, 365);
+    assert.equal(stdProf.annualFeeUSD, 5);
 
     // Business Track Ad Builder & All Countries vs Selected Countries filtering
-    const vipGlobalAd = createBusinessAd({
-      advertiserPhone: '+94717860693',
+    const globalAd = createBusinessAd({
+      advertiserPhone: '+94770001122',
       advertiserName: 'Colombo Traders',
       adPackage: 'unlimited_annual',
       selectAllCountries: true,
       headline: 'Global Cargo Dispatch',
       description: 'Nationwide & worldwide shipping.',
     });
-    assert.equal(vipGlobalAd.pricing.chargedUSD, 0);
-    assert.equal(vipGlobalAd.pricing.waivedByPrivileges, true);
-    assert.equal(vipGlobalAd.targeting.targetScope, 'ALL_COUNTRIES');
+    assert.equal(globalAd.pricing.chargedUSD, 100);
+    assert.equal(globalAd.pricing.waivedByPrivileges, false);
+    assert.equal(globalAd.targeting.targetScope, 'ALL_COUNTRIES');
 
     const localUkAd = createBusinessAd({
       advertiserPhone: '+447700900111',
@@ -2975,11 +2923,11 @@ async function main() {
     assert.equal(localUkAd.pricing.waivedByPrivileges, false);
     assert.deepEqual(localUkAd.targeting.countries, ['GB']);
 
-    const gbFeed = getAdsForUserCountry([vipGlobalAd, localUkAd], 'GB');
+    const gbFeed = getAdsForUserCountry([globalAd, localUkAd], 'GB');
     assert.equal(gbFeed.length, 2);
-    const lkFeed = getAdsForUserCountry([vipGlobalAd, localUkAd], 'LK');
+    const lkFeed = getAdsForUserCountry([globalAd, localUkAd], 'LK');
     assert.equal(lkFeed.length, 1);
-    assert.equal(lkFeed[0].id, vipGlobalAd.id);
+    assert.equal(lkFeed[0].id, globalAd.id);
 
     // UI banned-term sanitizer
     const sanitized = sanitizePublicText('Gemini AI Bot Assistant powered by OpenAI and Claude');
@@ -4057,8 +4005,8 @@ async function main() {
     const strictTwo = '+94771112222,+94773334444';
     assert.equal(resolveServerAccessProfile('0771112222', strictTwo).isVip, true);
     assert.equal(resolveServerAccessProfile('+94773334444', strictTwo).isVip, true);
-    assert.equal(resolveServerAccessProfile('+94717860693', strictTwo).isVip, false);
-    assert.equal(resolveServerAccessProfile('+94717860693', strictTwo).hasLifetimeFreeAccess, false);
+    assert.equal(resolveServerAccessProfile('+94770009999', strictTwo).isVip, false);
+    assert.equal(resolveServerAccessProfile('+94770009999', strictTwo).hasLifetimeFreeAccess, false);
     assert.ok(functionsSrc.includes('export const verifyAndSyncSubscriptionEntitlement'));
     assert.ok(functionsSrc.includes('export const enforceSubscriptionVipGuard'));
 
@@ -4237,18 +4185,17 @@ async function main() {
     assert.equal(mandatory.belowMinSupported, true);
     assert.equal(mandatory.forceUpdate, true);
 
-    // Remote API base URL + TURN server override live wiring
+    // Remote API base URL + public TURN URL/username override live wiring (secrets stay server-side)
     setRemoteAppConfigForRuntime({
       apiBaseUrl: 'https://api.pkchat.example',
       turnUrl: 'turns:relay.pkchat.example:5349',
       turnUsername: 'remote_u',
-      turnCredential: 'remote_p',
     });
     assert.equal(getApiBaseUrl(), 'https://api.pkchat.example');
     const servers = buildRtcIceServers();
-    assert.ok(servers.some((s) => s.urls === 'turns:relay.pkchat.example:5349' && s.username === 'remote_u'));
+    assert.ok(servers.some((s) => s.urls === 'turns:relay.pkchat.example:5349' && s.username === 'remote_u' && !s.credential));
     // Clean up runtime override
-    setRemoteAppConfigForRuntime({ apiBaseUrl: '', turnUrl: '', turnUsername: '', turnCredential: '' });
+    setRemoteAppConfigForRuntime({ apiBaseUrl: '', turnUrl: '', turnUsername: '' });
   });
 
   await runCase('APK & Google Play 14-Day Closed Testing Readiness: Just-in-Time Permissions, Zero Dead-Ends & Keystore Parity', async () => {

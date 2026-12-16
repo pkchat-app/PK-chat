@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertOctagon,
+  AlertTriangle,
   CheckCircle2,
+  CloudSun,
   Compass,
+  Droplets,
   ExternalLink,
   Flashlight,
+  Globe,
   MapPin,
   MessageSquareText,
   Navigation,
@@ -17,7 +21,9 @@ import {
   Trash2,
   Volume2,
   VolumeX,
+  Wind,
 } from 'lucide-react';
+import { COUNTRIES } from '../data/constants';
 import { usePkChat } from '../context/PkChatContext';
 import { useAppI18n } from '../lib/i18n';
 import {
@@ -68,6 +74,14 @@ export function SafetyAndDisasterView() {
     clearHomeLocation,
     disasterAlerts,
     disasterFeedErrors,
+    disasterAlertsLastCheckedAt,
+    disasterAlertsRefreshing,
+    disasterApiUnreachable,
+    disasterCountryBriefing,
+    detectedNetworkCountry,
+    alertCountrySelection,
+    setAlertCountrySelection,
+    selectedCountry,
     refreshDisasterAlerts,
     triggerQuickSosOneTap,
     triggerLongPressSosSiren,
@@ -260,6 +274,84 @@ export function SafetyAndDisasterView() {
   const [refreshingDisasters, setRefreshingDisasters] = useState(false);
   const [safetyError, setSafetyError] = useState<string | null>(null);
 
+  const autoDetectedCountry = {
+    name:
+      consentedLocation?.country ||
+      detectedNetworkCountry?.countryName ||
+      userProfile?.country ||
+      selectedCountry?.name ||
+      'Sri Lanka',
+    code:
+      consentedLocation?.countryCode ||
+      detectedNetworkCountry?.countryCode ||
+      userProfile?.countryCode ||
+      selectedCountry?.code ||
+      'LK',
+    source: locationConsent?.gpsConsentGranted
+      ? 'GPS Location'
+      : detectedNetworkCountry
+        ? 'Network / IP Context'
+        : userProfile?.country
+          ? 'Profile Country'
+          : 'Default Region',
+  };
+
+  const selectedCountryRecord =
+    alertCountrySelection !== 'AUTO' && alertCountrySelection !== 'GLOBAL'
+      ? COUNTRIES.find((c) => c.code === alertCountrySelection) || null
+      : null;
+
+  const activeAlertCountryName =
+    alertCountrySelection === 'GLOBAL'
+      ? 'Worldwide (All Countries)'
+      : selectedCountryRecord?.name || autoDetectedCountry.name;
+
+  const activeAlertCountryCode =
+    alertCountrySelection === 'GLOBAL'
+      ? 'GLOBAL'
+      : selectedCountryRecord?.code || autoDetectedCountry.code;
+
+  const handleCountryOverrideChange = async (nextSelection: string) => {
+    setAlertCountrySelection(nextSelection);
+    setRefreshingDisasters(true);
+    try {
+      if (nextSelection === 'AUTO') {
+        await refreshDisasterAlerts(false, null);
+      } else if (nextSelection === 'GLOBAL') {
+        await refreshDisasterAlerts(false, { global: true });
+      } else {
+        const picked = COUNTRIES.find((c) => c.code === nextSelection);
+        await refreshDisasterAlerts(false, {
+          country: picked?.name || nextSelection,
+          countryCode: picked?.code || nextSelection,
+          global: false,
+        });
+      }
+    } finally {
+      setRefreshingDisasters(false);
+    }
+  };
+
+  const handleRefreshAlertOffice = async (forceRefresh = true) => {
+    setRefreshingDisasters(true);
+    try {
+      if (alertCountrySelection === 'GLOBAL') {
+        await refreshDisasterAlerts(forceRefresh, { global: true });
+      } else if (alertCountrySelection === 'AUTO') {
+        await refreshDisasterAlerts(forceRefresh, null);
+      } else {
+        const picked = COUNTRIES.find((c) => c.code === alertCountrySelection);
+        await refreshDisasterAlerts(forceRefresh, {
+          country: picked?.name || activeAlertCountryName,
+          countryCode: picked?.code || activeAlertCountryCode,
+          global: false,
+        });
+      }
+    } finally {
+      setRefreshingDisasters(false);
+    }
+  };
+
   const captureLocationAndOpenConfirm = (mode: 'standard' | 'quick_relay' | 'urgent_siren' = 'standard') => {
     setGeoStatus(null);
     setPendingSosMode(mode);
@@ -317,7 +409,7 @@ export function SafetyAndDisasterView() {
             .map((ec) => ec.phone);
 
     const dispatchResult = triggerOfflineSimSmsSos({
-      senderName: userProfile?.fullName || 'PK CHAT User',
+      senderName: userProfile?.fullName || userAccount?.phoneNumber || 'Friend',
       recipients,
       latitude: shareLocation ? lat : undefined,
       longitude: shareLocation ? lng : undefined,
@@ -1332,8 +1424,28 @@ export function SafetyAndDisasterView() {
   }
 
   // Screen 18: PK Global Alert Official — Worldwide Official Disaster, Space Weather & Health Alerts
+  const alertSyncBusy = refreshingDisasters || disasterAlertsRefreshing;
+  const alertUserLocationOverride =
+    alertCountrySelection === 'GLOBAL'
+      ? null
+      : alertCountrySelection === 'AUTO'
+        ? {
+            country: autoDetectedCountry.name,
+            countryCode: autoDetectedCountry.code,
+            city: consentedLocation?.city || consentedLocation?.district || '',
+            region: consentedLocation?.province || consentedLocation?.district || '',
+            latitude: consentedLocation?.latitude,
+            longitude: consentedLocation?.longitude,
+          }
+        : {
+            country: activeAlertCountryName,
+            countryCode: activeAlertCountryCode,
+            city: '',
+            region: '',
+          };
+
   return (
-    <div className="p-4 lg:p-8 space-y-6">
+    <div className="p-4 lg:p-8 space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 dark:border-slate-800 pb-5">
         <div className="flex items-start gap-3.5">
           <PkGlobalAlertOfficialAvatar size="list" showVerifiedBadge className="mt-0.5" />
@@ -1344,23 +1456,152 @@ export function SafetyAndDisasterView() {
             <p className="text-sm text-[#000000]/80 dark:text-slate-400">
               {t(
                 'alerts.subtitle',
-                'Verified official government disaster, health outbreak, and NASA / NOAA space-weather alerts worldwide (meteo.gov.lk, dmc.gov.lk, GDACS, USGS, NOAA NWS & SWPC, NASA DONKI & EONET, MeteoAlarm, JMA, BMKG, WHO & ECDC). Unverified sources are strictly blocked.'
+                'Verified official government disaster, health outbreak, UN ReliefWeb, and NASA / NOAA / WMO weather alerts worldwide. Unverified sources are strictly blocked.'
               )}
             </p>
           </div>
         </div>
         <button
-          onClick={async () => {
-            setRefreshingDisasters(true);
-            await refreshDisasterAlerts(true);
-            setRefreshingDisasters(false);
-          }}
-          className="px-4 py-2.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold flex items-center gap-2 self-start whitespace-nowrap"
+          type="button"
+          disabled={alertSyncBusy}
+          onClick={() => void handleRefreshAlertOffice(true)}
+          className="px-4 py-2.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-60 text-white text-xs font-semibold flex items-center gap-2 self-start whitespace-nowrap"
         >
-          <RefreshCw className={`w-4 h-4 ${refreshingDisasters ? 'animate-spin' : ''}`} />
-          <span>{t('alerts.refreshFeeds', 'Refresh Official Feeds')}</span>
+          <RefreshCw className={`w-4 h-4 ${alertSyncBusy ? 'animate-spin' : ''}`} />
+          <span>{alertSyncBusy ? 'Syncing Official Feeds...' : t('alerts.refreshFeeds', 'Refresh Official Feeds')}</span>
         </button>
       </div>
+
+      {/* Country Context Auto-Detection + Optional Selector / Fallback Bar */}
+      <div className="rounded-2xl bg-[#e3f3ff]/82 dark:bg-white/[0.04] border border-[#7dd3fc]/75 dark:border-[#00c6ff]/25 p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5 backdrop-blur-xl">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-[#0369a1] dark:text-[#38bdf8]">
+            <Globe className="w-4 h-4 shrink-0" />
+            <span>Active Country Filter: {activeAlertCountryName}</span>
+            <span className="text-[11px] font-semibold px-2 py-0.5 rounded-md bg-sky-100 dark:bg-sky-900/50 text-[#0284c7] dark:text-sky-200">
+              {alertCountrySelection === 'GLOBAL'
+                ? 'All Countries'
+                : alertCountrySelection === 'AUTO'
+                  ? `Auto (${autoDetectedCountry.source})`
+                  : 'Manual Selection'}
+            </span>
+          </div>
+          <p className="text-[11px] text-slate-600 dark:text-slate-400">
+            {disasterAlertsLastCheckedAt
+              ? `Last verified sync: ${new Date(disasterAlertsLastCheckedAt).toLocaleTimeString()}`
+              : 'Connecting to verified official meteorological & emergency portals...'}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <label htmlFor="pk-alert-country-select" className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+            Country:
+          </label>
+          <select
+            id="pk-alert-country-select"
+            value={alertCountrySelection}
+            onChange={(e) => void handleCountryOverrideChange(e.target.value)}
+            className="px-3 py-2 rounded-xl bg-white/95 dark:bg-slate-900 border border-[#7dd3fc] dark:border-slate-700 text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:border-[#0284c7]"
+          >
+            <option value="AUTO">
+              Auto-Detected: {autoDetectedCountry.name} ({autoDetectedCountry.code})
+            </option>
+            <option value="GLOBAL">Worldwide — All Countries</option>
+            {COUNTRIES.map((c) => (
+              <option key={c.code} value={c.code}>
+                {c.flag} {c.name} ({c.code})
+              </option>
+            ))}
+          </select>
+
+          {!locationConsent?.gpsConsentGranted && (
+            <button
+              type="button"
+              disabled={locationLoading}
+              onClick={async () => {
+                const loc = await grantGpsLocation(true);
+                if (loc) {
+                  setAlertCountrySelection('AUTO');
+                  await refreshDisasterAlerts(true, null);
+                }
+              }}
+              className="px-3 py-2 rounded-xl bg-white/90 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#0369a1] dark:text-sky-200 text-xs font-bold inline-flex items-center gap-1.5 hover:brightness-105 disabled:opacity-50"
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              <span>{locationLoading ? 'Detecting GPS...' : 'Use GPS Location'}</span>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Live Country Meteorological & Monitoring Briefing Card */}
+      {disasterCountryBriefing && alertCountrySelection !== 'GLOBAL' && (
+        <div
+          className={`rounded-2xl border p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 backdrop-blur-xl ${
+            disasterCountryBriefing.isSevere
+              ? 'bg-amber-50/90 dark:bg-amber-950/35 border-amber-300 dark:border-amber-700'
+              : 'bg-[#dff1ff]/80 dark:bg-white/[0.035] border-[#7dd3fc]/70 dark:border-[#00c6ff]/20'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <span className="text-2xl leading-none mt-0.5" aria-hidden="true">
+              {disasterCountryBriefing.icon}
+            </span>
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <CloudSun className="w-3.5 h-3.5 text-[#0284c7] dark:text-[#38bdf8]" />
+                  <span>
+                    {disasterCountryBriefing.country} Live Weather &amp; Agency Monitor ·{' '}
+                    {disasterCountryBriefing.temperatureC}°C ({disasterCountryBriefing.conditionLabel})
+                  </span>
+                </span>
+              </div>
+              <p className="text-xs text-slate-700 dark:text-slate-300">
+                {disasterCountryBriefing.advisoryText}
+              </p>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-600 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1">
+                  <Wind className="w-3 h-3" /> {disasterCountryBriefing.windKmh} km/h wind
+                </span>
+                <span className="inline-flex items-center gap-1">
+                  <Droplets className="w-3 h-3" /> {disasterCountryBriefing.rainProbabilityPct}% rain chance
+                </span>
+                <a
+                  href={disasterCountryBriefing.officialPortalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 font-semibold text-[#0369a1] dark:text-[#38bdf8] hover:underline"
+                >
+                  <span>{disasterCountryBriefing.officialAgencyName}</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Feed Connection / Partial Upstream Error Notice with Retry */}
+      {(disasterApiUnreachable || disasterFeedErrors.length > 0) && (
+        <div className="rounded-2xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-300 dark:border-amber-700 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100">
+          <span className="inline-flex items-center gap-2 font-medium">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              {disasterApiUnreachable
+                ? `Official alert server temporarily unreachable (${disasterFeedErrors[0] || 'network issue'}).`
+                : `Some external agencies responded slowly (${disasterFeedErrors.slice(0, 2).join(' · ')}); showing available verified bulletins.`}
+            </span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRefreshAlertOffice(true)}
+            className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white font-bold text-xs shrink-0"
+          >
+            Retry
+          </button>
+        </div>
+      )}
 
       {/* Hazard Category Filter Tabs */}
       <div className="inline-flex flex-wrap items-center gap-1 p-1 bg-[#cdeaff]/80 dark:bg-slate-800 border border-[#7dd3fc]/70 backdrop-blur-xl rounded-xl">
@@ -1391,11 +1632,22 @@ export function SafetyAndDisasterView() {
         ))}
       </div>
 
-      {/* PK Global Alert Official Compact Chat Text Bubbles — Displays NOTHING when no active official bulletin matches */}
+      {/* PK Global Alert Official Verified Bulletins with Clean Loading, Error & Fallback Cards */}
       <MessengerDisasterAlerts
         variant="chat_message"
         maxVisible={30}
         hazardFilter={hazardFilter}
+        showAllGlobal={alertCountrySelection === 'GLOBAL'}
+        userLocation={alertUserLocationOverride}
+        showEmptyState={true}
+        isLoading={alertSyncBusy}
+        errorMessage={
+          disasterApiUnreachable
+            ? disasterFeedErrors[0] || 'Official alert feeds temporarily unreachable.'
+            : null
+        }
+        onRetry={() => void handleRefreshAlertOffice(true)}
+        emptyCountryLabel={activeAlertCountryName}
         onShareLiveLocation={() => setLiveLocationModalOpen(true)}
         onOpenSos={() => setActiveScreen('sos_emergency')}
       />

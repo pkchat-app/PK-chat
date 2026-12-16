@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Crosshair,
   ExternalLink,
@@ -65,6 +65,7 @@ export function PkLiveLocationModal({
   const [loadingGps, setLoadingGps] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const lastLivePushRef = useRef<{ atMs: number; lat: number; lng: number } | null>(null);
 
   const captureHighAccuracyGps = useCallback(async () => {
     setLoadingGps(true);
@@ -106,8 +107,24 @@ export function PkLiveLocationModal({
         });
         setLoadingGps(false);
         return next;
-      } catch {
-        // Fall through to cached GPS fix if device GPS permission or signal is unavailable
+      } catch (geoErr) {
+        const errCode =
+          typeof geoErr === 'object' && geoErr !== null && 'code' in geoErr
+            ? Number((geoErr as { code?: unknown }).code)
+            : 0;
+        if (errCode === 1) {
+          setErrorMsg(
+            'Location permission is denied. Enable Location access in your browser site settings or Android Settings -> Apps -> PK Chat -> Permissions -> Location, then tap Refresh GPS.'
+          );
+        } else if (errCode === 2) {
+          setStatusNotice(
+            'GPS signal is currently unavailable. Move near a window or turn on device Location/GPS and tap Refresh GPS.'
+          );
+        } else if (errCode === 3) {
+          setStatusNotice(
+            'High-accuracy GPS timed out. Using cached fix if available — tap Refresh GPS to retry.'
+          );
+        }
       }
     }
 
@@ -119,7 +136,7 @@ export function PkLiveLocationModal({
         accuracy: cached.accuracyMeters,
       };
       setCoords(cachedNext);
-      setStatusNotice('Using last cached high-accuracy GPS fix until live GPS updates.');
+      setStatusNotice((prev) => prev || 'Using last cached high-accuracy GPS fix until live GPS updates.');
       setLoadingGps(false);
       return cachedNext;
     }
@@ -127,7 +144,7 @@ export function PkLiveLocationModal({
     const fallback = coords || { lat: 6.9271, lng: 79.8612 };
     setCoords(fallback);
     if (!coords) {
-      setStatusNotice('Enable device GPS permission for exact live coordinates.');
+      setStatusNotice((prev) => prev || 'Enable device GPS permission for exact live coordinates.');
     }
     setLoadingGps(false);
     return fallback;
@@ -165,16 +182,16 @@ export function PkLiveLocationModal({
         setLiveTrackingActive(false);
         setLiveExpiresAtMs(null);
         if (liveLocationId) {
-          void stopLiveLocationInSupabase(liveLocationId);
+          void stopLiveLocationInSupabase(liveLocationId, chatId);
           setLiveLocationId(null);
         }
         setStatusNotice('8-hour live location timer expired and automatically stopped sharing.');
       }
     }, 1000);
     return () => window.clearInterval(tick);
-  }, [liveExpiresAtMs, liveLocationId, liveTrackingActive]);
+  }, [chatId, liveExpiresAtMs, liveLocationId, liveTrackingActive]);
 
-  // Continuous high-accuracy GPS watch while live tracking is active
+  // Continuous high-accuracy GPS watch while live tracking is active (throttled to >=5s or >=12m movement)
   useEffect(() => {
     if (!open || !liveTrackingActive || typeof navigator === 'undefined' || !navigator.geolocation) {
       return;
@@ -187,32 +204,50 @@ export function PkLiveLocationModal({
           accuracy: pos.coords.accuracy ? Math.round(pos.coords.accuracy) : undefined,
         };
         setCoords(nextCoords);
+        const now = Date.now();
         saveCachedGpsFix({
           latitude: nextCoords.lat,
           longitude: nextCoords.lng,
           accuracyMeters: nextCoords.accuracy,
           source: 'live_gps',
-          capturedAtMs: Date.now(),
+          capturedAtMs: now,
         });
-        if (liveExpiresAtMs && liveExpiresAtMs > Date.now() && userId) {
-          void upsertLiveLocationToSupabase({
-            id: liveLocationId || undefined,
-            userId,
-            userName: userName || 'PK Chat User',
-            chatId,
-            sharedWith,
-            latitude: nextCoords.lat,
-            longitude: nextCoords.lng,
-            accuracyMeters: nextCoords.accuracy,
-            heading:
-              typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
-                ? pos.coords.heading
-                : undefined,
-            expiresAtMs: liveExpiresAtMs,
-          });
+        if (liveExpiresAtMs && liveExpiresAtMs > now && userId) {
+          const prev = lastLivePushRef.current;
+          const approxMeters = prev
+            ? Math.hypot(
+                (nextCoords.lat - prev.lat) * 111_320,
+                (nextCoords.lng - prev.lng) * 111_320 * Math.cos((nextCoords.lat * Math.PI) / 180)
+              )
+            : Infinity;
+          const elapsed = prev ? now - prev.atMs : Infinity;
+          if (elapsed >= 5000 || approxMeters >= 12) {
+            lastLivePushRef.current = { atMs: now, lat: nextCoords.lat, lng: nextCoords.lng };
+            void upsertLiveLocationToSupabase({
+              id: liveLocationId || undefined,
+              userId,
+              userName: userName || 'Friend',
+              chatId,
+              sharedWith,
+              latitude: nextCoords.lat,
+              longitude: nextCoords.lng,
+              accuracyMeters: nextCoords.accuracy,
+              heading:
+                typeof pos.coords.heading === 'number' && Number.isFinite(pos.coords.heading)
+                  ? pos.coords.heading
+                  : undefined,
+              expiresAtMs: liveExpiresAtMs,
+            });
+          }
         }
       },
-      () => {},
+      (geoErr) => {
+        if (geoErr?.code === 1) {
+          setErrorMsg(
+            'Live GPS tracking paused because Location permission is denied. Allow Location access in device/browser settings.'
+          );
+        }
+      },
       { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
     );
     return () => navigator.geolocation.clearWatch(watchId);
@@ -230,7 +265,7 @@ export function PkLiveLocationModal({
         setLiveNowMs(Date.now());
         void upsertLiveLocationToSupabase({
           userId: userId || 'pkchat_user',
-          userName: userName || 'PK Chat User',
+          userName: userName || 'Friend',
           chatId,
           sharedWith,
           latitude: fix.lat,
@@ -275,8 +310,9 @@ export function PkLiveLocationModal({
   const handleStopLiveSharing = async () => {
     setLiveTrackingActive(false);
     setLiveExpiresAtMs(null);
+    lastLivePushRef.current = null;
     if (liveLocationId) {
-      await stopLiveLocationInSupabase(liveLocationId);
+      await stopLiveLocationInSupabase(liveLocationId, chatId);
       setLiveLocationId(null);
     }
     setStatusNotice('Live location sharing stopped.');

@@ -19,6 +19,7 @@ import {
   fetchRecentUserMessagesFromSupabase,
   fetchStatusLikesFromSupabase,
   lookupPhoneProfileInSupabase,
+  PKCHAT_REALTIME_RECONNECT_EVENT,
   markMessageDeliveredInSupabase,
   markMessageReadInSupabase,
   publishMessageToSupabase,
@@ -49,6 +50,7 @@ import {
 import {
   applyLocalDeleteForEveryone,
   applyLocalMessageEdit,
+  clearLocalVaultSessionOnSignOut,
   loadLocalFirstCalls,
   loadLocalFirstMessages,
   mergeMessageListsSafely,
@@ -58,8 +60,10 @@ import {
   saveLocalFirstCall,
   saveLocalFirstMessage,
   saveLocalFirstMessagesBatch,
+  setLocalVaultOwnerUid,
 } from '../lib/localFirstStorage';
 import { PK_BACKUP_RESTORED_EVENT } from '../lib/backupRestore';
+import { RUNTIME_HEAL_EVENT } from '../lib/runtimeSelfHealShield';
 import {
   isValidFaceDescriptor,
   loadLocalRegisteredPhotoAccounts,
@@ -136,7 +140,9 @@ import {
 } from '../lib/nativeGoogleAuth';
 import { EYE_VERIFICATION_BUCKET, getSupabaseClient } from '../lib/supabaseClient';
 import {
+  CountryWeatherBriefingPayload,
   OtpReadinessStatus,
+  fetchDetectedNetworkCountry,
   fetchOfficialDisasters,
   fetchOtpStatus,
   fetchSecurityStatus,
@@ -234,8 +240,10 @@ import {
 import { deleteProfilePhotosFromStorage, uploadProfilePhotoToStorage } from '../lib/profileStorage';
 import {
   STATUS_TTL_MS,
+  clearLegacyLocalStatuses,
   computeAuthorizedViewerIds,
   deleteStatusMediaFromStorage,
+  extractVideoThumbnailDataUrl,
   isStatusActive,
   loadLocalStatuses,
   saveLocalStatuses,
@@ -250,12 +258,18 @@ import {
   updateCallInRtdb,
 } from '../lib/realtimeDb';
 import { mergeCallRecordLists } from '../lib/callSignaling';
+import { clearServerIceCache } from '../lib/webrtcConfig';
 import {
+  clearPkLocalLegacyCaches,
+  getDisplayNameForUi,
+  getEmergencyContactsStorageKey,
+  getNeutralProfileFallback,
   loadLocalCallRecords,
   loadLocalContacts,
   loadLocalDirectChats,
   loadLocalMessages,
   loadLocalProfileSnapshot,
+  resolveWhatsAppStyleDisplayName,
   saveLocalCallRecords,
   saveLocalContacts,
   saveLocalDirectChats,
@@ -592,7 +606,24 @@ interface PkChatContextValue {
   sosAlerts: SosAlert[];
   disasterAlerts: DisasterAlert[];
   disasterFeedErrors: string[];
-  refreshDisasterAlerts: (forceRefresh?: boolean) => Promise<void>;
+  disasterAlertsLastCheckedAt: string | null;
+  disasterAlertsRefreshing: boolean;
+  disasterApiUnreachable: boolean;
+  disasterCountryBriefing: CountryWeatherBriefingPayload | null;
+  detectedNetworkCountry: { countryName: string; countryCode: string; source: string } | null;
+  alertCountrySelection: string;
+  setAlertCountrySelection: (selection: string) => void;
+  activeAlertScope: {
+    selection: string;
+    isGlobalMode: boolean;
+    countryName: string;
+    countryCode: string;
+    sourceLabel: string;
+  };
+  refreshDisasterAlerts: (
+    forceRefresh?: boolean,
+    overrideCountry?: { country?: string; countryCode?: string; global?: boolean } | null
+  ) => Promise<void>;
   addEmergencyContact: (contact: Omit<EmergencyContact, 'id' | 'userId' | 'createdAt'>) => Promise<void>;
   removeEmergencyContact: (id: string) => Promise<void>;
   clearAllEmergencyContacts: () => Promise<number>;
@@ -623,7 +654,8 @@ interface PkChatContextValue {
   paymentRecords: PaymentRecord[];
   performSubscriptionAction: (
     action: 'start_trial' | 'subscribe_monthly' | 'subscribe_annual' | 'cancel' | 'verify_vip_founder',
-    provider?: string
+    provider?: string,
+    playBillingPurchaseToken?: string
   ) => Promise<void>;
 
   // Security & App Lock
@@ -670,6 +702,7 @@ interface PkChatContextValue {
     fileOrBlob?: File | Blob;
     directMediaUrl?: string;
     mimeTypeOverride?: string;
+    thumbnailDataUrl?: string;
     textContent?: string;
     backgroundColor?: string;
     fontStyle?: 'sans' | 'serif' | 'mono';
@@ -678,6 +711,9 @@ interface PkChatContextValue {
     excludedViewerIds?: string[];
     allowedViewerIds?: string[];
     onProgress?: (pct: number) => void;
+    onProgressDetail?: (detail: { pct: number; loadedBytes: number; totalBytes: number }) => void;
+    onStageChange?: (stage: string) => void;
+    signal?: AbortSignal;
   }) => Promise<StatusUpdate>;
   markStatusViewed: (statusId: string) => Promise<void>;
   reactToStatus: (statusId: string, emoji: string) => Promise<void>;
@@ -793,7 +829,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     }
   });
   const [selectedCountry, setSelectedCountry] = useState<CountryOption>(() => {
-    const savedPhone = String(initialLocalProfile?.phoneNumber || '').replace(/[\s\-()]/g, '');
+    let pendingSavedPhone = '';
+    try {
+      pendingSavedPhone = sessionStorage.getItem('pk_pending_phone') || '';
+    } catch {
+      pendingSavedPhone = '';
+    }
+    const savedPhone = String(initialLocalProfile?.phoneNumber || pendingSavedPhone || '').replace(/[\s\-()]/g, '');
     if (savedPhone.startsWith('+')) {
       const byDial = [...COUNTRIES]
         .sort((a, b) => b.dialCode.length - a.dialCode.length)
@@ -804,7 +846,58 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const byIso = COUNTRIES.find((c) => c.code === initialLocalProfile.countryCode);
       if (byIso) return byIso;
     }
+
+    // Smart timezone / browser locale inference so Sri Lanka / regional users never silently default to US
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+      const tzToIso: Record<string, string> = {
+        'Asia/Colombo': 'LK',
+        'Asia/Kolkata': 'IN',
+        'Asia/Calcutta': 'IN',
+        'Asia/Dubai': 'AE',
+        'Europe/London': 'GB',
+        'Asia/Singapore': 'SG',
+        'Asia/Kuala_Lumpur': 'MY',
+        'Asia/Jakarta': 'ID',
+        'Asia/Tokyo': 'JP',
+        'Australia/Sydney': 'AU',
+        'Asia/Riyadh': 'SA',
+        'Asia/Qatar': 'QA',
+        'Asia/Doha': 'QA',
+      };
+      if (tz && tzToIso[tz]) {
+        const byTz = COUNTRIES.find((c) => c.code === tzToIso[tz]);
+        if (byTz) return byTz;
+      }
+
+      const locales =
+        typeof navigator !== 'undefined'
+          ? [...(navigator.languages || []), navigator.language].filter(Boolean)
+          : [];
+      for (const rawLoc of locales) {
+        const normalized = String(rawLoc || '').trim();
+        const regionMatch = normalized.match(/[-_]([A-Za-z]{2})\b/);
+        if (regionMatch?.[1]) {
+          const regionCode = regionMatch[1].toUpperCase();
+          const byRegion = COUNTRIES.find((c) => c.code === regionCode);
+          if (byRegion) return byRegion;
+        }
+        const baseLang = normalized.toLowerCase().split(/[-_]/)[0];
+        if (baseLang === 'si' || baseLang === 'ta') {
+          const lk = COUNTRIES.find((c) => c.code === 'LK');
+          if (lk) return lk;
+        }
+        if (baseLang === 'hi') {
+          const india = COUNTRIES.find((c) => c.code === 'IN');
+          if (india) return india;
+        }
+      }
+    } catch {
+      // Ignore Intl/navigator detection errors
+    }
+
     return (
+      COUNTRIES.find((c) => c.code === 'LK') ||
       COUNTRIES.find((c) => c.code === 'US') ||
       COUNTRIES[0]
     );
@@ -939,9 +1032,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     loadLocalDirectChats(initialLocalProfile.uid)
   );
   const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>(() => loadLocalMessages());
+  const [messages, setMessages] = useState<ChatMessage[]>(() =>
+    loadLocalMessages(initialLocalProfile.uid)
+  );
   const [translations, setTranslations] = useState<TranslatedMessage[]>([]);
-  const [callRecords, setCallRecords] = useState<CallRecord[]>(() => loadLocalCallRecords());
+  const [callRecords, setCallRecords] = useState<CallRecord[]>(() =>
+    loadLocalCallRecords(initialLocalProfile.uid)
+  );
   const [customWallpapers, setCustomWallpapers] = useState<WallpaperItem[]>([]);
   const [subscription, setSubscription] = useState<SubscriptionRecord | null>(() => ({
     userId: initialLocalProfile.uid,
@@ -954,7 +1051,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const [paymentRecords, setPaymentRecords] = useState<PaymentRecord[]>([]);
   const [emergencyContacts, setEmergencyContacts] = useState<EmergencyContact[]>(() => {
     try {
-      const raw = localStorage.getItem('pk_emergency_contacts_v1');
+      const storageKey = getEmergencyContactsStorageKey(initialLocalProfile.uid);
+      if (!storageKey) return [];
+      const raw = localStorage.getItem(storageKey);
       const parsed = raw ? (JSON.parse(raw) as unknown) : [];
       return Array.isArray(parsed) ? (parsed as EmergencyContact[]) : [];
     } catch {
@@ -993,6 +1092,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const [publishedDisasters, setPublishedDisasters] = useState<DisasterAlert[]>([]);
   const [officialFeedDisasters, setOfficialFeedDisasters] = useState<DisasterAlert[]>([]);
   const [disasterFeedErrors, setDisasterFeedErrors] = useState<string[]>([]);
+  const [disasterAlertsLastCheckedAt, setDisasterAlertsLastCheckedAt] = useState<string | null>(null);
+  const [disasterAlertsRefreshing, setDisasterAlertsRefreshing] = useState<boolean>(false);
+  const [disasterApiUnreachable, setDisasterApiUnreachable] = useState<boolean>(false);
+  const [disasterCountryBriefing, setDisasterCountryBriefing] =
+    useState<CountryWeatherBriefingPayload | null>(null);
+  const [detectedNetworkCountry, setDetectedNetworkCountry] = useState<{
+    countryName: string;
+    countryCode: string;
+    source: string;
+  } | null>(null);
+  const [alertCountrySelection, setAlertCountrySelectionState] = useState<string>('AUTO');
+  const alertOfficeOverrideRef = useRef<{
+    country?: string;
+    countryCode?: string;
+    global?: boolean;
+  } | null>(null);
   const [securityLogs, setSecurityLogs] = useState<SecurityLogItem[]>([]);
   const [notifications, setNotifications] = useState<
     Array<{ id: string; category: string; title: string; body: string; read: boolean; createdAt?: unknown }>
@@ -1075,6 +1190,44 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     getOfflineOutbox()
   );
   const flushingOutboxRef = useRef(false);
+  const [realtimeReconnectEpoch, setRealtimeReconnectEpoch] = useState(0);
+  const lastReconnectBumpMsRef = useRef(0);
+  const lastHiddenAtMsRef = useRef(0);
+
+  const triggerRealtimeResync = useCallback(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const now = Date.now();
+    if (now - lastReconnectBumpMsRef.current < 2500) return;
+    lastReconnectBumpMsRef.current = now;
+    setRealtimeReconnectEpoch((prev) => prev + 1);
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onOnline = () => triggerRealtimeResync();
+    const onHeal = () => triggerRealtimeResync();
+    const onRealtimeDrop = () => triggerRealtimeResync();
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        lastHiddenAtMsRef.current = Date.now();
+      } else if (document.visibilityState === 'visible') {
+        const hiddenDuration = lastHiddenAtMsRef.current ? Date.now() - lastHiddenAtMsRef.current : 0;
+        if (hiddenDuration >= 3000) {
+          triggerRealtimeResync();
+        }
+      }
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener(RUNTIME_HEAL_EVENT, onHeal);
+    window.addEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, onRealtimeDrop);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener(RUNTIME_HEAL_EVENT, onHeal);
+      window.removeEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, onRealtimeDrop);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [triggerRealtimeResync]);
 
   const isAdminUser = useMemo(() => {
     const email = (supabaseUser?.email || userAccount?.email || '').trim().toLowerCase();
@@ -1097,6 +1250,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   const knownMessageIdsRef = useRef<Set<string>>(new Set());
   const deliveredAckIdsRef = useRef<Set<string>>(new Set());
+  const lastAuthenticatedUidRef = useRef<string | null>(
+    initialLocalProfile.uid !== 'pkchat_local_user' ? initialLocalProfile.uid : null
+  );
   const messagesInitializedRef = useRef(false);
   const activeChatIdRef = useRef<string | null>(activeChatId);
   const activeScreenRef = useRef<ScreenId>(activeScreen);
@@ -1282,8 +1438,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     );
     setContacts((prev) => (prev.length > 0 ? prev : loadLocalContacts(savedLocal.uid)));
     setDirectChats((prev) => (prev.length > 0 ? prev : loadLocalDirectChats(savedLocal.uid)));
-    setMessages((prev) => (prev.length > 0 ? prev : loadLocalMessages()));
-    setCallRecords((prev) => (prev.length > 0 ? prev : loadLocalCallRecords()));
+    setMessages((prev) => (prev.length > 0 ? prev : loadLocalMessages(savedLocal.uid)));
+    setCallRecords((prev) => (prev.length > 0 ? prev : loadLocalCallRecords(savedLocal.uid)));
+    if (savedLocal.uid && savedLocal.uid !== 'pkchat_local_user') {
+      setLocalVaultOwnerUid(savedLocal.uid);
+    }
     setAdminMfaVerified(false);
 
     // Sync saved phone number bidirectionally with Supabase user_profiles only when authenticated
@@ -1331,18 +1490,40 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       user_metadata?: Record<string, unknown>;
     } | null) => {
       if (cancelled || !sbUser) return;
+      if (lastAuthenticatedUidRef.current && lastAuthenticatedUidRef.current !== sbUser.id) {
+        knownMessageIdsRef.current.clear();
+        deliveredAckIdsRef.current.clear();
+        clearServerIceCache();
+        setMessages([]);
+        setCallRecords([]);
+        setDirectChats([]);
+        setGroupChats([]);
+        setContacts([]);
+        setOwnStatuses([]);
+        setSharedStatuses([]);
+        setNotifications([]);
+        setSecurityLogs([]);
+        setIncomingContactRequests([]);
+        setOutgoingContactRequests([]);
+        setRingingAckCallIds([]);
+        setActiveChatId(null);
+        setActiveCallId(null);
+      }
+      lastAuthenticatedUidRef.current = sbUser.id;
+      setLocalVaultOwnerUid(sbUser.id);
       const latestLocal = loadLocalProfileSnapshot();
       const meta = sbUser.user_metadata || {};
-      const hasCustomLocalName =
-        Boolean(latestLocal.fullName?.trim()) &&
-        !/^pk\s*chat\s*user$/i.test(latestLocal.fullName.trim());
-      const gmailFallbackName = String(
-        meta.full_name ||
-          meta.name ||
-          (sbUser.email ? sbUser.email.split('@')[0].replace(/[._-]+/g, ' ').trim() : '') ||
-          'PK Chat User'
-      ).slice(0, 100);
-      const displayName = hasCustomLocalName ? latestLocal.fullName.trim() : gmailFallbackName;
+      const cleanEmail = typeof sbUser.email === 'string' ? sbUser.email.trim().toLowerCase() : undefined;
+      const resolvedPhone = latestLocal.phoneNumber || sbUser.phone || undefined;
+      const hasLocalCustomName =
+        Boolean(latestLocal.hasCustomName) && latestLocal.uid === sbUser.id;
+      const resolvedDisplay = resolveWhatsAppStyleDisplayName({
+        localName: latestLocal.uid === sbUser.id ? latestLocal.fullName : undefined,
+        hasCustomName: hasLocalCustomName,
+        phoneNumber: resolvedPhone,
+        email: cleanEmail,
+      });
+      const displayName = resolvedDisplay.displayName;
       const rawAvatar = typeof meta.avatar_url === 'string'
         ? meta.avatar_url
         : typeof meta.picture === 'string'
@@ -1351,8 +1532,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const safeAvatar =
         latestLocal.avatarUrl ||
         (rawAvatar.startsWith('https://') ? rawAvatar : '');
-      const cleanEmail = typeof sbUser.email === 'string' ? sbUser.email.trim().toLowerCase() : undefined;
-      const resolvedPhone = latestLocal.phoneNumber || sbUser.phone || undefined;
 
       // Lock session like WhatsApp so app restarts open directly into Chats until explicit Logout
       try {
@@ -1374,6 +1553,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       saveLocalProfileSnapshot({
         uid: sbUser.id,
         fullName: displayName,
+        hasCustomName: resolvedDisplay.hasCustomName,
         ...(resolvedPhone ? { phoneNumber: resolvedPhone } : {}),
         ...(safeAvatar ? { avatarUrl: safeAvatar } : {}),
       });
@@ -1457,12 +1637,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           });
           return;
         }
-        const remoteCustomName =
-          remote.displayName && !/^pk\s*chat\s*user$/i.test(remote.displayName.trim())
-            ? remote.displayName.trim()
-            : '';
-        const finalName = remoteCustomName || displayName;
         const finalPhone = remote.phoneNumber || resolvedPhone;
+        const finalResolvedDisplay = resolveWhatsAppStyleDisplayName({
+          remoteName: remote.displayName,
+          localName: latestLocal.uid === sbUser.id ? latestLocal.fullName : undefined,
+          hasCustomName: hasLocalCustomName,
+          phoneNumber: finalPhone,
+          email: cleanEmail || remote.email,
+        });
+        const finalName = finalResolvedDisplay.displayName;
         const finalAvatar = remote.avatarUrl || safeAvatar;
         const finalCountry = remote.country || latestLocal.country;
         const finalLangCode = remote.preferredLanguage || latestLocal.preferredLanguage || 'en';
@@ -1471,6 +1654,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         saveLocalProfileSnapshot({
           uid: sbUser.id,
           fullName: finalName,
+          hasCustomName: finalResolvedDisplay.hasCustomName,
           ...(finalPhone ? { phoneNumber: finalPhone } : {}),
           ...(finalAvatar ? { avatarUrl: finalAvatar } : {}),
           ...(remote.about !== undefined ? { about: remote.about } : {}),
@@ -1588,7 +1772,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       if (cancelled) return;
       if (session?.user) {
         applySupabaseAuthUser(session.user);
+        if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+          triggerRealtimeResync();
+        }
       } else if (event === 'SIGNED_OUT') {
+        lastAuthenticatedUidRef.current = null;
+        clearLocalVaultSessionOnSignOut();
+        clearServerIceCache();
         setSupabaseUser(null);
         setIsSessionLocked(false);
         setIsLocalPreviewSession(false);
@@ -1643,36 +1833,78 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, [supabaseUser?.id, userAccount?.uid, userProfile?.uid, userSettings?.lastSeenVisible]);
 
-  // Keep localStorage synced whenever messages, chats, contacts, or call history change
+  const activeOwnerUid = useMemo(() => {
+    const candidate = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
+    return candidate && candidate !== 'pkchat_local_user' ? candidate : null;
+  }, [supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
+
+  // Keep per-user localStorage synced whenever messages, chats, contacts, or call history change
   useEffect(() => {
-    if (isLocalPreviewSession) {
-      saveLocalMessages(messages);
+    if (isLocalPreviewSession && activeOwnerUid) {
+      saveLocalMessages(messages, activeOwnerUid);
     }
-  }, [isLocalPreviewSession, messages]);
+  }, [activeOwnerUid, isLocalPreviewSession, messages]);
 
   useEffect(() => {
-    if (isLocalPreviewSession && directChats.length > 0) {
-      saveLocalDirectChats(directChats);
+    if (isLocalPreviewSession && activeOwnerUid && directChats.length > 0) {
+      saveLocalDirectChats(directChats, activeOwnerUid);
     }
-  }, [directChats, isLocalPreviewSession]);
+  }, [activeOwnerUid, directChats, isLocalPreviewSession]);
 
   useEffect(() => {
-    if (isLocalPreviewSession && contacts.length > 0) {
-      saveLocalContacts(contacts);
+    if (isLocalPreviewSession && activeOwnerUid && contacts.length > 0) {
+      saveLocalContacts(contacts, activeOwnerUid);
     }
-  }, [contacts, isLocalPreviewSession]);
+  }, [activeOwnerUid, contacts, isLocalPreviewSession]);
 
-  // Hydrate local-first IndexedDB + localStorage vault on boot so messages & calls stay preserved locally even after temporary server cleanup
+  // Hydrate user-scoped local-first IndexedDB + localStorage vault whenever authenticated UID becomes ready or switches
   useEffect(() => {
+    if (!activeOwnerUid) {
+      setLocalVaultOwnerUid(null);
+      return;
+    }
     let cancelled = false;
-    void loadLocalFirstMessages().then((localMsgs) => {
+    setLocalVaultOwnerUid(activeOwnerUid);
+    const localStoredMsgs = loadLocalMessages(activeOwnerUid);
+    if (localStoredMsgs.length > 0) {
+      localStoredMsgs.forEach((m) => {
+        if (m.messageId) knownMessageIdsRef.current.add(m.messageId);
+      });
+      setMessages((prev) => mergeMessageListsSafely(localStoredMsgs, prev));
+    }
+    const localStoredCalls = loadLocalCallRecords(activeOwnerUid);
+    if (localStoredCalls.length > 0) {
+      setCallRecords((prev) => mergeCallRecordLists(prev, localStoredCalls, 40));
+    }
+    const localStoredContacts = loadLocalContacts(activeOwnerUid);
+    if (localStoredContacts.length > 0) {
+      setContacts((prev) => (prev.length > 0 ? prev : localStoredContacts));
+    }
+    const localStoredChats = loadLocalDirectChats(activeOwnerUid);
+    if (localStoredChats.length > 0) {
+      setDirectChats((prev) => (prev.length > 0 ? prev : localStoredChats));
+    }
+    try {
+      const emgKey = getEmergencyContactsStorageKey(activeOwnerUid);
+      const emgRaw = emgKey ? localStorage.getItem(emgKey) : null;
+      if (emgRaw) {
+        const parsedEmg = JSON.parse(emgRaw) as unknown;
+        if (Array.isArray(parsedEmg)) {
+          setEmergencyContacts(parsedEmg as EmergencyContact[]);
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    void loadLocalFirstMessages(undefined, activeOwnerUid).then((localMsgs) => {
       if (cancelled || localMsgs.length === 0) return;
       localMsgs.forEach((m) => {
         if (m.messageId) knownMessageIdsRef.current.add(m.messageId);
       });
       setMessages((prev) => mergeMessageListsSafely(localMsgs, prev));
     });
-    void loadLocalFirstCalls().then((localCalls) => {
+    void loadLocalFirstCalls(activeOwnerUid).then((localCalls) => {
       if (cancelled || localCalls.length === 0) return;
       setCallRecords((prev) => mergeCallRecordLists(prev, localCalls, 40));
     });
@@ -1705,10 +1937,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       window.removeEventListener(PK_BACKUP_RESTORED_EVENT, onBackupRestored);
     };
-  }, []);
+  }, [activeOwnerUid]);
 
   useEffect(() => {
-    saveLocalCallRecords(callRecords);
+    if (!activeOwnerUid) return;
+    saveLocalCallRecords(callRecords, activeOwnerUid);
     // Persist every call record locally first; delete temporary server row ONLY for terminal calls after ACK
     callRecords.forEach((call) => {
       if (!call?.callId) return;
@@ -1722,7 +1955,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         void saveLocalFirstCall(call);
       }
     });
-  }, [callRecords]);
+  }, [activeOwnerUid, callRecords]);
 
   // Dedicated incoming & active call signaling listener over Supabase Realtime + `calls` table (zero Firebase calls)
   useEffect(() => {
@@ -1789,7 +2022,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         // ignore cleanup error
       }
     };
-  }, [supabaseUser?.id, userAccount?.phoneNumber, userAccount?.uid, userProfile?.uid]);
+  }, [realtimeReconnectEpoch, supabaseUser?.id, userAccount?.phoneNumber, userAccount?.uid, userProfile?.uid]);
 
   // Step 4: Apply remote Edit & Delete-for-Everyone mutations across both sides using the exact same messageId
   // (works even if already read AND even if the temporary server row was pruned after Step 3 ACK).
@@ -2155,7 +2388,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                   },
                   ...prev,
                 ];
-            saveLocalDirectChats(nextChats);
+            saveLocalDirectChats(nextChats, uid);
             return nextChats;
           });
         }
@@ -2190,6 +2423,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, [
     handleChatActivityEvent,
     handleRemoteMessageMutation,
+    realtimeReconnectEpoch,
     supabaseUser?.id,
     userAccount?.uid,
     userProfile?.uid,
@@ -2201,7 +2435,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
     let cancelled = false;
 
-    void loadLocalFirstMessages(activeChatId).then((localChatMsgs) => {
+    void loadLocalFirstMessages(activeChatId, uid || null).then((localChatMsgs) => {
       if (cancelled || localChatMsgs.length === 0) return;
       setMessages((prev) => mergeMessageListsSafely(localChatMsgs, prev));
     });
@@ -2315,7 +2549,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         );
       },
       handleChatActivityEvent,
-      handleRemoteMessageMutation
+      handleRemoteMessageMutation,
+      uid
     );
 
     return () => {
@@ -2330,6 +2565,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     activeChatId,
     handleChatActivityEvent,
     handleRemoteMessageMutation,
+    realtimeReconnectEpoch,
     supabaseUser?.id,
     userAccount?.uid,
     userProfile?.uid,
@@ -2345,10 +2581,18 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const active = incoming.filter((s) => isStatusActive(s, now));
       const mine = active.filter((s) => s.userId === myUid);
       const others = active.filter((s) => s.userId !== myUid);
+      const mergeStatusPreservingThumb = (
+        prevItem: StatusUpdate | undefined,
+        nextItem: StatusUpdate
+      ): StatusUpdate => ({
+        ...nextItem,
+        mediaUrl: nextItem.mediaUrl || prevItem?.mediaUrl,
+        thumbnailUrl: nextItem.thumbnailUrl || prevItem?.thumbnailUrl,
+      });
       setOwnStatuses((prev) => {
         const byId = new Map<string, StatusUpdate>();
         prev.filter((s) => isStatusActive(s, now)).forEach((s) => byId.set(s.statusId, s));
-        mine.forEach((s) => byId.set(s.statusId, s));
+        mine.forEach((s) => byId.set(s.statusId, mergeStatusPreservingThumb(byId.get(s.statusId), s)));
         const merged = Array.from(byId.values()).sort(
           (a, b) => toEpochMs(a.createdAt) - toEpochMs(b.createdAt)
         );
@@ -2357,16 +2601,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setSharedStatuses((prev) => {
         const byId = new Map<string, StatusUpdate>();
         prev.filter((s) => isStatusActive(s, now)).forEach((s) => byId.set(s.statusId, s));
-        others.forEach((s) => byId.set(s.statusId, s));
+        others.forEach((s) => byId.set(s.statusId, mergeStatusPreservingThumb(byId.get(s.statusId), s)));
         return Array.from(byId.values()).sort(
           (a, b) => toEpochMs(a.createdAt) - toEpochMs(b.createdAt)
         );
       });
     };
 
-    const cached = loadLocalStatuses();
+    const cached =
+      myUid && myUid !== 'pkchat_local_user' ? loadLocalStatuses(myUid) : [];
     if (cached.length > 0) {
       applyStatusList(cached);
+    } else if (!myUid || myUid === 'pkchat_local_user') {
+      setOwnStatuses([]);
+      setSharedStatuses([]);
     }
 
     const mergeStatusLikeIntoList = (like: {
@@ -2410,6 +2658,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     });
 
     const unsubStatuses = subscribeStatusesFromSupabase({
+      viewerUid: supabaseUser.id,
       onUpsert: (st) => {
         if (cancelled || !isStatusActive(st)) return;
         applyStatusList([st]);
@@ -2442,8 +2691,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, [supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
 
   useEffect(() => {
-    saveLocalStatuses([...ownStatuses, ...sharedStatuses]);
-  }, [ownStatuses, sharedStatuses]);
+    if (!activeOwnerUid) return;
+    saveLocalStatuses([...ownStatuses, ...sharedStatuses], activeOwnerUid);
+  }, [activeOwnerUid, ownStatuses, sharedStatuses]);
 
   // Native push notification registration & legacy country emergency cleanup (Supabase-only)
   useEffect(() => {
@@ -2482,30 +2732,103 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, [authReady, currentDeviceId, supabaseUser?.id, userProfile?.uid]);
 
-  // Global Security Status Listener (Express /api/security/status + 15s Poll Loop)
-  const refreshSecurityStatus = useCallback(async () => {
+  // Global Security Status Listener (Express /api/security/status + visibility/low-data-aware poll with backoff)
+  const pollSecurityStatusOnce = useCallback(async (): Promise<boolean> => {
+    if (isIntentionalDataOff()) return false;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
     try {
       const payload = await fetchSecurityStatus();
       setGlobalSecurityState(payload.state);
       setSecurityIncidents(payload.incidents || []);
       setSecurityAuditLogs(payload.auditLogs || []);
       setGmailApprovals(payload.approvals || []);
+      return true;
     } catch {
       // Retain last known security state on transient offline glitch
+      return false;
     }
   }, []);
 
+  const refreshSecurityStatus = useCallback(async (): Promise<void> => {
+    await pollSecurityStatusOnce();
+  }, [pollSecurityStatusOnce]);
+
   useEffect(() => {
-    refreshSecurityStatus();
-    let tickCount = 0;
-    const pollId = window.setInterval(() => {
-      tickCount += 1;
-      if (isIntentionalDataOff()) return;
-      if (isLowDataPackageActive() && tickCount % 4 !== 0) return;
-      void refreshSecurityStatus();
-    }, 15_000);
-    return () => window.clearInterval(pollId);
-  }, [refreshSecurityStatus]);
+    let cancelled = false;
+    let pollTimer: number | null = null;
+    let consecutiveErrors = 0;
+    let lastAttemptAtMs = 0;
+
+    const clearPoll = () => {
+      if (pollTimer !== null) {
+        window.clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+    };
+
+    const computeNextDelayMs = () => {
+      const baseMs = isLowDataPackageActive() ? 180_000 : 105_000;
+      const backoffFactor = Math.pow(2, Math.min(consecutiveErrors, 3));
+      const jitterMs = Math.floor(Math.random() * 5_000);
+      return Math.min(10 * 60_000, baseMs * backoffFactor) + jitterMs;
+    };
+
+    const scheduleNext = (overrideMs?: number) => {
+      if (cancelled) return;
+      clearPoll();
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      pollTimer = window.setTimeout(() => {
+        pollTimer = null;
+        void runPoll();
+      }, overrideMs ?? computeNextDelayMs());
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        return;
+      }
+      if (isIntentionalDataOff() || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
+        consecutiveErrors = Math.min(consecutiveErrors + 1, 3);
+        scheduleNext();
+        return;
+      }
+      lastAttemptAtMs = Date.now();
+      const ok = await pollSecurityStatusOnce();
+      if (cancelled) return;
+      consecutiveErrors = ok ? 0 : Math.min(consecutiveErrors + 1, 3);
+      scheduleNext();
+    };
+
+    const handleResume = () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        clearPoll();
+        return;
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      const elapsed = Date.now() - lastAttemptAtMs;
+      if (elapsed >= 60_000) {
+        consecutiveErrors = 0;
+        void runPoll();
+      } else if (pollTimer === null) {
+        scheduleNext(Math.max(5_000, computeNextDelayMs() - elapsed));
+      }
+    };
+
+    void runPoll();
+    document.addEventListener('visibilitychange', handleResume);
+    window.addEventListener('online', handleResume);
+
+    return () => {
+      cancelled = true;
+      clearPoll();
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('online', handleResume);
+    };
+  }, [pollSecurityStatusOnce]);
 
   const effectivePreferredLangCode =
     languagePref?.primaryLanguage || userProfile?.preferredLanguage || 'en';
@@ -2665,13 +2988,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       if (supabaseUser?.id) {
         await saveProfileToSupabase({
           uid: supabaseUser.id,
-          displayName: userProfile?.fullName || 'PK Chat Member',
+          displayName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
           preferredLanguage: cleanCode,
           preferredLanguageName: cleanName,
         }).catch(() => {});
       }
     },
-    [supabaseUser?.id, userProfile?.fullName, userProfile?.uid]
+    [supabaseUser?.id, userAccount?.phoneNumber, userProfile?.fullName, userProfile?.uid]
   );
 
   const consentedLocation: ConsentedLocation | null = useMemo(() => {
@@ -2901,54 +3224,235 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     persistLocationConsentDoc,
   ]);
 
-  const refreshDisasterAlerts = useCallback(async (forceRefresh = false) => {
-    try {
-      const isFounderOwner =
-        isAdminUser ||
-        isVipFounderFreeNumber(userAccount?.phoneNumber || supabaseUser?.phone || '');
-      const data = await fetchOfficialDisasters({
-        lat: consentedLocation?.latitude,
-        lng: consentedLocation?.longitude,
-        country: consentedLocation?.country || userProfile?.country || selectedCountryRef.current.name,
-        countryCode: consentedLocation?.countryCode || userProfile?.countryCode || selectedCountryRef.current.code,
-        district: consentedLocation?.district || consentedLocation?.city || consentedLocation?.province || '',
-        refresh: forceRefresh,
-        global: isFounderOwner,
-      });
-      const verifiedOnly = (data.alerts || []).filter(
-        (a) =>
-          a.verifiedOfficial === true &&
-          a.status !== 'resolved' &&
-          isAuthenticOfficialBulletin({
-            title: a.title,
-            description: a.evacuationInstructions || a.shelterAdvice || '',
-            officialSource: a.officialSource,
-            sourceUrl: a.sourceUrl,
-          }).authentic
-      );
-      setOfficialFeedDisasters(verifiedOnly);
-      setDisasterFeedErrors(data.feedErrors || []);
-    } catch (err) {
-      setDisasterFeedErrors([err instanceof Error ? err.message : 'Unable to reach official feeds']);
+  const refreshDisasterAlerts = useCallback(
+    async (
+      forceRefresh = false,
+      overrideCountry?: { country?: string; countryCode?: string; global?: boolean } | null
+    ) => {
+      if (overrideCountry !== undefined) {
+        alertOfficeOverrideRef.current = overrideCountry;
+        if (overrideCountry === null) {
+          setAlertCountrySelectionState('AUTO');
+        } else if (overrideCountry.global) {
+          setAlertCountrySelectionState('GLOBAL');
+        } else if (overrideCountry.countryCode) {
+          setAlertCountrySelectionState(overrideCountry.countryCode.toUpperCase());
+        }
+      }
+      if (!forceRefresh && isIntentionalDataOff()) {
+        return;
+      }
+      setDisasterAlertsRefreshing(true);
+      try {
+        const activeOverride = alertOfficeOverrideRef.current;
+
+        let networkCountryName = detectedNetworkCountry?.countryName || '';
+        let networkCountryCode = detectedNetworkCountry?.countryCode || '';
+
+        if (!activeOverride && !consentedLocation?.countryCode && !networkCountryCode) {
+          const geo = await fetchDetectedNetworkCountry();
+          if (geo?.ok && geo.countryCode) {
+            networkCountryCode = geo.countryCode.toUpperCase();
+            networkCountryName = geo.countryName || networkCountryCode;
+            setDetectedNetworkCountry({
+              countryName: networkCountryName,
+              countryCode: networkCountryCode,
+              source: geo.source || 'network',
+            });
+          }
+        }
+
+        const resolvedQueryGlobal = Boolean(activeOverride?.global);
+        const resolvedQueryCountry = activeOverride?.global
+          ? undefined
+          : activeOverride?.country ||
+            consentedLocation?.country ||
+            networkCountryName ||
+            userProfile?.country ||
+            selectedCountryRef.current.name;
+        const resolvedQueryCode = activeOverride?.global
+          ? undefined
+          : activeOverride?.countryCode ||
+            consentedLocation?.countryCode ||
+            networkCountryCode ||
+            userProfile?.countryCode ||
+            selectedCountryRef.current.code;
+
+        const data = await fetchOfficialDisasters({
+          lat: activeOverride ? undefined : consentedLocation?.latitude,
+          lng: activeOverride ? undefined : consentedLocation?.longitude,
+          country: resolvedQueryCountry,
+          countryCode: resolvedQueryCode,
+          district: activeOverride
+            ? undefined
+            : consentedLocation?.district || consentedLocation?.city || consentedLocation?.province || '',
+          refresh: forceRefresh,
+          global: resolvedQueryGlobal,
+        });
+        const verifiedOnly = (data.alerts || []).filter(
+          (a) =>
+            a.verifiedOfficial === true &&
+            a.status !== 'resolved' &&
+            isAuthenticOfficialBulletin({
+              title: a.title,
+              description: a.evacuationInstructions || a.shelterAdvice || '',
+              officialSource: a.officialSource,
+              sourceUrl: a.sourceUrl,
+            }).authentic
+        );
+        setOfficialFeedDisasters(verifiedOnly);
+        setDisasterFeedErrors(data.feedErrors || []);
+        setDisasterAlertsLastCheckedAt(data.fetchedAt || new Date().toISOString());
+        setDisasterCountryBriefing(data.countryBriefing || null);
+        if (!detectedNetworkCountry && data.resolvedCountryCode && data.resolvedCountryCode !== 'GLOBAL') {
+          setDetectedNetworkCountry({
+            countryName: data.resolvedCountry || data.resolvedCountryCode,
+            countryCode: data.resolvedCountryCode,
+            source: data.countryDetectionSource || 'server',
+          });
+        }
+        setDisasterApiUnreachable(false);
+      } catch (err) {
+        setDisasterApiUnreachable(true);
+        setDisasterFeedErrors([
+          err instanceof Error ? err.message : 'Unable to reach official alert server',
+        ]);
+      } finally {
+        setDisasterAlertsRefreshing(false);
+      }
+    },
+    [
+      consentedLocation?.city,
+      consentedLocation?.country,
+      consentedLocation?.countryCode,
+      consentedLocation?.district,
+      consentedLocation?.latitude,
+      consentedLocation?.longitude,
+      consentedLocation?.province,
+      detectedNetworkCountry,
+      userProfile?.country,
+      userProfile?.countryCode,
+    ]
+  );
+
+  const setAlertCountrySelection = useCallback(
+    (nextSelection: string) => {
+      const clean = (nextSelection || 'AUTO').trim() || 'AUTO';
+      setAlertCountrySelectionState(clean);
+      if (clean === 'AUTO') {
+        alertOfficeOverrideRef.current = null;
+      } else if (clean === 'GLOBAL') {
+        alertOfficeOverrideRef.current = { global: true };
+      } else {
+        const picked = COUNTRIES.find((c) => c.code === clean.toUpperCase());
+        alertOfficeOverrideRef.current = {
+          country: picked?.name || clean,
+          countryCode: picked?.code || clean.toUpperCase(),
+          global: false,
+        };
+      }
+    },
+    []
+  );
+
+  const activeAlertScope = useMemo(() => {
+    const isGlobalMode = alertCountrySelection === 'GLOBAL';
+    if (isGlobalMode) {
+      return {
+        selection: 'GLOBAL',
+        isGlobalMode: true,
+        countryName: 'Worldwide (All Countries)',
+        countryCode: 'GLOBAL',
+        sourceLabel: 'All Countries',
+      };
     }
+    if (alertCountrySelection !== 'AUTO') {
+      const picked = COUNTRIES.find((c) => c.code === alertCountrySelection.toUpperCase());
+      return {
+        selection: alertCountrySelection,
+        isGlobalMode: false,
+        countryName: picked?.name || alertCountrySelection,
+        countryCode: picked?.code || alertCountrySelection.toUpperCase(),
+        sourceLabel: 'Manual Selection',
+      };
+    }
+    const countryName =
+      consentedLocation?.country ||
+      detectedNetworkCountry?.countryName ||
+      userProfile?.country ||
+      selectedCountry.name ||
+      'Sri Lanka';
+    const countryCode =
+      consentedLocation?.countryCode ||
+      detectedNetworkCountry?.countryCode ||
+      userProfile?.countryCode ||
+      selectedCountry.code ||
+      'LK';
+    const sourceLabel = locationConsent?.gpsConsentGranted || consentedLocation?.country
+      ? 'GPS'
+      : detectedNetworkCountry?.countryCode
+        ? 'Network'
+        : userProfile?.country
+          ? 'Profile'
+          : 'Device Locale';
+    return {
+      selection: 'AUTO',
+      isGlobalMode: false,
+      countryName,
+      countryCode,
+      sourceLabel,
+    };
   }, [
-    consentedLocation?.city,
+    alertCountrySelection,
     consentedLocation?.country,
     consentedLocation?.countryCode,
-    consentedLocation?.district,
-    consentedLocation?.latitude,
-    consentedLocation?.longitude,
-    consentedLocation?.province,
-    isAdminUser,
-    supabaseUser?.phone,
-    userAccount?.phoneNumber,
+    detectedNetworkCountry?.countryCode,
+    detectedNetworkCountry?.countryName,
+    locationConsent?.gpsConsentGranted,
+    selectedCountry.code,
+    selectedCountry.name,
     userProfile?.country,
     userProfile?.countryCode,
   ]);
 
+  // Initial fetch + low-data-friendly 10-minute background refresh interval
   useEffect(() => {
     void refreshDisasterAlerts(false);
+
+    if (typeof window === 'undefined') return undefined;
+    let tickCount = 0;
+    const intervalId = window.setInterval(() => {
+      tickCount += 1;
+      if (isIntentionalDataOff()) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (isLowDataPackageActive() && tickCount % 2 !== 0) return;
+      void refreshDisasterAlerts(false);
+    }, 10 * 60 * 1000);
+
+    return () => {
+      window.clearInterval(intervalId);
+    };
   }, [refreshDisasterAlerts]);
+
+  // Auto-recover if initial cold-start request ran while dev server was still warming up
+  useEffect(() => {
+    if (!disasterApiUnreachable || typeof window === 'undefined') return undefined;
+    const retryTimer = window.setTimeout(() => {
+      if (!isIntentionalDataOff()) {
+        void refreshDisasterAlerts(false);
+      }
+    }, 3800);
+    const onOnline = () => {
+      if (!isIntentionalDataOff()) {
+        void refreshDisasterAlerts(false);
+      }
+    };
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.clearTimeout(retryTimer);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [disasterApiUnreachable, refreshDisasterAlerts]);
 
   const logSecurityEvent = useCallback(
     async (eventType: string, severity: 'info' | 'warning' | 'critical', detail: string) => {
@@ -2980,7 +3484,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Phone OTP preparation via local/Supabase flow with Cloud SMS gateway failover
-  // and Web Preview Test Mode bypass for +94717868693
+  // and localhost-only dev test mode bypass for +94717868693
   const sendPhoneOtp = useCallback(
     async (
       phoneE164: string,
@@ -3101,8 +3605,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const countryCfg = params.country || selectedCountryRef.current;
       const cleanLangCode = (params.languageCode || appLanguage || 'en').trim().slice(0, 16) || 'en';
       const cleanLangName = (params.languageName || appLanguageName || 'English').trim().slice(0, 64) || 'English';
-      const cleanName = (params.fullName || 'PK Chat Member').trim().slice(0, 100) || 'PK Chat Member';
       const cleanPhone = (params.phoneNumber || '').trim();
+      const resolvedPreviewDisplay = resolveWhatsAppStyleDisplayName({
+        explicitName: params.fullName,
+        phoneNumber: cleanPhone,
+      });
+      const cleanName = resolvedPreviewDisplay.displayName;
       const cleanAvatar = (params.avatarUrl || '').slice(0, 200000);
       const isVipPreview = isVipFounderFreeNumber(cleanPhone);
 
@@ -3377,10 +3885,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         await updateAppLanguage(cleanCode, cleanName).catch(() => {});
         const uid = supabaseUser.id;
         const countryCfg = selectedCountryRef.current;
-        const metaName =
-          typeof supabaseUser.user_metadata?.full_name === 'string'
-            ? supabaseUser.user_metadata.full_name
-            : '';
+        const latestLocal = loadLocalProfileSnapshot();
+        const trialResolved = resolveWhatsAppStyleDisplayName({
+          explicitName: cleanFullName,
+          localName: latestLocal.uid === uid ? latestLocal.fullName : undefined,
+          hasCustomName: latestLocal.uid === uid && Boolean(latestLocal.hasCustomName),
+          phoneNumber: userAccount?.phoneNumber || latestLocal.phoneNumber || supabaseUser.phone,
+          email: supabaseUser.email,
+        });
         setUserAccount((prev) =>
           prev || {
             uid,
@@ -3395,7 +3907,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         setUserProfile((prev) =>
           prev || {
             uid,
-            fullName: cleanFullName || metaName || 'PK Chat Member',
+            fullName: trialResolved.displayName,
             about: 'Hey there! I am using PK Chat.',
             avatarUrl: '',
             country: countryCfg.name,
@@ -3515,20 +4027,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         phoneNumber: params.phoneNumber || latestLocal.phoneNumber || verifiedUser.phone || undefined,
       }).catch(() => null);
 
-      const remoteCustomName =
-        existingRemote?.displayName &&
-        !/^pk\s*chat\s*(user|member)$/i.test(existingRemote.displayName.trim())
-          ? existingRemote.displayName.trim()
-          : '';
-      const rawName =
-        params.fullName?.trim() ||
-        remoteCustomName ||
-        (latestLocal.fullName && !/^pk\s*chat\s*user$/i.test(latestLocal.fullName.trim())
-          ? latestLocal.fullName.trim()
-          : '') ||
-        (cleanEmail ? cleanEmail.split('@')[0].replace(/[._-]+/g, ' ').trim() : '') ||
-        'PK Chat Member';
-      const cleanName = rawName.slice(0, 100);
       const rawPhone = (
         params.phoneNumber ||
         existingRemote?.phoneNumber ||
@@ -3539,6 +4037,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const cleanPhone = rawPhone
         ? normalizePhoneToE164(rawPhone, selectedCountryRef.current.dialCode)
         : '';
+      const otpDisplay = resolveWhatsAppStyleDisplayName({
+        explicitName: params.fullName,
+        remoteName: existingRemote?.displayName,
+        localName: latestLocal.uid === verifiedUser.id ? latestLocal.fullName : undefined,
+        hasCustomName: latestLocal.uid === verifiedUser.id && Boolean(latestLocal.hasCustomName),
+        phoneNumber: cleanPhone,
+        email: cleanEmail,
+      });
+      const cleanName = otpDisplay.displayName;
       const cleanAvatar = (
         params.avatarUrl ||
         existingRemote?.avatarUrl ||
@@ -3613,6 +4120,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       saveLocalProfileSnapshot({
         uid: verifiedUser.id,
         fullName: cleanName,
+        hasCustomName: otpDisplay.hasCustomName,
         ...(cleanPhone ? { phoneNumber: cleanPhone } : {}),
         ...(cleanAvatar ? { avatarUrl: cleanAvatar } : {}),
       });
@@ -3698,6 +4206,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   );
 
   const logoutUser = useCallback(async () => {
+    lastAuthenticatedUidRef.current = null;
+    knownMessageIdsRef.current.clear();
+    deliveredAckIdsRef.current.clear();
+    clearLocalVaultSessionOnSignOut();
+    clearServerIceCache();
+    clearLegacyLocalStatuses();
+    clearPkLocalLegacyCaches();
     setGmailAccessToken(null);
     setIsLocalPreviewSession(false);
     setIsWebPreviewTestSession(false);
@@ -3705,6 +4220,19 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     setIsAppLocked(false);
     setActiveCallId(null);
     setActiveChatId(null);
+    setMessages([]);
+    setCallRecords([]);
+    setDirectChats([]);
+    setGroupChats([]);
+    setContacts([]);
+    setOwnStatuses([]);
+    setSharedStatuses([]);
+    setNotifications([]);
+    setSecurityLogs([]);
+    setEmergencyContacts([]);
+    setIncomingContactRequests([]);
+    setOutgoingContactRequests([]);
+    setRingingAckCallIds([]);
     try {
       window.localStorage.removeItem('pkchat_session_locked_v1');
       window.localStorage.removeItem('pkchat_local_profile_v1');
@@ -3820,7 +4348,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             c.dialCode === (matchedAccount.dialCode || matchedAccount.phoneCountryCode)
         ) || selectedCountryRef.current;
 
-      const resolvedName = (matchedAccount.displayName || 'PK Chat Member').trim().slice(0, 100);
+      const resolvedOldDisplay = resolveWhatsAppStyleDisplayName({
+        remoteName: matchedAccount.displayName,
+        phoneNumber: matchedAccount.phoneNumber,
+        email: matchedAccount.email,
+      });
+      const resolvedName = resolvedOldDisplay.displayName;
       const resolvedEmail = matchedAccount.email?.trim().toLowerCase() || undefined;
       const resolvedPhone = matchedAccount.phoneNumber || undefined;
       const resolvedAvatar = matchedAccount.avatarUrl || liveCaptureDataUrl || '';
@@ -3881,6 +4414,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       saveLocalProfileSnapshot({
         uid: targetUid,
         fullName: resolvedName,
+        hasCustomName: resolvedOldDisplay.hasCustomName,
         ...(resolvedPhone ? { phoneNumber: resolvedPhone } : {}),
         ...(resolvedAvatar ? { avatarUrl: resolvedAvatar } : {}),
         country: matchedCountry.name,
@@ -3997,7 +4531,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           ? normalizedPhone
           : '';
       const allowDiscovery = Boolean(validPhone) && (params.allowPhoneDiscovery ?? true);
-      const cleanName = params.fullName.trim().slice(0, 100) || 'PK Chat Member';
+      const resolvedOnboarding = resolveWhatsAppStyleDisplayName({
+        explicitName: params.fullName,
+        phoneNumber: validPhone,
+        email: supabaseUser?.email || userAccount?.email,
+      });
+      const cleanName = resolvedOnboarding.displayName;
       const onboardingNameSafety = detectExplicitSexualContent(cleanName);
       if (!onboardingNameSafety.safe) {
         throw new Error(
@@ -4009,7 +4548,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         params.avatarUrl &&
         !params.avatarUrl.includes('pk-chat-logo') &&
         !params.avatarUrl.includes('WhatsApp_Image_2026-11-14') &&
-        !params.avatarUrl.includes('WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5')
+        !params.avatarUrl.includes('WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5') &&
+        !params.avatarUrl.includes('WhatsApp_Image_2026-12-16_at_11.38.29_AM_25539e81')
           ? params.avatarUrl.slice(0, 200000)
           : '';
 
@@ -4044,6 +4584,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         saveLocalProfileSnapshot({
           uid: sbUid,
           fullName: cleanName,
+          hasCustomName: resolvedOnboarding.hasCustomName,
           ...(validPhone ? { phoneNumber: validPhone } : {}),
           ...(cleanAvatar ? { avatarUrl: cleanAvatar } : {}),
           country: params.country.name,
@@ -4324,7 +4865,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const uid = userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
       const savedSnap = saveLocalProfileSnapshot({
         uid,
-        ...(patch.fullName !== undefined ? { fullName: patch.fullName } : {}),
+        ...(patch.fullName !== undefined
+          ? {
+              fullName: patch.fullName,
+              hasCustomName: Boolean(patch.fullName.trim()),
+            }
+          : {}),
         ...(patch.about !== undefined ? { about: patch.about } : {}),
         ...(patch.bio !== undefined ? { bio: patch.bio } : {}),
         ...(patch.statusMessage !== undefined ? { statusMessage: patch.statusMessage } : {}),
@@ -4348,10 +4894,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           onlineStatus: 'online' as const,
         }),
         ...patch,
+        fullName: patch.fullName !== undefined ? savedSnap.fullName : (prev?.fullName || savedSnap.fullName),
       }));
       void saveProfileToSupabase({
         uid,
-        displayName: patch.fullName || savedSnap.fullName,
+        displayName: savedSnap.fullName,
         phoneNumber: userAccount?.phoneNumber || savedSnap.phoneNumber,
         avatarUrl: patch.avatarUrl ?? savedSnap.avatarUrl,
         about: patch.about ?? savedSnap.about,
@@ -4425,7 +4972,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         // Always persist profile immediately to localStorage & local state
         const savedSnap = saveLocalProfileSnapshot({
           uid,
-          ...(params.fullName !== undefined ? { fullName: params.fullName } : {}),
+          ...(params.fullName !== undefined
+            ? {
+                fullName: params.fullName,
+                hasCustomName: Boolean(params.fullName.trim()),
+              }
+            : {}),
           ...(cleanPhone !== undefined ? { phoneNumber: cleanPhone } : {}),
           ...(params.about !== undefined ? { about: params.about } : {}),
           ...(params.bio !== undefined ? { bio: params.bio } : {}),
@@ -4573,7 +5125,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       await saveProfileCustomization({ blockedUserIds: nextBlocked });
       setContacts((prev) => {
         const next = prev.map((c) => (c.contactUid === targetUid ? { ...c, blocked: true } : c));
-        saveLocalContacts(next);
+        saveLocalContacts(next, uid);
         return next;
       });
       await logSecurityEvent(
@@ -4602,7 +5154,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       await saveProfileCustomization({ blockedUserIds: nextBlocked });
       setContacts((prev) => {
         const next = prev.map((c) => (c.contactUid === targetUid ? { ...c, blocked: false } : c));
-        saveLocalContacts(next);
+        saveLocalContacts(next, uid);
         return next;
       });
     },
@@ -4678,7 +5230,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         const next = prev.some((c) => c.contactUid === params.contactUid)
           ? prev.map((c) => (c.contactUid === params.contactUid ? { ...c, ...record } : c))
           : [...prev, record];
-        saveLocalContacts(next);
+        saveLocalContacts(next, uid);
         return next;
       });
     },
@@ -4688,10 +5240,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const toggleBlockContact = useCallback(async (contactId: string, blocked: boolean) => {
     setContacts((prev) => {
       const next = prev.map((c) => (c.id === contactId ? { ...c, blocked } : c));
-      saveLocalContacts(next);
+      saveLocalContacts(next, activeOwnerUid);
       return next;
     });
-  }, []);
+  }, [activeOwnerUid]);
 
   const reportContact = useCallback(
     async (contactId: string, reason: string) => {
@@ -4699,12 +5251,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         const next = prev.map((c) =>
           c.id === contactId ? { ...c, reported: true, reportReason: reason.slice(0, 300) } : c
         );
-        saveLocalContacts(next);
+        saveLocalContacts(next, activeOwnerUid);
         return next;
       });
       await logSecurityEvent('ABUSE_REPORT_FILED', 'warning', `Contact ${contactId} reported: ${reason}`);
     },
-    [logSecurityEvent]
+    [activeOwnerUid, logSecurityEvent]
   );
 
   const linkPhoneForDiscovery = useCallback(
@@ -4890,7 +5442,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           },
           ...prev,
         ];
-        saveLocalDirectChats(next);
+        saveLocalDirectChats(next, uid);
         return next;
       });
       setActiveChatId(chatId);
@@ -4947,7 +5499,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
       const uid = userProfile?.uid || 'pkchat_local_user';
       const senderId = uid;
-      const senderName = userProfile?.fullName || 'PK User';
+      const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
       const senderLanguage = userProfile?.preferredLanguage || 'en';
 
       const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -5097,7 +5649,52 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // Publish live over Supabase Database + Realtime (non-blocking)
+      const resolvedMediaUrl =
+        params.mediaPreviewData &&
+        (params.mediaPreviewData.startsWith('https://') ||
+          ((params.messageType || 'text') === 'voice' &&
+            params.mediaPreviewData.startsWith('data:audio/') &&
+            params.mediaPreviewData.length <= 260_000))
+          ? params.mediaPreviewData
+          : undefined;
+
+      const queueForOfflineRetry = () => {
+        const queued = enqueueOfflineMessage({
+          messageId,
+          chatId: params.chatId,
+          chatType: params.chatType,
+          participantIds: params.participantIds,
+          senderId,
+          senderName,
+          senderLanguage,
+          messageType: params.messageType || 'text',
+          originalText: params.text.slice(0, 10000),
+          encryptedPayload,
+          e2eeEnabled: useE2ee,
+          mediaName: params.mediaName?.slice(0, 255),
+          mediaMimeType: params.mediaMimeType?.slice(0, 100),
+          mediaPreviewData: resolvedMediaUrl,
+          replyToId: params.replyToId,
+          replyToText: params.replyToText?.slice(0, 300),
+          forwardedFrom: params.forwardedFrom?.slice(0, 100),
+          burnAfterSeconds,
+          expiresAtMs,
+          queuedAtIso:
+            typeof localMsg.createdAt === 'string' && localMsg.createdAt
+              ? localMsg.createdAt
+              : new Date().toISOString(),
+        });
+        setOfflineQueuedRecords(queued);
+      };
+
+      const isCurrentlyOffline =
+        intentionalDataOff || (typeof navigator !== 'undefined' && navigator.onLine === false);
+      if (isCurrentlyOffline) {
+        queueForOfflineRetry();
+        return;
+      }
+
+      // Publish live over Supabase Database + Realtime in parallel; if delivery fails, auto-queue for retry
       void publishMessageToSupabase({
         messageId,
         chatId: params.chatId,
@@ -5110,18 +5707,23 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         originalText: params.text.slice(0, 10000),
         mediaName: params.mediaName?.slice(0, 255),
         mediaMimeType: params.mediaMimeType?.slice(0, 100),
-        mediaUrl:
-          params.mediaPreviewData && params.mediaPreviewData.startsWith('https://')
-            ? params.mediaPreviewData
-            : undefined,
+        mediaUrl: resolvedMediaUrl,
         replyToId: params.replyToId,
         replyToText: params.replyToText?.slice(0, 300),
         replyToSender: params.replyToSender?.slice(0, 100),
         occasionKey: params.occasionKey?.slice(0, 64),
         expiresAtMs,
-      });
+      })
+        .then((delivered) => {
+          if (!delivered) {
+            queueForOfflineRetry();
+          }
+        })
+        .catch(() => {
+          queueForOfflineRetry();
+        });
     },
-    [directoryProfiles, globalSecurityState.status, userProfile]
+    [directoryProfiles, globalSecurityState.status, intentionalDataOff, userProfile]
   );
 
   const editMessage = useCallback(
@@ -5328,7 +5930,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       void broadcastChatActivityToSupabase({
         chatId,
         userId: uid,
-        userName: userProfile?.fullName || 'PK Chat User',
+        userName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
         participantIds: resolvedParticipants,
         activity,
       });
@@ -5566,11 +6168,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   const addEmergencyContact = useCallback(
     async (contact: Omit<EmergencyContact, 'id' | 'userId' | 'createdAt'>) => {
-      if (isVipFounderFreeNumber(contact.phone)) {
-        throw new Error(
-          'VIP Founder numbers are reserved strictly for Subscription Free Access and cannot be used as SOS contacts.'
-        );
-      }
       if (isPreseededNonUserSosNumber(contact.phone)) {
         throw new Error(
           'PK Chat Personal SOS only notifies your own 3 personal contacts (public emergency hotlines like 119 or 1998 are not added).'
@@ -5591,7 +6188,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         if (prev.length >= 3) return prev;
         const next = [...prev, entry];
         try {
-          localStorage.setItem('pk_emergency_contacts_v1', JSON.stringify(next));
+          const storageKey = getEmergencyContactsStorageKey(uid);
+          if (storageKey) {
+            localStorage.setItem(storageKey, JSON.stringify(next));
+          }
         } catch {
           // ignore storage quota errors
         }
@@ -5605,13 +6205,16 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     setEmergencyContacts((prev) => {
       const next = prev.filter((ec) => ec.id !== id);
       try {
-        localStorage.setItem('pk_emergency_contacts_v1', JSON.stringify(next));
+        const storageKey = getEmergencyContactsStorageKey(activeOwnerUid);
+        if (storageKey) {
+          localStorage.setItem(storageKey, JSON.stringify(next));
+        }
       } catch {
         // ignore storage quota errors
       }
       return next;
     });
-  }, []);
+  }, [activeOwnerUid]);
 
   const clearAllEmergencyContacts = useCallback(async (): Promise<number> => {
     clearLegacySosPreseedCaches();
@@ -5619,36 +6222,17 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     setEmergencyContacts([]);
     try {
       localStorage.removeItem('pk_emergency_contacts_v1');
+      const storageKey = getEmergencyContactsStorageKey(activeOwnerUid);
+      if (storageKey) {
+        localStorage.removeItem(storageKey);
+      }
     } catch {
       // ignore storage errors
     }
     return deletedCount;
-  }, [emergencyContacts.length]);
+  }, [activeOwnerUid, emergencyContacts.length]);
 
-  // Keep VIP Founder numbers lifetime 100% free ($0.00 forever) even after 90-day (3-month) trial window
-  useEffect(() => {
-    const uid = supabaseUser?.id || userProfile?.uid;
-    const phone = userAccount?.phoneNumber || supabaseUser?.phone || '';
-    if (!uid || !isVipFounderFreeNumber(phone)) return;
-    if (
-      subscription &&
-      subscription.plan === 'free' &&
-      subscription.status === 'active' &&
-      subscription.monthlyPriceUsd === 0 &&
-      subscription.autoRenew === false
-    ) {
-      return;
-    }
-    setSubscription({
-      userId: uid,
-      plan: 'free',
-      status: 'active',
-      monthlyPriceUsd: 0,
-      autoRenew: false,
-      paymentMode: 'test',
-      currentPeriodEnd: '2099-12-31T23:59:59.000Z',
-    });
-  }, [subscription, supabaseUser?.id, supabaseUser?.phone, userAccount?.phoneNumber, userProfile?.uid]);
+  // Standard 1-year (365-day) free usage followed by $5/year via Google Play Billing applies to all accounts.
 
   const triggerSosAlert = useCallback(
     async (params: {
@@ -5698,7 +6282,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         void saveSosAlertToSupabase({
           alertId,
           userId: uid,
-          userName: userProfile?.fullName || 'PK User',
+          userName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
           latitude: lat,
           longitude: lng,
           accuracyMeters: consentedLocation?.accuracyMeters,
@@ -5718,7 +6302,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const nextAlert: SosAlert = {
         alertId,
         userId: uid,
-        userName: userProfile?.fullName || 'PK User',
+        userName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
         status: 'active',
         alertOrigin: 'user_generated',
         emergencyServicesNotified: false,
@@ -5922,7 +6506,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
       let safeNotifiedCount = 0;
       if (sendSafeAlert && uid) {
-        const senderName = userProfile?.fullName || 'PK CHAT User';
+        const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
         const safeText = `OK I AM SAFE ✅ — ${senderName} has resolved the active SOS alert and confirmed they are safe.`;
 
         // Notify up to 10 active direct chats / trusted contacts on PK CHAT
@@ -6104,7 +6688,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       if (uid) {
         await saveProfileToSupabase({
           uid,
-          displayName: userProfile?.fullName || 'PK Chat Member',
+          displayName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
           email: supabaseUser?.email || userAccount?.email || undefined,
           phoneNumber: userAccount?.phoneNumber || supabaseUser?.phone || undefined,
           country: userProfile?.country || selectedCountry.name,
@@ -6161,7 +6745,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setIncomingSosSiren((prev) => (prev && prev.alertId === alertId ? null : prev));
 
       if (!alertId || isSosAlertAcknowledged(alertId)) return;
-      const responderName = userProfile?.fullName || 'PK Chat Contact';
+      const responderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
       const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
       const nowIso = new Date().toISOString();
 
@@ -6685,7 +7269,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       latitude: consentedLocation?.latitude,
       longitude: consentedLocation?.longitude,
     });
-    const senderName = userProfile?.fullName || 'PK Chat User';
+    const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
     const senderPhone =
       sanitizePhoneForTel(userAccount?.phoneNumber || supabaseUser?.phone || initialLocalProfile.phoneNumber) ||
       userAccount?.phoneNumber ||
@@ -6836,7 +7420,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         longitude: consentedLocation?.longitude,
       });
       const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : '');
-      const senderName = userProfile?.fullName || 'PK Chat User';
+      const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
       const senderPhone =
         sanitizePhoneForTel(userAccount?.phoneNumber || supabaseUser?.phone || initialLocalProfile.phoneNumber) ||
         userAccount?.phoneNumber ||
@@ -7043,12 +7627,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const performSubscriptionAction = useCallback(
     async (
       action: 'start_trial' | 'subscribe_monthly' | 'subscribe_annual' | 'cancel' | 'verify_vip_founder',
-      provider = 'google_play_test'
+      provider = 'google_play_test',
+      playBillingPurchaseToken?: string
     ) => {
       const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid;
       if (!uid) return;
       const phoneCandidate = userAccount?.phoneNumber || supabaseUser?.phone || '';
-      const isVipLocal = isVipFounderFreeNumber(phoneCandidate);
       const fallbackTrialEnd = new Date(
         Date.now() + STANDARD_FREE_TRIAL_DAYS * 24 * 60 * 60 * 1000
       ).toISOString();
@@ -7060,6 +7644,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         plan?: string;
         status: string;
         monthlyPriceUsd?: number;
+        annualPriceUsd?: number;
         autoRenew: boolean;
         provider?: string;
         trialStartAt?: string;
@@ -7068,53 +7653,49 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         amountChargedUsd?: number;
         description: string;
       } = {
-        vipFounderBypass: isVipLocal,
-        plan: isVipLocal ? 'free' : action === 'start_trial' ? 'trial' : 'pro_monthly',
-        status: isVipLocal
-          ? 'active'
-          : action === 'cancel'
+        vipFounderBypass: false,
+        plan: action === 'start_trial' ? 'trial' : 'pro_monthly',
+        status:
+          action === 'cancel'
             ? 'cancelled'
             : action === 'start_trial'
               ? 'trialing'
               : 'active',
-        monthlyPriceUsd: isVipLocal ? 0 : 10,
-        autoRenew: isVipLocal ? false : action !== 'cancel',
+        monthlyPriceUsd: 5,
+        annualPriceUsd: 5,
+        autoRenew: action !== 'cancel',
         provider,
         trialStartAt: action === 'start_trial' ? new Date().toISOString() : undefined,
         trialEndAt: action === 'start_trial' ? fallbackTrialEnd : undefined,
-        currentPeriodEnd: isVipLocal
-          ? '2099-12-31T23:59:59.000Z'
-          : action === 'start_trial'
-            ? fallbackTrialEnd
-            : fallbackAnnualEnd,
-        amountChargedUsd: isVipLocal || action === 'start_trial' || action === 'cancel' ? 0 : 10,
-        description: isVipLocal
-          ? 'VIP Founder Lifetime 100% Free Access ($0)'
-          : action === 'start_trial'
-            ? 'PK CHAT 90-Day (3-Month) Free Trial'
+        currentPeriodEnd:
+          action === 'start_trial' ? fallbackTrialEnd : fallbackAnnualEnd,
+        amountChargedUsd: action === 'start_trial' || action === 'cancel' ? 0 : 5,
+        description:
+          action === 'start_trial'
+            ? 'PK CHAT 1-Year (365-Day) Free Usage Window'
             : action === 'cancel'
-              ? 'Subscription renewal cancelled'
-              : 'PK CHAT Annual Pro ($10/year)',
+              ? 'Subscription auto-renewal cancelled'
+              : 'PK CHAT Annual Subscription ($5.00/year via Google Play Billing)',
       };
       try {
         result = await validateSubscriptionAction({
           action,
           provider,
           phoneNumber: phoneCandidate || undefined,
+          playBillingPurchaseToken,
         });
       } catch {
-        // Static GitHub Pages / offline fallback uses deterministic schedule above
+        // Static / offline fallback uses deterministic 1-year -> $5/year schedule above
       }
-      const vipBypass = Boolean(result.vipFounderBypass || isVipLocal);
       const nextSub: SubscriptionRecord = {
         userId: uid,
-        plan: (vipBypass ? 'free' : result.plan || subscription?.plan || 'pro_monthly') as SubscriptionRecord['plan'],
-        status: (vipBypass ? 'active' : result.status) as SubscriptionRecord['status'],
-        monthlyPriceUsd: vipBypass ? 0 : result.monthlyPriceUsd ?? 10,
-        autoRenew: vipBypass ? false : result.autoRenew,
+        plan: (result.plan || subscription?.plan || 'pro_monthly') as SubscriptionRecord['plan'],
+        status: result.status as SubscriptionRecord['status'],
+        monthlyPriceUsd: result.annualPriceUsd ?? result.monthlyPriceUsd ?? 5,
+        autoRenew: result.autoRenew,
         paymentMode: 'test',
-        ...(result.trialStartAt && !vipBypass ? { trialStartAt: result.trialStartAt } : {}),
-        ...(result.trialEndAt && !vipBypass ? { trialEndAt: result.trialEndAt } : {}),
+        ...(result.trialStartAt ? { trialStartAt: result.trialStartAt } : {}),
+        ...(result.trialEndAt ? { trialEndAt: result.trialEndAt } : {}),
         ...(result.currentPeriodEnd ? { currentPeriodEnd: result.currentPeriodEnd } : {}),
       };
       setSubscription(nextSub);
@@ -7123,7 +7704,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         {
           paymentId,
           userId: uid,
-          amountUsd: vipBypass ? 0 : result.amountChargedUsd ?? 0,
+          amountUsd: result.amountChargedUsd ?? 0,
           currency: 'USD',
           status: 'succeeded_test',
           provider: (result.provider || 'google_play_test') as PaymentRecord['provider'],
@@ -7495,6 +8076,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       fileOrBlob?: File | Blob;
       directMediaUrl?: string;
       mimeTypeOverride?: string;
+      thumbnailDataUrl?: string;
       textContent?: string;
       backgroundColor?: string;
       fontStyle?: 'sans' | 'serif' | 'mono';
@@ -7503,6 +8085,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       excludedViewerIds?: string[];
       allowedViewerIds?: string[];
       onProgress?: (pct: number) => void;
+      onProgressDetail?: (detail: { pct: number; loadedBytes: number; totalBytes: number }) => void;
+      onStageChange?: (stage: string) => void;
+      signal?: AbortSignal;
     }): Promise<StatusUpdate> => {
       if (globalSecurityState.status === 'LOCKDOWN') {
         throw new Error('Posting Status updates is paused during Emergency Security Lockdown.');
@@ -7537,6 +8122,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
 
       let mediaUrl = '';
+      let thumbnailUrl =
+        params.thumbnailDataUrl && params.thumbnailDataUrl.startsWith('data:image/')
+          ? params.thumbnailDataUrl
+          : '';
       let mediaMimeType = '';
       let storagePath = '';
       if (params.mediaType !== 'text') {
@@ -7574,11 +8163,18 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
               mediaType: params.mediaType,
               fileOrBlob: params.fileOrBlob,
               mimeTypeOverride: params.mimeTypeOverride,
+              thumbnailDataUrl: thumbnailUrl || undefined,
               onProgress: params.onProgress,
+              onProgressDetail: params.onProgressDetail,
+              onStageChange: params.onStageChange,
+              signal: params.signal,
             });
             mediaUrl = uploaded.mediaUrl;
             mediaMimeType = uploaded.mediaMimeType;
             storagePath = uploaded.storagePath;
+            if (uploaded.thumbnailUrl) {
+              thumbnailUrl = uploaded.thumbnailUrl;
+            }
           } catch (uploadErr) {
             if (canUseDirectUrl) {
               mediaUrl = cleanDirectUrl;
@@ -7597,6 +8193,16 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         } else {
           throw new Error('Select a photo or record/select a video to post a media Status.');
         }
+
+        if (params.mediaType === 'video' && !thumbnailUrl) {
+          if (params.fileOrBlob) {
+            const extracted = await extractVideoThumbnailDataUrl(params.fileOrBlob, { timeoutMs: 2500 });
+            if (extracted.thumbnailDataUrl) thumbnailUrl = extracted.thumbnailDataUrl;
+          } else if (mediaUrl) {
+            const extracted = await extractVideoThumbnailDataUrl(mediaUrl, { timeoutMs: 2500 });
+            if (extracted.thumbnailDataUrl) thumbnailUrl = extracted.thumbnailDataUrl;
+          }
+        }
       } else {
         const cleanText = (params.textContent || '').trim();
         if (!cleanText) {
@@ -7609,7 +8215,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const createdStatus: StatusUpdate = {
         statusId,
         userId: uid,
-        authorName: (userProfile?.fullName || 'PK Chat User').slice(0, 100),
+        authorName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100),
         authorAvatar: profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '',
         mediaType: params.mediaType,
         ...(params.mediaType === 'text'
@@ -7620,6 +8226,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             }
           : {
               mediaUrl,
+              ...(thumbnailUrl ? { thumbnailUrl } : {}),
               mediaMimeType,
               storagePath,
               ...(params.caption?.trim() ? { caption: params.caption.trim().slice(0, 500) } : {}),
@@ -7669,7 +8276,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
       const record: StatusViewerRecord = {
         viewerId: uid,
-        viewerName: (userProfile?.fullName || 'PK Chat User').slice(0, 100),
+        viewerName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100),
         viewerAvatar: profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '',
         viewedAt: new Date().toISOString(),
       };
@@ -7709,7 +8316,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             ...existingViewers,
             {
               viewerId: uid,
-              viewerName: (userProfile?.fullName || 'PK Chat User').slice(0, 100),
+              viewerName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100),
               viewerAvatar: profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '',
               viewedAt: new Date().toISOString(),
             },
@@ -7721,7 +8328,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             ...(target.reactions || []).filter((r) => r.userId !== uid),
             {
               userId: uid,
-              userName: (userProfile?.fullName || 'PK Chat User').slice(0, 100),
+              userName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100),
               emoji: isHeartEmoji(cleanEmoji) ? '🩵' : cleanEmoji,
               reactedAt: new Date().toISOString(),
             },
@@ -7740,7 +8347,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         void saveStatusLikeToSupabase({
           statusId,
           userId: uid,
-          userName: (userProfile?.fullName || 'PK Chat User').slice(0, 100),
+          userName: getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100),
           userAvatar: profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '',
           emoji: '🩵',
         });
@@ -8028,7 +8635,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     try {
       for (const item of pending) {
         try {
-          await publishMessageToSupabase({
+          const itemMediaUrl =
+            item.mediaPreviewData &&
+            (item.mediaPreviewData.startsWith('https://') ||
+              (item.messageType === 'voice' &&
+                item.mediaPreviewData.startsWith('data:audio/') &&
+                item.mediaPreviewData.length <= 260_000))
+              ? item.mediaPreviewData
+              : undefined;
+          const ok = await publishMessageToSupabase({
             messageId: item.messageId,
             chatId: item.chatId,
             chatType: item.chatType,
@@ -8040,14 +8655,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             originalText: item.originalText,
             mediaName: item.mediaName,
             mediaMimeType: item.mediaMimeType,
-            mediaUrl:
-              item.mediaPreviewData && item.mediaPreviewData.startsWith('https://')
-                ? item.mediaPreviewData
-                : undefined,
+            mediaUrl: itemMediaUrl,
             replyToId: item.replyToId,
             replyToText: item.replyToText,
             expiresAtMs: item.expiresAtMs,
           });
+          if (!ok) {
+            break;
+          }
           const nextQueue = removeOfflineOutboxItem(item.messageId);
           setOfflineQueuedRecords(nextQueue);
           sentCount += 1;
@@ -8073,7 +8688,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
     window.addEventListener('online', handleOnline);
     return () => window.removeEventListener('online', handleOnline);
-  }, [flushOfflineOutbox, intentionalDataOff, supabaseConnected, supabaseUser?.id, userProfile?.uid]);
+  }, [
+    flushOfflineOutbox,
+    intentionalDataOff,
+    realtimeReconnectEpoch,
+    supabaseConnected,
+    supabaseUser?.id,
+    userProfile?.uid,
+  ]);
 
   const activeVisibleMessages = useMemo(() => {
     const uid = supabaseUser?.id || userProfile?.uid || (isLocalPreviewSession ? 'pkchat_preview_user' : undefined);
@@ -8263,6 +8885,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     sosAlerts,
     disasterAlerts,
     disasterFeedErrors,
+    disasterAlertsLastCheckedAt,
+    disasterAlertsRefreshing,
+    disasterApiUnreachable,
+    disasterCountryBriefing,
+    detectedNetworkCountry,
+    alertCountrySelection,
+    setAlertCountrySelection,
+    activeAlertScope,
     refreshDisasterAlerts,
     addEmergencyContact,
     removeEmergencyContact,

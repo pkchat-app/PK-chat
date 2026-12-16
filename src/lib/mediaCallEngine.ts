@@ -414,18 +414,19 @@ export function stopAndReleaseMediaStream(
 
 export interface PeerAutoReconnectCallbacks {
   onConnected?: () => void;
-  onReconnecting?: (attempt: number) => void;
+  onReconnecting?: (attempt: number, maxAttempts: number) => void;
   onReconnected?: () => void;
   onPermanentFailure?: () => void;
   onIceRestartOffer?: (offerSdp: string) => void;
   maxAttempts?: number;
   disconnectGraceMs?: number;
+  reconnectStallTimeoutMs?: number;
 }
 
 /**
  * Monitors an RTCPeerConnection for brief network drops ('disconnected' / 'failed')
  * and Wi-Fi <-> 4G/5G network interface switches, automatically triggering pc.restartIce()
- * and optional ICE-restart SDP renegotiation with bounded retries.
+ * and optional ICE-restart SDP renegotiation with bounded retries and stall recovery.
  * Returns a detach() function to cleanly remove all listeners and cancel timers on call end.
  */
 export function attachPeerAutoReconnect(
@@ -434,12 +435,15 @@ export function attachPeerAutoReconnect(
 ): () => void {
   const maxAttempts = callbacks.maxAttempts ?? 4;
   const disconnectGraceMs = callbacks.disconnectGraceMs ?? 2000;
+  const reconnectStallTimeoutMs = callbacks.reconnectStallTimeoutMs ?? 12000;
 
   let attempts = 0;
   let wasConnectedOnce = false;
   let disconnectTimer: number | null = null;
   let networkSwitchTimer: number | null = null;
+  let reconnectWatchdogTimer: number | null = null;
   let restartingSdp = false;
+  let permanentlyFailed = false;
   let detached = false;
 
   const clearTimer = () => {
@@ -451,16 +455,36 @@ export function attachPeerAutoReconnect(
       window.clearTimeout(networkSwitchTimer);
       networkSwitchTimer = null;
     }
+    if (reconnectWatchdogTimer !== null) {
+      window.clearTimeout(reconnectWatchdogTimer);
+      reconnectWatchdogTimer = null;
+    }
   };
 
   const triggerRestart = (reason: 'ice_drop' | 'network_switch' = 'ice_drop') => {
-    if (detached || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
+    if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
     if (reason === 'ice_drop' && attempts >= maxAttempts) {
+      permanentlyFailed = true;
+      clearTimer();
       callbacks.onPermanentFailure?.();
       return;
     }
     attempts = Math.min(maxAttempts, attempts + 1);
-    callbacks.onReconnecting?.(attempts);
+    callbacks.onReconnecting?.(attempts, maxAttempts);
+
+    if (reconnectWatchdogTimer !== null) {
+      window.clearTimeout(reconnectWatchdogTimer);
+    }
+    reconnectWatchdogTimer = window.setTimeout(() => {
+      reconnectWatchdogTimer = null;
+      if (detached || permanentlyFailed || pc.connectionState === 'closed') return;
+      const ice = pc.iceConnectionState;
+      const conn = pc.connectionState;
+      if (ice !== 'connected' && ice !== 'completed' && conn !== 'connected') {
+        triggerRestart('ice_drop');
+      }
+    }, reconnectStallTimeoutMs);
+
     try {
       if (typeof pc.restartIce === 'function') {
         pc.restartIce();
@@ -497,7 +521,7 @@ export function attachPeerAutoReconnect(
   };
 
   const evaluateState = () => {
-    if (detached) return;
+    if (detached || permanentlyFailed) return;
     const ice = pc.iceConnectionState;
     const conn = pc.connectionState;
 
@@ -522,7 +546,7 @@ export function attachPeerAutoReconnect(
     if ((ice === 'disconnected' || conn === 'disconnected') && disconnectTimer === null) {
       disconnectTimer = window.setTimeout(() => {
         disconnectTimer = null;
-        if (detached) return;
+        if (detached || permanentlyFailed) return;
         if (
           pc.iceConnectionState === 'disconnected' ||
           pc.iceConnectionState === 'failed' ||
@@ -536,14 +560,14 @@ export function attachPeerAutoReconnect(
   };
 
   const handleNetworkHandoff = () => {
-    if (detached || !wasConnectedOnce) return;
+    if (detached || permanentlyFailed || !wasConnectedOnce) return;
     if (networkSwitchTimer !== null) {
       window.clearTimeout(networkSwitchTimer);
     }
     // Brief debounce for OS interface settle during Wi-Fi <-> 4G/5G handoff
     networkSwitchTimer = window.setTimeout(() => {
       networkSwitchTimer = null;
-      if (detached || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
+      if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
       triggerRestart('network_switch');
     }, 600);
   };

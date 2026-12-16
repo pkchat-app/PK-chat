@@ -89,11 +89,11 @@ export function SettingsAboutScreen({
       <div className="w-full max-w-2xl mx-auto px-3 sm:px-5 py-6 space-y-5">
         {/* Compact App Identity Header */}
         <div className="flex flex-col items-center text-center py-2">
-          <div className="w-16 h-16 rounded-2xl overflow-hidden bg-[#01123A] p-0.5 ring-2 ring-[#0B57D0]/85 shadow-[0_8px_22px_rgba(11,87,208,0.22)] mb-3">
+          <div className="w-16 h-16 aspect-square rounded-2xl overflow-hidden bg-black shadow-[0_8px_22px_rgba(11,87,208,0.22)] mb-3">
             <img
               src={BRAND_LOGO_URL}
               alt="PK CHAT"
-              className="w-full h-full rounded-[14px] object-cover"
+              className="w-full h-full object-contain"
               referrerPolicy="no-referrer"
             />
           </div>

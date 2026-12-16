@@ -895,10 +895,10 @@ export function AdminDashboardView() {
           <div>
             <h2 className="text-base font-bold flex items-center gap-2">
               <ShieldAlert className="w-4 h-4 text-[#0284c7]" />
-              <span>Sponsored Ads Moderation &amp; Anti-False Report Verification</span>
+              <span>Paid Ad Status Quality Audit &amp; False-Report Protection</span>
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-400">
-              Flagged businesses are held safely in &quot;Under Review&quot; (no auto-ban from false reports). Dispatch an official Violation Warning Notice ONLY after verified violation review.
+              Confirmed fake advertisers receive a permanent ad ban. Confirmed false reporters receive an immediate account lock requiring the &quot;ஏன் இந்தப் பிழையைச் செய்தேன் / Why I made this mistake&quot; acknowledgement to reopen.
             </p>
           </div>
           <button
@@ -907,14 +907,14 @@ export function AdminDashboardView() {
             onClick={() => loadSponsoredAdsModeration()}
             className="px-3.5 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold"
           >
-            Refresh Ad Queue
+            Refresh Audit Queue
           </button>
         </div>
 
         <div className="p-4 rounded-2xl bg-[#eef8ff]/85 dark:bg-slate-950 border border-[#7dd3fc]/65 flex flex-wrap items-end gap-3 text-xs">
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Small Ad Tier (USD)
+              Single Ad (1–30s, USD)
             </label>
             <input
               type="number"
@@ -927,7 +927,7 @@ export function AdminDashboardView() {
           </div>
           <div>
             <label className="block font-semibold text-slate-700 mb-1">
-              Large Ad Tier (USD)
+              Two-Ad Pack / 31–60s (USD)
             </label>
             <input
               type="number"
@@ -953,7 +953,7 @@ export function AdminDashboardView() {
                 });
                 setAdPricingConfig(updated);
                 setAdModStatus(
-                  `Remote Play Billing pricing updated: Small=$${updated.smallAdPriceUsd}, Large=$${updated.largeAdPriceUsd}.`
+                  `Remote Play Billing pricing updated: Single=$${updated.smallAdPriceUsd}, Two-Ad Pack=$${updated.largeAdPriceUsd}.`
                 );
               } catch (err) {
                 setAdModStatus(err instanceof Error ? err.message : 'Unable to update pricing.');
@@ -967,7 +967,7 @@ export function AdminDashboardView() {
           </button>
           {adPricingConfig && (
             <span className="text-[11px] text-[#0284c7] font-mono">
-              Play Billing Lib {adPricingConfig.billingLibraryVersion} · SKUs: {adPricingConfig.smallAdSku} / {adPricingConfig.largeAdSku}
+              Play Billing Lib {adPricingConfig.billingLibraryVersion} · SKUs: {adPricingConfig.smallAdSku} / {adPricingConfig.largeAdSku} / {adPricingConfig.unlimitedAdSku}
             </span>
           )}
         </div>
@@ -977,7 +977,7 @@ export function AdminDashboardView() {
         <div className="space-y-2 max-h-56 overflow-y-auto text-xs">
           {adReviewQueue.length === 0 ? (
             <p className="text-slate-500">
-              No Sponsored Public Status listings currently queued for Under Review or violation triage.
+              No Paid Ad Status listings currently queued for Quality Audit review.
             </p>
           ) : (
             adReviewQueue.map((adItem) => (
@@ -990,7 +990,7 @@ export function AdminDashboardView() {
                     {adItem.businessName} — {adItem.title}
                   </p>
                   <p className="text-slate-600 dark:text-slate-400">
-                    Status: {adItem.status.toUpperCase()} · Reports: {adItem.reportCount} · Country: {adItem.targetCountry}
+                    Status: {adItem.status.toUpperCase()} · Reports: {adItem.reportCount} · Target: {adItem.targetCountry}
                   </p>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1001,12 +1001,15 @@ export function AdminDashboardView() {
                       setAdModBusy(true);
                       try {
                         const token = await getSupabaseAccessToken();
-                        await verifyAdViolationAdmin({
+                        const res = await verifyAdViolationAdmin({
                           adId: adItem.adId,
                           confirmedViolation: false,
+                          auditOutcome: 'confirmed_false_report',
                           idToken: token,
                         });
-                        setAdModStatus(`False reports dismissed for "${adItem.businessName}". Listing restored to active.`);
+                        setAdModStatus(
+                          `False report confirmed for "${adItem.businessName}". Ad restored & ${res.lockedFalseReporterUids?.length || 0} false reporter account(s) locked immediately.`
+                        );
                         await loadSponsoredAdsModeration();
                       } finally {
                         setAdModBusy(false);
@@ -1014,7 +1017,7 @@ export function AdminDashboardView() {
                     }}
                     className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold"
                   >
-                    Dismiss False Reports
+                    Confirm False Report (Lock Reporter)
                   </button>
                   <button
                     type="button"
@@ -1026,11 +1029,14 @@ export function AdminDashboardView() {
                         await verifyAdViolationAdmin({
                           adId: adItem.adId,
                           confirmedViolation: true,
-                          violationCategory: 'prohibited_scam' as AdReportCategory,
-                          evidenceSummary: `Admin moderation verified violation across ${adItem.reportCount} user report(s).`,
+                          auditOutcome: 'confirmed_fake_advertiser',
+                          violationCategory: 'fake_business' as AdReportCategory,
+                          evidenceSummary: `Quality Audit confirmed fake/fraudulent advertiser across ${adItem.reportCount} user report(s). Permanent ad ban applied.`,
                           idToken: token,
                         });
-                        setAdModStatus(`Violation confirmed for "${adItem.businessName}". Listing suspended & Violation Warning Notice sent.`);
+                        setAdModStatus(
+                          `Fake advertiser confirmed for "${adItem.businessName}". Listing removed & permanent ad ban enforced.`
+                        );
                         await loadSponsoredAdsModeration();
                       } finally {
                         setAdModBusy(false);
@@ -1038,7 +1044,7 @@ export function AdminDashboardView() {
                     }}
                     className="px-3 py-1.5 rounded-lg bg-rose-700 hover:bg-rose-800 text-white font-semibold"
                   >
-                    Verify Violation &amp; Send Warning
+                    Confirm Fake Advertiser (Permanent Ad Ban)
                   </button>
                 </div>
               </div>

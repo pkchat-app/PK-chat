@@ -10,7 +10,8 @@ export function sanitizeUserAvatarUrl(src?: string | null): string {
     trimmed === BRAND_LOGO_URL ||
     trimmed.includes('pk-chat-logo') ||
     trimmed.includes('WhatsApp_Image_2026-11-14') ||
-    trimmed.includes('WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5')
+    trimmed.includes('WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5') ||
+    trimmed.includes('WhatsApp_Image_2026-12-16_at_11.38.29_AM_25539e81')
   ) {
     return '';
   }
@@ -28,7 +29,14 @@ const AVATAR_TONES = [
 
 function getInitials(name?: string): string {
   const clean = (name || '').trim();
-  if (!clean) return '';
+  if (
+    !clean ||
+    /^friend$/i.test(clean) ||
+    /^pk\s*(?:chat\s*)?(user|member)$/i.test(clean) ||
+    /^\+?[\d\s().-]{5,}$/.test(clean)
+  ) {
+    return '';
+  }
   const parts = clean.split(/\s+/).filter(Boolean);
   if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
   return `${parts[0][0] || ''}${parts[parts.length - 1][0] || ''}`.toUpperCase();

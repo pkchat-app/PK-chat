@@ -15,15 +15,11 @@ export function isWebPreviewTestPhoneBypass(phoneE164: string): boolean {
   if (normalized !== WEB_PREVIEW_TEST_PHONE) return false;
   if (typeof window === 'undefined') return false;
   const host = (window.location?.hostname || '').toLowerCase();
-  const isPreviewHost =
-    host === 'localhost' ||
-    host === '127.0.0.1' ||
-    host.endsWith('.run.app') ||
-    host.endsWith('.web.app');
+  const isLocalhost = host === 'localhost' || host === '127.0.0.1';
   const isDevEnv =
     typeof import.meta !== 'undefined' &&
     Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
-  return isPreviewHost || isDevEnv;
+  return isLocalhost && isDevEnv;
 }
 
 export interface MappedPhoneAuthError {
@@ -290,7 +286,9 @@ export async function detectMultiLayerCountryContext(options?: {
       const lng = pos.coords.longitude;
       if (Number.isFinite(lat) && Number.isFinite(lng) && typeof fetch === 'function') {
         const gpsRes = await fetch(
-          `/api/geo/country?lat=${encodeURIComponent(lat.toFixed(4))}&lng=${encodeURIComponent(lng.toFixed(4))}`,
+          resolveApiUrl(
+            `/api/geo/country?lat=${encodeURIComponent(lat.toFixed(4))}&lng=${encodeURIComponent(lng.toFixed(4))}`
+          ),
           { headers: { Accept: 'application/json' } }
         );
         if (gpsRes.ok) {

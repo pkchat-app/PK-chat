@@ -51,11 +51,11 @@ export function StoreDownloadModal({
       <div className="max-w-2xl w-full max-h-[88vh] flex flex-col rounded-3xl bg-[#e6f4ff]/88 dark:bg-slate-900/92 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 shadow-2xl overflow-hidden">
         <div className="px-6 py-4 bg-gradient-to-r from-[#0284c7] to-[#0369a1] text-white flex items-center justify-between">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-2xl bg-[#01123A] p-0.5 ring-2 ring-[#38bdf8]/85 shadow-[0_0_16px_rgba(56,189,248,0.5)] shrink-0">
+            <div className="w-11 h-11 aspect-square rounded-xl overflow-hidden bg-black shadow-[0_0_16px_rgba(56,189,248,0.5)] shrink-0">
               <img
                 src={BRAND_LOGO_URL}
                 alt="PK Chat App Icon"
-                className="w-full h-full rounded-[14px] object-cover"
+                className="w-full h-full object-contain"
                 referrerPolicy="no-referrer"
               />
             </div>
@@ -257,7 +257,7 @@ export function StoreDownloadModal({
                     Google Play Console Payouts (Google Play Store Billing ONLY)
                   </p>
                   <p>
-                    Google Play Console → Setup → Payments profile → Add merchant bank account &amp; tax verification for $10/yr subscriptions (after 90-day / 3-month free trial), $5/$10 ads, and $100/yr Unlimited Ads &amp; Videos.
+                    Google Play Console → Setup → Payments profile → Add merchant bank account &amp; tax verification for $5/yr subscriptions (after 1-year free app usage), $5 single / $10 two-ad Paid Ad Statuses, and $100 for 2 months Unlimited Ad Statuses.
                   </p>
                 </div>
               </div>

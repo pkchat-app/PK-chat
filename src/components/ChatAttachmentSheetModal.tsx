@@ -222,9 +222,9 @@ export function ChatAttachmentSheetModal({
       const existing = byKey.get(p.uid);
       byKey.set(p.uid, {
         id: p.uid,
-        name: existing?.name || p.fullName || 'PK Chat User',
+        name: existing?.name || p.fullName || 'Friend',
         phone: existing?.phone || '',
-        subtitle: existing?.subtitle || p.country || 'PK Chat User',
+        subtitle: existing?.subtitle || p.country || 'PK CHAT Contact',
         avatar: existing?.avatar || p.avatarUrl,
       });
     });

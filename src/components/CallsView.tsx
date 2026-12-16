@@ -54,6 +54,7 @@ import { usePkChat } from '../context/PkChatContext';
 import { useAppI18n } from '../lib/i18n';
 import { synthesizeTranslatedSpeech } from '../lib/api';
 import {
+  checkCallMediaPermissions,
   ensureFeaturePermissions,
   formatMediaPermissionError,
   isNativeAndroidBridgeAvailable,
@@ -101,6 +102,7 @@ import {
 } from '../lib/mediaCallEngine';
 import { resolveOrderedCallParticipants } from '../lib/callSignaling';
 import { isValidVerifiedPhone } from '../lib/phoneAuth';
+import { getDialpadContactsStorageKey } from '../lib/pkLocalProfile';
 import { isTempTestContactUid } from '../lib/tempTestChat';
 import { LiveCallTurnEntry, SpeakingSpeedOption } from '../types/pkchat';
 
@@ -159,11 +161,11 @@ export function CallsView() {
 
   const { t } = useAppI18n();
   const isVideo = activeScreen === 'video_call';
-  const [callState, setCallState] = useState<'idle' | 'connecting' | 'active' | 'ended'>('idle');
+  const [callState, setCallState] = useState<'idle' | 'connecting' | 'ringing' | 'active' | 'reconnecting' | 'ended'>('idle');
   const [durationSec, setDurationSec] = useState(0);
   const [micMuted, setMicMuted] = useState(false);
   const [speakerOn, setSpeakerOn] = useState<boolean>(() => isVideo);
-  const [callStatusLabel, setCallStatusLabel] = useState<'Idle' | 'Offline' | 'Calling...' | 'Ringing...' | 'Connected' | 'Declined' | 'Call Ended'>('Idle');
+  const [callStatusLabel, setCallStatusLabel] = useState<'Idle' | 'Offline' | 'Connecting...' | 'Calling...' | 'Ringing...' | 'Connected' | 'Reconnecting...' | 'Declined' | 'Call Ended'>('Idle');
   const [cameraOff, setCameraOff] = useState(!isVideo);
   const [silentBeautyFilter, setSilentBeautyFilter] = useState<string>(() =>
     buildSilentBeautyCssFilter(computeSilentNaturalLightProfile(null, userProfile?.fullName))
@@ -222,27 +224,42 @@ export function CallsView() {
   const [saveContactNotice, setSaveContactNotice] = useState<string | null>(null);
   const [savedDialContacts, setSavedDialContacts] = useState<
     Array<{ id: string; name: string; phone: string }>
-  >(() => {
+  >([]);
+
+  useEffect(() => {
     try {
-      const raw = localStorage.getItem('pk_dialpad_saved_contacts');
-      if (!raw) return [];
+      const storageKey = getDialpadContactsStorageKey(userProfile?.uid);
+      if (!storageKey) {
+        setSavedDialContacts([]);
+        return;
+      }
+      const raw = localStorage.getItem(storageKey);
+      if (!raw) {
+        setSavedDialContacts([]);
+        return;
+      }
       const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed
-        .filter((item): item is { id?: string; name?: string; phone?: string } => Boolean(item && typeof item === 'object'))
-        .map((item, idx) => ({
-          id:
-            typeof item.id === 'string' && item.id.trim()
-              ? item.id.trim()
-              : `dc_local_${idx}_${String(item.phone || item.name || idx).replace(/\W+/g, '')}`,
-          name: String(item.name || 'Saved Contact').trim(),
-          phone: String(item.phone || '').trim(),
-        }))
-        .filter((item) => Boolean(item.phone || item.name));
+      if (!Array.isArray(parsed)) {
+        setSavedDialContacts([]);
+        return;
+      }
+      setSavedDialContacts(
+        parsed
+          .filter((item): item is { id?: string; name?: string; phone?: string } => Boolean(item && typeof item === 'object'))
+          .map((item, idx) => ({
+            id:
+              typeof item.id === 'string' && item.id.trim()
+                ? item.id.trim()
+                : `dc_local_${idx}_${String(item.phone || item.name || idx).replace(/\W+/g, '')}`,
+            name: String(item.name || 'Saved Contact').trim(),
+            phone: String(item.phone || '').trim(),
+          }))
+          .filter((item) => Boolean(item.phone || item.name))
+      );
     } catch {
-      return [];
+      setSavedDialContacts([]);
     }
-  });
+  }, [userProfile?.uid]);
   const [dialSearchQuery, setDialSearchQuery] = useState('');
   const [dialerPickerTab, setDialerPickerTab] = useState<'keypad' | 'contacts'>('keypad');
   const [callLinkNotice, setCallLinkNotice] = useState<string | null>(null);
@@ -304,7 +321,8 @@ export function CallsView() {
     lastSeenText?: string;
     country?: string;
   } | null>(null);
-  const [callPhase, setCallPhase] = useState<'idle' | 'ringing' | 'connected'>('idle');
+  const [callPhase, setCallPhase] = useState<'idle' | 'connecting' | 'ringing' | 'connected' | 'reconnecting' | 'ended'>('idle');
+  const [reconnectingAttempt, setReconnectingAttempt] = useState<{ attempt: number; maxAttempts: number } | null>(null);
   const [isLocalPreview, setIsLocalPreview] = useState(false);
   const [showCallOverlay, setShowCallOverlay] = useState(false);
   const [showCaptionsInOverlay, setShowCaptionsInOverlay] = useState(true);
@@ -330,6 +348,7 @@ export function CallsView() {
   const recorderOwnStreamRef = useRef<MediaStream | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const isUnmountedRef = useRef(false);
+  const callAttemptIdRef = useRef(0);
   const tempTestCallTimersRef = useRef<number[]>([]);
   const [liveMicTrackReady, setLiveMicTrackReady] = useState(false);
   const [liveCamTrackReady, setLiveCamTrackReady] = useState(false);
@@ -353,6 +372,8 @@ export function CallsView() {
   const speechRestartTimerRef = useRef<number | null>(null);
   const callStateRef = useRef(callState);
   callStateRef.current = callState;
+  const callPhaseRef = useRef(callPhase);
+  callPhaseRef.current = callPhase;
   const isLocalPreviewRef = useRef(isLocalPreview);
   isLocalPreviewRef.current = isLocalPreview;
 
@@ -706,9 +727,18 @@ export function CallsView() {
   }, [translateTurnBySequence]);
 
   useEffect(() => {
-    if (callState !== 'active') return;
+    if (callState !== 'active' && callState !== 'reconnecting') return;
     const t = setInterval(() => setDurationSec((s) => s + 1), 1000);
     return () => clearInterval(t);
+  }, [callState]);
+
+  useEffect(() => {
+    if (callState !== 'ended') return;
+    const resetTimer = window.setTimeout(() => {
+      setCallState((prev) => (prev === 'ended' ? 'idle' : prev));
+      setCallPhase((prev) => (prev === 'ended' ? 'idle' : prev));
+    }, 1200);
+    return () => window.clearTimeout(resetTimer);
   }, [callState]);
 
   useEffect(() => {
@@ -1412,10 +1442,49 @@ export function CallsView() {
     stopAndroidCallForegroundService();
   }, [stopCallRecording, stopContinuousSpeechRecognition, stopTrickleIceSync]);
 
+  const handlePermanentCallFailure = useCallback(
+    (failedCallId?: string | null, participants?: string[]) => {
+      callAttemptIdRef.current += 1;
+      clearTempTestCallTimers();
+      stopMediaTracks();
+      setReconnectingAttempt(null);
+      setLiveMicTrackReady(false);
+      setLiveCamTrackReady(false);
+      setIsLocalPreview(false);
+      setShowCallOverlay(false);
+      setActiveDialedTarget(null);
+      setActiveCallId(null);
+      setCallPhase('ended');
+      setCallStatusLabel('Call Ended');
+      setCallState('ended');
+      setMediaError('Call connection lost after network drops. Please check your connection and try again.');
+      const cid = failedCallId || sessionCallIdRef.current || activeCallIdRef.current;
+      sessionCallIdRef.current = null;
+      if (cid && !cid.startsWith('temp_test_call_')) {
+        void updateCallStatusRef.current(cid, 'ended', durationSec, undefined, undefined, participants).catch(() => {});
+      }
+    },
+    [clearTempTestCallTimers, durationSec, setActiveCallId, stopMediaTracks]
+  );
+
   useEffect(() => {
     isUnmountedRef.current = false;
+    const handlePageHide = () => {
+      const cid = sessionCallIdRef.current;
+      if (cid || callPhaseRef.current !== 'idle') {
+        callAttemptIdRef.current += 1;
+        clearTempTestCallTimers();
+        stopMediaTracks();
+        if (cid && !cid.startsWith('temp_test_call_')) {
+          void updateCallStatusRef.current(cid, 'ended', 0).catch(() => {});
+        }
+        sessionCallIdRef.current = null;
+      }
+    };
+    window.addEventListener('pagehide', handlePageHide);
     return () => {
       isUnmountedRef.current = true;
+      window.removeEventListener('pagehide', handlePageHide);
       clearTempTestCallTimers();
       stopMediaTracks();
     };
@@ -1604,19 +1673,22 @@ export function CallsView() {
   const lastSentAnswerSdpRef = useRef<string | null>(null);
   const lastAppliedAnswerSdpRef = useRef<string | null>(null);
 
-  // Requests Android runtime permissions automatically and acquires crystal-clear AEC/NS/AGC audio
-  // + adaptive HD video tracks with progressive fallback so repeated calls never fail.
+  // Requests Android runtime permissions automatically, runs preflight permission checks, and acquires
+  // crystal-clear AEC/NS/AGC audio + adaptive HD video tracks with progressive fallback.
   const acquireCallMediaStream = useCallback(
     async (
       wantVideo: boolean,
       facing: 'front' | 'back'
     ): Promise<{ stream: MediaStream | null; errorMessage: string | null }> => {
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      const preflight = await checkCallMediaPermissions(wantVideo);
+      if (!preflight.mediaDevicesAvailable) {
         return {
           stream: null,
-          errorMessage: wantVideo
-            ? 'Camera & microphone access is unavailable in this browser context. Open PK Chat over HTTPS or on Android and grant Camera + Microphone permissions.'
-            : 'Microphone access is unavailable in this browser context. Open PK Chat over HTTPS or on Android and grant Microphone permission.',
+          errorMessage:
+            preflight.warningMessage ||
+            (wantVideo
+              ? 'Camera & microphone access is unavailable in this browser context.'
+              : 'Microphone access is unavailable in this browser context.'),
         };
       }
 
@@ -1642,7 +1714,8 @@ export function CallsView() {
       const fallbackMessage =
         permCheck.nativeAndroid && !permCheck.granted && permCheck.deniedMessage
           ? permCheck.deniedMessage
-          : formatMediaPermissionError(result.lastError, wantVideo ? 'camera_and_mic' : 'microphone');
+          : preflight.warningMessage ||
+            formatMediaPermissionError(result.lastError, wantVideo ? 'camera_and_mic' : 'microphone');
       return { stream: null, errorMessage: fallbackMessage };
     },
     [lowBandwidth, noiseReduction]
@@ -1654,9 +1727,14 @@ export function CallsView() {
       remoteOfferSdp: string,
       calleeParticipants: string[],
       localStream: MediaStream | null,
-      wantVideo: boolean
+      wantVideo: boolean,
+      attemptId?: number
     ) => {
       if (typeof RTCPeerConnection === 'undefined' || !remoteOfferSdp) return;
+      const isCancelledAttempt = () =>
+        isUnmountedRef.current ||
+        sessionCallIdRef.current !== callId ||
+        (attemptId !== undefined && callAttemptIdRef.current !== attemptId);
       try {
         awaitingInitialOfferCallIdRef.current = null;
         stopTrickleIceSync();
@@ -1664,6 +1742,7 @@ export function CallsView() {
         peerReconnectDetachRef.current = null;
         pcRef.current?.close();
         const rtcConfig = await fetchServerRtcPeerConfiguration();
+        if (isCancelledAttempt()) return;
         const pc = new RTCPeerConnection(rtcConfig);
         pcRef.current = pc;
         attachRemoteTracksToPeerConnection(pc);
@@ -1679,7 +1758,9 @@ export function CallsView() {
         };
         peerReconnectDetachRef.current = attachPeerAutoReconnect(pc, {
           onConnected: () => {
+            if (isCancelledAttempt()) return;
             stopOutgoingRingbackLoop();
+            setReconnectingAttempt(null);
             setCallState('active');
             setCallPhase('connected');
             setCallStatusLabel('Connected');
@@ -1687,11 +1768,23 @@ export function CallsView() {
               remoteAudioRef.current.play().catch(() => {});
             }
           },
-          onReconnecting: () => {
-            setCallStatusLabel('Calling...');
+          onReconnecting: (attempt, maxAttempts) => {
+            if (isCancelledAttempt()) return;
+            setReconnectingAttempt({ attempt, maxAttempts });
+            setCallState('reconnecting');
+            setCallPhase('reconnecting');
+            setCallStatusLabel('Reconnecting...');
           },
           onReconnected: () => {
+            if (isCancelledAttempt()) return;
+            setReconnectingAttempt(null);
+            setCallState('active');
+            setCallPhase('connected');
             setCallStatusLabel('Connected');
+          },
+          onPermanentFailure: () => {
+            if (isCancelledAttempt()) return;
+            handlePermanentCallFailure(callId, calleeParticipants);
           },
           onIceRestartOffer: (restartSdp) => {
             lastSentOfferSdpRef.current = restartSdp;
@@ -1720,13 +1813,21 @@ export function CallsView() {
         await pc.setRemoteDescription(
           new RTCSessionDescription({ type: 'offer', sdp: remoteOfferSdp })
         );
+        if (isCancelledAttempt()) {
+          pc.close();
+          return;
+        }
         lastAppliedOfferSdpRef.current = remoteOfferSdp;
         await flushPendingRemoteIce(pc);
         const answer = await pc.createAnswer();
+        if (isCancelledAttempt()) {
+          pc.close();
+          return;
+        }
         await pc.setLocalDescription(answer);
         await waitForIceGatheringComplete(pc, 1200);
         const finalAnswerSdp = pc.localDescription?.sdp || answer.sdp;
-        if (!isUnmountedRef.current && sessionCallIdRef.current === callId) {
+        if (!isCancelledAttempt()) {
           lastSentAnswerSdpRef.current = finalAnswerSdp || null;
           await updateCallStatusRef.current(
             callId,
@@ -1736,22 +1837,27 @@ export function CallsView() {
             undefined,
             calleeParticipants
           );
+        } else {
+          pc.close();
         }
       } catch {
-        // Even if WebRTC answer fails on restricted browser, keep active call status clean
-        void updateCallStatusRef.current(
-          callId,
-          'active',
-          0,
-          undefined,
-          undefined,
-          calleeParticipants
-        ).catch(() => {});
+        if (!isCancelledAttempt()) {
+          // Even if WebRTC answer fails on restricted browser, keep active call status clean
+          void updateCallStatusRef.current(
+            callId,
+            'active',
+            0,
+            undefined,
+            undefined,
+            calleeParticipants
+          ).catch(() => {});
+        }
       }
     },
     [
       attachRemoteTracksToPeerConnection,
       flushPendingRemoteIce,
+      handlePermanentCallFailure,
       publishLocalIceCandidate,
       startTrickleIceSync,
       stopTrickleIceSync,
@@ -1772,10 +1878,12 @@ export function CallsView() {
       isSimulated?: boolean;
       answeredAtMs?: number;
     }) => {
+      const attemptId = ++callAttemptIdRef.current;
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       setMediaError(null);
       setTranslationAlert(null);
+      setReconnectingAttempt(null);
       seenRemoteTurnIdsRef.current.clear();
       setRemoteLangSynced(false);
       setRemotePeerCountry(null);
@@ -1841,13 +1949,13 @@ export function CallsView() {
         number: callerPhone || 'PK Chat Member',
         initials,
         onlineStatus: 'online',
-        lastSeenText: 'Connected',
+        lastSeenText: 'Connecting...',
       });
       setShowDialPad(false);
       setIsLocalPreview(false);
-      setCallPhase('connected');
-      setCallStatusLabel('Connected');
-      setCallState('active');
+      setCallPhase(handoff.isSimulated ? 'connected' : 'connecting');
+      setCallStatusLabel(handoff.isSimulated ? 'Connected' : 'Connecting...');
+      setCallState(handoff.isSimulated ? 'active' : 'connecting');
       setDurationSec(0);
       setCameraOff(!wantVideo);
       setSpeakerOn(wantVideo);
@@ -1863,8 +1971,8 @@ export function CallsView() {
       let localStream = streamRef.current;
       if (!localStream) {
         const acquired = await acquireCallMediaStream(wantVideo, 'front');
-        if (isUnmountedRef.current) {
-          acquired.stream?.getTracks().forEach((t) => t.stop());
+        if (isUnmountedRef.current || callAttemptIdRef.current !== attemptId) {
+          stopAndReleaseMediaStream(acquired.stream);
           return;
         }
         if (acquired.errorMessage) {
@@ -1883,6 +1991,14 @@ export function CallsView() {
         }
       }
 
+      // Transition to active UI once media is ready (or keep connecting until WebRTC connects if offer present)
+      if (!isUnmountedRef.current && callAttemptIdRef.current === attemptId) {
+        setCallPhase('connected');
+        setCallStatusLabel('Connected');
+        setCallState('active');
+        setActiveDialedTarget((prev) => (prev ? { ...prev, lastSeenText: 'Connected' } : prev));
+      }
+
       // Complete real two-way WebRTC answer handshake + trickle ICE when offerSdp is present
       if (!handoff.isSimulated && typeof RTCPeerConnection !== 'undefined') {
         const recordFromStore = callRecordsRef.current.find((c) => c.callId === handoff.callId);
@@ -1898,7 +2014,8 @@ export function CallsView() {
             remoteOfferSdp,
             calleeParticipants,
             localStream,
-            wantVideo
+            wantVideo,
+            attemptId
           );
         } else {
           // Wait for offerSdp to arrive via Supabase activeCall listener
@@ -2113,8 +2230,12 @@ export function CallsView() {
     },
     callTypeOverride?: 'audio' | 'video'
   ) => {
+    const attemptId = ++callAttemptIdRef.current;
+    const isAttemptAborted = () =>
+      isUnmountedRef.current || callAttemptIdRef.current !== attemptId;
     const targetIsVideo = callTypeOverride ? callTypeOverride === 'video' : isVideo;
     setMediaError(null);
+    setReconnectingAttempt(null);
 
     const isTempTestEarlyTarget =
       isTempTestContactUid(targetOverride?.targetUid) ||
@@ -2328,8 +2449,8 @@ export function CallsView() {
     setShowDialPad(false);
     setVideoHudControlsOpen(false);
     setShowCaptionsInOverlay(true);
-    setCallStatusLabel('Calling...');
-    setCallPhase('ringing');
+    setCallStatusLabel('Connecting...');
+    setCallPhase('connecting');
     setShowCallOverlay(true);
     setDurationSec(0);
     setCallState('connecting');
@@ -2347,7 +2468,7 @@ export function CallsView() {
       if (targetPhone) {
         triggerOfflineSimSmsSos({
           recipients: [targetPhone],
-          senderName: userProfile?.fullName || 'PK Chat User',
+          senderName: userProfile?.fullName || userAccount?.phoneNumber || 'Friend',
           note: `Calling... via Offline SIM Fallback (${targetIsVideo ? 'Video' : 'Voice'})`,
         });
       }
@@ -2370,6 +2491,10 @@ export function CallsView() {
 
     try {
       const acquired = await acquireCallMediaStream(targetIsVideo, activeFacing);
+      if (isAttemptAborted()) {
+        stopAndReleaseMediaStream(acquired.stream);
+        return;
+      }
       if (acquired.errorMessage) {
         setMediaError(acquired.errorMessage);
       }
@@ -2404,7 +2529,7 @@ export function CallsView() {
         sessionCallIdRef.current = `temp_test_call_${Date.now()}`;
         setCallStatusLabel('Calling...');
         setCallPhase('ringing');
-        setCallState('connecting');
+        setCallState('ringing');
 
         const tRing = window.setTimeout(() => {
           if (isUnmountedRef.current || !sessionCallIdRef.current?.startsWith('temp_test_call_')) return;
@@ -2431,6 +2556,10 @@ export function CallsView() {
         peerReconnectDetachRef.current = null;
         pcRef.current?.close();
         const rtcConfig = await fetchServerRtcPeerConfiguration();
+        if (isAttemptAborted()) {
+          stopAndReleaseMediaStream(stream);
+          return;
+        }
         const pc = new RTCPeerConnection(rtcConfig);
         attachRemoteTracksToPeerConnection(pc);
         pc.onicecandidate = (event) => {
@@ -2444,7 +2573,9 @@ export function CallsView() {
           }
         };
         const markPeerConnected = () => {
+          if (isAttemptAborted()) return;
           stopOutgoingRingbackLoop();
+          setReconnectingAttempt(null);
           setIsLocalPreview(false);
           setCallState('active');
           setCallPhase('connected');
@@ -2455,11 +2586,24 @@ export function CallsView() {
         };
         peerReconnectDetachRef.current = attachPeerAutoReconnect(pc, {
           onConnected: markPeerConnected,
-          onReconnecting: () => {
-            setCallStatusLabel('Calling...');
+          onReconnecting: (attempt, maxAttempts) => {
+            if (isAttemptAborted()) return;
+            setReconnectingAttempt({ attempt, maxAttempts });
+            setCallState('reconnecting');
+            setCallPhase('reconnecting');
+            setCallStatusLabel('Reconnecting...');
           },
           onReconnected: () => {
+            if (isAttemptAborted()) return;
+            setReconnectingAttempt(null);
+            setCallState('active');
+            setCallPhase('connected');
             setCallStatusLabel('Connected');
+          },
+          onPermanentFailure: () => {
+            if (isAttemptAborted()) return;
+            const activeCid = sessionCallIdRef.current || activeCallIdRef.current;
+            handlePermanentCallFailure(activeCid, activeIceMetaRef.current?.participantIds);
           },
           onIceRestartOffer: (restartSdp) => {
             const activeCid = sessionCallIdRef.current || activeCallIdRef.current;
@@ -2487,8 +2631,18 @@ export function CallsView() {
           }
         }
         const offer = await pc.createOffer();
+        if (isAttemptAborted()) {
+          pc.close();
+          stopAndReleaseMediaStream(stream);
+          return;
+        }
         await pc.setLocalDescription(offer);
         await waitForIceGatheringComplete(pc, 1200);
+        if (isAttemptAborted()) {
+          pc.close();
+          stopAndReleaseMediaStream(stream);
+          return;
+        }
         pcRef.current = pc;
         offerSdp = pc.localDescription?.sdp || offer.sdp;
         lastSentOfferSdpRef.current = offerSdp || null;
@@ -2497,9 +2651,16 @@ export function CallsView() {
         lastAppliedAnswerSdpRef.current = null;
       }
     } catch (mediaErr) {
-      setMediaError(
-        formatMediaPermissionError(mediaErr, targetIsVideo ? 'camera_and_mic' : 'microphone')
-      );
+      if (!isAttemptAborted()) {
+        setMediaError(
+          formatMediaPermissionError(mediaErr, targetIsVideo ? 'camera_and_mic' : 'microphone')
+        );
+      }
+    }
+
+    if (isAttemptAborted()) {
+      stopMediaTracks();
+      return;
     }
 
     try {
@@ -2555,11 +2716,17 @@ export function CallsView() {
         targetName: sanitizeCallLabel(resolvedLabel),
         targetPhone: resolvedNumber,
       });
+      if (isAttemptAborted()) {
+        void updateCallStatusRef.current(createdCall.callId, 'ended', 0, undefined, undefined, finalParticipants).catch(() => {});
+        stopMediaTracks();
+        return;
+      }
       sessionCallIdRef.current = createdCall.callId;
-      // Stay honestly on "Calling..." until receiver's device acknowledges receipt via `call-ringing-ack`
-      setCallStatusLabel(
-        ringingAckCallIds.includes(createdCall.callId) ? 'Ringing...' : 'Calling...'
-      );
+      // Transition cleanly from Connecting... -> Calling.../Ringing...
+      const alreadyRinging = ringingAckCallIds.includes(createdCall.callId);
+      setCallPhase('ringing');
+      setCallState('ringing');
+      setCallStatusLabel(alreadyRinging ? 'Ringing...' : 'Calling...');
       if (pcRef.current) {
         startTrickleIceSync(createdCall.callId, finalParticipants, pcRef.current);
       }
@@ -2579,14 +2746,16 @@ export function CallsView() {
       stopOutgoingRingbackLoop();
       sessionCallIdRef.current = null;
       stopMediaTracks();
-      setMediaError(
-        callErr instanceof Error ? callErr.message : 'Unable to start call right now.'
-      );
-      setIsLocalPreview(false);
-      setCallPhase('idle');
-      setCallStatusLabel('Idle');
-      setShowCallOverlay(false);
-      setCallState('idle');
+      if (!isAttemptAborted()) {
+        setMediaError(
+          callErr instanceof Error ? callErr.message : 'Unable to start call right now.'
+        );
+        setIsLocalPreview(false);
+        setCallPhase('idle');
+        setCallStatusLabel('Idle');
+        setShowCallOverlay(false);
+        setCallState('idle');
+      }
     }
   }, [
     acquireCallMediaStream,
@@ -2748,6 +2917,7 @@ export function CallsView() {
   }, [activeCall?.callId, activeCall?.participantIds, cameraFacing, durationSec, setActiveScreen]);
 
   const handleEndCall = async () => {
+    callAttemptIdRef.current += 1;
     clearTempTestCallTimers();
     stopOutgoingRingbackLoop();
     sentenceBufferRef.current?.flushNow();
@@ -2763,11 +2933,12 @@ export function CallsView() {
     lastSentAnswerSdpRef.current = null;
     lastAppliedAnswerSdpRef.current = null;
     stopMediaTracks();
+    setReconnectingAttempt(null);
     setLiveMicTrackReady(false);
     setLiveCamTrackReady(false);
     setIsLocalPreview(false);
-    setCallPhase('idle');
-    setCallStatusLabel('Idle');
+    setCallPhase('ended');
+    setCallStatusLabel('Call Ended');
     setShowCallOverlay(false);
     setActiveDialedTarget(null);
     setActiveCallId(null);
@@ -2786,7 +2957,7 @@ export function CallsView() {
     const nextFacing: 'front' | 'back' = cameraFacing === 'front' ? 'back' : 'front';
     setMediaError(null);
 
-    if (callState !== 'active' || lowBandwidth || cameraOff || !navigator.mediaDevices?.getUserMedia) {
+    if ((callState !== 'active' && callState !== 'reconnecting') || lowBandwidth || cameraOff || !navigator.mediaDevices?.getUserMedia) {
       setCameraFacing(nextFacing);
       return;
     }
@@ -3331,7 +3502,11 @@ export function CallsView() {
               <div className="flex items-center justify-center gap-1.5 text-[12px] text-sky-100/90 drop-shadow">
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    callPhase === 'connected' ? 'bg-[#38bdf8]' : 'bg-sky-300 animate-pulse'
+                    callPhase === 'connected'
+                      ? 'bg-[#38bdf8]'
+                      : callPhase === 'reconnecting'
+                        ? 'bg-amber-400 animate-ping'
+                        : 'bg-sky-300 animate-pulse'
                   }`}
                 />
                 {callPhase === 'connected' ? (
@@ -3339,9 +3514,19 @@ export function CallsView() {
                     {String(Math.floor(durationSec / 60)).padStart(2, '0')}:
                     {String(durationSec % 60).padStart(2, '0')}
                   </span>
+                ) : callPhase === 'reconnecting' ? (
+                  <span className="font-semibold text-amber-200">
+                    Reconnecting{reconnectingAttempt ? ` (${reconnectingAttempt.attempt}/${reconnectingAttempt.maxAttempts})` : ''}...
+                  </span>
                 ) : (
                   <span className="font-semibold">
-                    {callStatusLabel === 'Idle' ? (callPhase === 'ringing' ? 'Ringing...' : 'Calling...') : callStatusLabel}
+                    {callStatusLabel === 'Idle'
+                      ? callPhase === 'ringing'
+                        ? 'Ringing...'
+                        : callPhase === 'connecting'
+                          ? 'Connecting...'
+                          : 'Calling...'
+                      : callStatusLabel}
                   </span>
                 )}
                 <span className="text-white/55">·</span>
@@ -3355,6 +3540,15 @@ export function CallsView() {
                   </>
                 )}
               </div>
+              {callPhase === 'reconnecting' && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex items-center gap-1.5 mt-1 px-2.5 py-0.5 rounded-full bg-amber-500/25 border border-amber-300/60 text-amber-100 text-[10.5px] font-semibold"
+                >
+                  <span>Network unstable — recovering call audio/video...</span>
+                </div>
+              )}
             </div>
             <div className="w-11 shrink-0" aria-hidden="true" />
           </div>
@@ -4771,7 +4965,10 @@ export function CallsView() {
                           const next = savedDialContacts.filter((c) => c.id !== contact.id);
                           setSavedDialContacts(next);
                           try {
-                            localStorage.setItem('pk_dialpad_saved_contacts', JSON.stringify(next));
+                            const storageKey = getDialpadContactsStorageKey(userProfile?.uid);
+                            if (storageKey) {
+                              localStorage.setItem(storageKey, JSON.stringify(next));
+                            }
                           } catch {
                             // Ignore storage quota issues
                           }
@@ -4916,8 +5113,8 @@ export function CallsView() {
             <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-300">
               <div className="flex items-center gap-2">
                 <span className="font-mono tabular-nums">
-                  {callState === 'active'
-                    ? `${String(Math.floor(durationSec / 60)).padStart(2, '0')}:${String(durationSec % 60).padStart(2, '0')}`
+                  {callState === 'active' || callState === 'reconnecting'
+                    ? `${String(Math.floor(durationSec / 60)).padStart(2, '0')}:${String(durationSec % 60).padStart(2, '0')}${callState === 'reconnecting' ? ' · Reconnecting...' : ''}`
                     : callStatusLabel !== 'Idle'
                       ? callStatusLabel
                       : callState.toUpperCase()}
@@ -5104,7 +5301,7 @@ export function CallsView() {
             )}
 
             <div className="flex flex-wrap items-center justify-center gap-2">
-              {callState !== 'active' ? (
+              {callState !== 'active' && callState !== 'reconnecting' ? (
                 <>
                   <button
                     type="button"

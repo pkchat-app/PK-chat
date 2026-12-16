@@ -47,6 +47,12 @@ import {
 } from '../lib/subscriptionBilling';
 import { detectExplicitSexualContent } from '../lib/securityShield';
 import { PK_APP_EXPERIENCE } from '../lib/pkExperienceController';
+import {
+  getNeutralProfileFallback,
+  isPlaceholderOrHandleDisplayName,
+  loadLocalProfileSnapshot,
+  resolveWhatsAppStyleDisplayName,
+} from '../lib/pkLocalProfile';
 import { GlobalSecurityOverlay } from './GlobalSecurityOverlay';
 import { LiveIrisCameraCapture, LiveIrisCaptureResult } from './LiveIrisCameraCapture';
 import { SixDigitOtpInput, extractSixDigitCode } from './SixDigitOtpInput';
@@ -141,19 +147,17 @@ export function OnboardingFlow() {
   const [countryDetecting, setCountryDetecting] = useState(false);
   const [phoneLocal, setPhoneLocal] = useState('');
 
-  // Profile & Language fields
+  // Profile & Language fields (WhatsApp-style: never prefilled from Google/email name)
   const [fullName, setFullName] = useState(() => {
-    const metaName =
-      typeof supabaseUser?.user_metadata?.full_name === 'string'
-        ? supabaseUser.user_metadata.full_name.trim()
-        : '';
-    if (metaName) return metaName;
-    if (userProfile?.fullName?.trim() && !/^pk\s*chat\s*user$/i.test(userProfile.fullName.trim())) {
-      return userProfile.fullName.trim();
-    }
-    const seedEmail = supabaseUser?.email || '';
-    if (seedEmail) {
-      return seedEmail.split('@')[0].replace(/[._-]+/g, ' ').trim();
+    const localSnap = loadLocalProfileSnapshot();
+    const candidate = userProfile?.fullName?.trim() || (localSnap.hasCustomName ? localSnap.fullName.trim() : '');
+    if (
+      candidate &&
+      !isPlaceholderOrHandleDisplayName(candidate, supabaseUser?.email, {
+        allowConfirmedCustom: Boolean(localSnap.hasCustomName),
+      })
+    ) {
+      return candidate;
     }
     return '';
   });
@@ -200,7 +204,7 @@ export function OnboardingFlow() {
     return () => window.clearInterval(timer);
   }, [otpCooldown]);
 
-  // Seed display name & email cleanly when session hydrates
+  // Seed email cleanly when session hydrates (never auto-fill display name from Google/Email)
   useEffect(() => {
     const uid = supabaseUser?.id || null;
     if (!uid) {
@@ -213,20 +217,17 @@ export function OnboardingFlow() {
     if (activeEmail) {
       setOtpEmail((prev) => prev || activeEmail);
     }
-    const metaName =
-      typeof supabaseUser?.user_metadata?.full_name === 'string'
-        ? supabaseUser.user_metadata.full_name.trim()
+    const localSnap = loadLocalProfileSnapshot();
+    const savedCustom =
+      localSnap.uid === uid &&
+      localSnap.hasCustomName &&
+      !isPlaceholderOrHandleDisplayName(localSnap.fullName, activeEmail, { allowConfirmedCustom: true })
+        ? localSnap.fullName.trim()
         : '';
-    const seedName =
-      metaName ||
-      (userProfile?.fullName?.trim() && !/^pk\s*chat\s*user$/i.test(userProfile.fullName.trim())
-        ? userProfile.fullName.trim()
-        : '') ||
-      (activeEmail ? activeEmail.split('@')[0].replace(/[._-]+/g, ' ').trim() : '');
-    if (seedName) {
-      setFullName((prev) => prev || seedName);
+    if (savedCustom) {
+      setFullName((prev) => prev || savedCustom);
     }
-  }, [supabaseUser, userProfile?.fullName]);
+  }, [supabaseUser]);
 
   const rememberRecentEmail = (validEmail: string) => {
     const clean = validEmail.trim().toLowerCase();
@@ -433,10 +434,11 @@ export function OnboardingFlow() {
         const cleanEmail = (otpEmail || supabaseUser?.email || '')
           .trim()
           .toLowerCase();
-        const resolvedName =
-          fullName.trim() ||
-          (cleanEmail ? cleanEmail.split('@')[0].replace(/[._-]+/g, ' ').trim() : '') ||
-          'PK Chat Member';
+        const resolvedName = resolveWhatsAppStyleDisplayName({
+          explicitName: fullName,
+          phoneNumber: userAccount?.phoneNumber || pendingPhone,
+          email: cleanEmail,
+        }).displayName;
         const nowIso = new Date().toISOString();
 
         if (activeUid) {
@@ -541,10 +543,11 @@ export function OnboardingFlow() {
       const cleanEmail = (otpEmail || supabaseUser?.email || '')
         .trim()
         .toLowerCase();
-      const finalName =
-        trimmedName ||
-        (cleanEmail ? cleanEmail.split('@')[0].replace(/[._-]+/g, ' ').trim() : '') ||
-        'PK Chat Member';
+      const finalName = resolveWhatsAppStyleDisplayName({
+        explicitName: trimmedName,
+        phoneNumber: e164,
+        email: cleanEmail,
+      }).displayName;
       const activeUid = supabaseUser?.id || '';
       const detectedCountryName = multiCountry?.countryName || selectedCountry.name;
       const nowIso = new Date().toISOString();
@@ -783,11 +786,11 @@ export function OnboardingFlow() {
               className="absolute -inset-2.5 rounded-full bg-gradient-to-tr from-[#0B57D0]/30 via-[#38bdf8]/35 to-[#1d4ed8]/25 blur-xl"
               aria-hidden="true"
             />
-            <div className="relative w-24 h-24 sm:w-28 sm:h-28 rounded-3xl overflow-hidden bg-[#01123A] p-0.5 ring-2 ring-[#0B57D0] shadow-[0_10px_28px_rgba(11,87,208,0.28)]">
+            <div className="relative w-24 h-24 sm:w-28 sm:h-28 aspect-square rounded-[22px] overflow-hidden bg-black shadow-[0_10px_28px_rgba(11,87,208,0.32)]">
               <img
                 src={BRAND_LOGO_URL}
                 alt="PK Chat logo"
-                className="w-full h-full rounded-[22px] object-cover"
+                className="w-full h-full object-contain"
                 referrerPolicy="no-referrer"
               />
             </div>
@@ -1107,11 +1110,11 @@ export function OnboardingFlow() {
               <span className="hidden sm:inline">Back</span>
             </button>
             <div className="flex items-center gap-2">
-              <span className="w-8 h-8 rounded-xl bg-[#01123A] p-0.5 ring-1 ring-sky-300/80 shrink-0">
+              <span className="w-8 h-8 aspect-square rounded-lg overflow-hidden bg-black shrink-0">
                 <img
                   src={BRAND_LOGO_URL}
                   alt="PK Chat"
-                  className="w-full h-full rounded-[10px] object-cover"
+                  className="w-full h-full object-contain"
                   referrerPolicy="no-referrer"
                 />
               </span>
@@ -1378,13 +1381,13 @@ export function OnboardingFlow() {
                   <div className="grid sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                        Your Display Name
+                        Your Display Name (WhatsApp Style · Optional)
                       </label>
                       <input
                         type="text"
                         value={fullName}
                         onChange={(e) => setFullName(e.target.value)}
-                        placeholder="Enter your name"
+                        placeholder="Enter your custom name (or leave blank)"
                         maxLength={80}
                         className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-[#f4faff] border border-[#93c5fd] text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B57D0]"
                       />
@@ -1505,11 +1508,7 @@ export function OnboardingFlow() {
 
                   <div className="flex items-center justify-between text-[11px] text-slate-500">
                     <span>Anti-Scam Country Match Enforced</span>
-                    <span>
-                      {isVipFounderFreeNumber(phoneLocal || pendingPhone)
-                        ? '👑 VIP Founder · Lifetime Free'
-                        : '90-Day Free Trial'}
-                    </span>
+                    <span>1-Year Free Usage · Then $5/yr</span>
                   </div>
                 </form>
               </div>
@@ -1845,7 +1844,9 @@ export function OnboardingFlow() {
             setLocalError(null);
             try {
               await completeOnboardingProfile({
-                fullName: fullName.trim() || 'PK Chat Member',
+                fullName:
+                  fullName.trim() ||
+                  getNeutralProfileFallback(pendingPhone || userAccount?.phoneNumber),
                 avatarUrl,
                 country: selectedCountry,
                 preferredLanguageCode: resolvedLang.code,

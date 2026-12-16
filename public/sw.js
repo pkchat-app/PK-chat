@@ -1,6 +1,6 @@
 /* PK Chat Service Worker — Static/Offline Caching, Auto-Update & Push Notification Handling */
-const PKCHAT_CACHE_NAME = 'pkchat-static-v5';
-const PKCHAT_SW_VERSION = '2026.12.12-sw5';
+const PKCHAT_CACHE_NAME = 'pkchat-static-v6';
+const PKCHAT_SW_VERSION = '2026.12.16-sw6';
 const IS_DEV_PREVIEW_ORIGIN = (() => {
   try {
     const host = (self.location && self.location.hostname ? self.location.hostname : '').toLowerCase();

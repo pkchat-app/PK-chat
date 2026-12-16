@@ -13,29 +13,19 @@ export const PK_CONFIG = Object.freeze({
     ecgContainerBlue: '#084298',
   },
   billing: {
-    trialDays: 90,
-    annualSubscriptionUSD: 10,
+    trialDays: 365,
+    annualSubscriptionUSD: 5,
     ads: {
       smallUSD: 5,
       largeUSD: 10,
+      unlimited2MonthsUSD: 100,
+      unlimitedDurationDays: 60,
       unlimitedAnnualUSD: 100,
     },
   },
-  // Normalized digits-only phone registry (prevents 0 vs +94 duplicate mismatches)
-  vipNumbersNormalized: new Set<string>([
-    '0717860693',
-    '94717860693',
-    '0760852503',
-    '94760852503',
-    '0712197111',
-    '94712197111',
-    '0753440226',
-    '94753440226',
-  ]),
-  adminNumbersNormalized: new Set<string>([
-    '0717860693',
-    '94717860693',
-  ]),
+  // No hardcoded VIP or founder phone numbers — standard Google Play Billing applies to all users
+  vipNumbersNormalized: new Set<string>(),
+  adminNumbersNormalized: new Set<string>(),
   navigationTabs: ['Home', 'Chats', 'Updates', 'Calls'] as const,
   supportedLanguages: ['Tamil', 'Tanglish', 'English', '130+ Global Languages'] as const,
   bannedTermsInUI: ['ai', 'gemini', 'robot', 'bot', 'assistant', 'auto-generated', 'openai', 'claude'] as const,
@@ -52,7 +42,7 @@ export interface PKAccessProfile {
   annualFeeUSD: number;
 }
 
-export type PKBusinessAdPackage = 'small' | 'large' | 'unlimited_annual';
+export type PKBusinessAdPackage = 'small' | 'large' | 'unlimited_2m' | 'unlimited_annual';
 
 export interface PKUnifiedBusinessAd {
   id: string;
@@ -92,6 +82,8 @@ export interface PKReadinessReport {
     adPackagesUSD: {
       smallUSD: number;
       largeUSD: number;
+      unlimited2MonthsUSD: number;
+      unlimitedDurationDays: number;
       unlimitedAnnualUSD: number;
     };
   };
@@ -99,102 +91,50 @@ export interface PKReadinessReport {
 }
 
 /**
- * Normalizes any phone number to digits-only format so local (07...)
- * and international (+947...) representations map cleanly without duplicates.
+ * Normalizes any phone number to digits-only format so local and international
+ * representations map cleanly without duplicates.
  */
 export function normalizePhoneNumber(rawPhone = ''): string {
   return String(rawPhone ?? '').replace(/\D/g, '');
 }
 
-function matchesNormalizedRegistry(digits: string, registry: ReadonlySet<string>): boolean {
-  if (!digits) return false;
-  if (registry.has(digits)) return true;
-  for (const entry of registry) {
-    const core9 = entry.startsWith('94')
-      ? entry.slice(2)
-      : entry.startsWith('0')
-        ? entry.slice(1)
-        : entry;
-    if (
-      core9.length >= 9 &&
-      (digits === core9 ||
-        digits === `0${core9}` ||
-        digits === `94${core9}` ||
-        digits === `0094${core9}` ||
-        digits.endsWith(core9))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
- * Resolves user access privileges (VIP / Admin / Standard Trial & Subscription).
+ * Resolves user access profile. No hardcoded VIP or founder phone bypasses exist:
+ * all accounts follow the 1-year (365-day) free window, then $5/year via Google Play Billing,
+ * and Paid Ad Status packages always require Google Play Billing checkout.
  */
 export function resolveAccessProfile(rawPhone = ''): PKAccessProfile {
   const digits = normalizePhoneNumber(rawPhone);
-  const isVip = matchesNormalizedRegistry(digits, PK_CONFIG.vipNumbersNormalized);
-  const isAdmin = matchesNormalizedRegistry(digits, PK_CONFIG.adminNumbersNormalized);
-
   return {
     phoneDigits: digits,
-    isVip,
-    isAdmin,
-    hasLifetimeFreeAccess: isVip || isAdmin,
-    isExemptFromAdFees: isVip || isAdmin,
-    isExemptFromStatusLimits: isVip || isAdmin,
-    trialDays: isVip || isAdmin ? 0 : PK_CONFIG.billing.trialDays,
-    annualFeeUSD: isVip || isAdmin ? 0 : PK_CONFIG.billing.annualSubscriptionUSD,
+    isVip: false,
+    isAdmin: false,
+    hasLifetimeFreeAccess: false,
+    isExemptFromAdFees: false,
+    isExemptFromStatusLimits: false,
+    trialDays: PK_CONFIG.billing.trialDays,
+    annualFeeUSD: PK_CONFIG.billing.annualSubscriptionUSD,
   };
 }
 
 /**
- * Parses a comma-separated server-side PK_VIP_NUMBERS allowlist into a normalized
- * digits-only Set so backend routes and Cloud Functions can enforce exact VIP numbers
- * authoritatively without trusting client-submitted flags.
+ * Preserved signature for backward compatibility; always returns an empty Set
+ * so no phone number bypasses Google Play Billing.
  */
-export function parseVipNumbersCsv(rawCsv?: string | null): Set<string> {
-  const result = new Set<string>();
-  const trimmed = String(rawCsv ?? '').trim();
-  if (!trimmed) return result;
-  for (const part of trimmed.split(',')) {
-    const digits = normalizePhoneNumber(part);
-    if (digits.length >= 7) {
-      result.add(digits);
-    }
-  }
-  return result;
+export function parseVipNumbersCsv(_rawCsv?: string | null): Set<string> {
+  return new Set<string>();
 }
 
 export function resolveServerAccessProfile(
   rawPhone = '',
-  envVipCsv?: string | null
+  _envVipCsv?: string | null
 ): PKAccessProfile {
-  const digits = normalizePhoneNumber(rawPhone);
-  const overrideSet = parseVipNumbersCsv(envVipCsv);
-  const activeVipRegistry =
-    overrideSet.size > 0 ? overrideSet : PK_CONFIG.vipNumbersNormalized;
-  const isVip = matchesNormalizedRegistry(digits, activeVipRegistry);
-  const isAdmin = matchesNormalizedRegistry(digits, PK_CONFIG.adminNumbersNormalized);
-  // When an explicit server PK_VIP_NUMBERS override is configured, enforce VIP strictly from it
-  const hasFreePrivilege = overrideSet.size > 0 ? isVip : isVip || isAdmin;
-
-  return {
-    phoneDigits: digits,
-    isVip,
-    isAdmin,
-    hasLifetimeFreeAccess: hasFreePrivilege,
-    isExemptFromAdFees: hasFreePrivilege,
-    isExemptFromStatusLimits: hasFreePrivilege,
-    trialDays: hasFreePrivilege ? 0 : PK_CONFIG.billing.trialDays,
-    annualFeeUSD: hasFreePrivilege ? 0 : PK_CONFIG.billing.annualSubscriptionUSD,
-  };
+  return resolveAccessProfile(rawPhone);
 }
 
 /**
  * Business Track Ad Builder
- * Supports effortless "All Countries" selection or specific country codes.
+ * Supports Public / All Countries selection or specific countries.
  */
 export function createBusinessAd({
   advertiserPhone,
@@ -222,11 +162,11 @@ export function createBusinessAd({
   const packagePrices: Record<PKBusinessAdPackage, number> = {
     small: PK_CONFIG.billing.ads.smallUSD,
     large: PK_CONFIG.billing.ads.largeUSD,
-    unlimited_annual: PK_CONFIG.billing.ads.unlimitedAnnualUSD,
+    unlimited_2m: PK_CONFIG.billing.ads.unlimited2MonthsUSD,
+    unlimited_annual: PK_CONFIG.billing.ads.unlimited2MonthsUSD,
   };
 
-  const basePrice = packagePrices[adPackage] ?? PK_CONFIG.billing.ads.smallUSD;
-  const finalChargeUSD = access.isExemptFromAdFees ? 0 : basePrice;
+  const finalChargeUSD = packagePrices[adPackage] ?? PK_CONFIG.billing.ads.smallUSD;
 
   const targetScope = selectAllCountries ? 'ALL_COUNTRIES' : 'SELECTED_COUNTRIES';
   const normalizedCountries = selectAllCountries
@@ -253,7 +193,7 @@ export function createBusinessAd({
     pricing: {
       packageType: adPackage,
       chargedUSD: finalChargeUSD,
-      waivedByPrivileges: access.isExemptFromAdFees,
+      waivedByPrivileges: false,
     },
     content: {
       headline: sanitizePublicText(headline, 'PK Chat Business'),
@@ -313,36 +253,35 @@ export function sanitizePublicText(text = '', fallback = 'PK Chat'): string {
 export function runPKChatReadinessCheck(sampleAds: PKUnifiedBusinessAd[] = []): PKReadinessReport {
   const issues: string[] = [];
 
-  // 1. Verify VIP & Admin normalization has no duplicate ambiguity
-  const testCheck = resolveAccessProfile('+94717860693');
-  const localCheck = resolveAccessProfile('0717860693');
-  if (testCheck.phoneDigits !== '94717860693' || !testCheck.isAdmin || !localCheck.isVip) {
-    issues.push('VIP/Admin phone normalization check failed.');
+  // 1. Verify no hardcoded VIP or founder phone exemptions exist
+  const sampleProfile = resolveAccessProfile('+15550100000');
+  if (sampleProfile.isVip || sampleProfile.isExemptFromAdFees || sampleProfile.trialDays !== 365) {
+    issues.push('Standard 1-year billing profile verification failed.');
   }
 
-  // 2. Verify All Countries behavior
+  // 2. Verify All Countries behavior & paid checkout pricing
   const globalAd = createBusinessAd({
-    advertiserPhone: '+94717860693',
     advertiserName: 'PK Chat Launch Partner',
-    adPackage: 'unlimited_annual',
+    adPackage: 'unlimited_2m',
     selectAllCountries: true,
     headline: 'PK Chat Global Launch',
     description: 'Available across all countries.',
   });
   const matchedElsewhere = getAdsForUserCountry([globalAd, ...sampleAds], 'GB');
-  if (!matchedElsewhere.some((a) => a.id === globalAd.id) || globalAd.pricing.chargedUSD !== 0) {
-    issues.push('All Countries ad visibility or VIP exemption check failed.');
+  if (!matchedElsewhere.some((a) => a.id === globalAd.id) || globalAd.pricing.chargedUSD !== 100) {
+    issues.push('All Countries ad visibility or paid package pricing check failed.');
   }
 
-  // 3. Verify billing numbers
+  // 3. Verify billing schedule: 365-day free window -> $5/year; Ads $5 / $10 / $100 (2 months)
   if (
-    PK_CONFIG.billing.trialDays !== 90 ||
-    PK_CONFIG.billing.annualSubscriptionUSD !== 10 ||
+    PK_CONFIG.billing.trialDays !== 365 ||
+    PK_CONFIG.billing.annualSubscriptionUSD !== 5 ||
     PK_CONFIG.billing.ads.smallUSD !== 5 ||
     PK_CONFIG.billing.ads.largeUSD !== 10 ||
-    PK_CONFIG.billing.ads.unlimitedAnnualUSD !== 100
+    PK_CONFIG.billing.ads.unlimited2MonthsUSD !== 100 ||
+    PK_CONFIG.billing.ads.unlimitedDurationDays !== 60
   ) {
-    issues.push('Subscription trial/annual or ad pricing mismatch.');
+    issues.push('Subscription 1-year/$5 annual or ad pricing mismatch.');
   }
 
   return {

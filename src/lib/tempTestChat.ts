@@ -8,7 +8,7 @@ import type { ChatMessage, DirectChat, UserProfile } from '../types/pkchat';
  * - Automatic incoming left-side text & voice replies in chronological order
  * - Seamless audio & video call auto-connect testing
  */
-export const TEMP_TEST_CHAT_ENABLED = true;
+export const TEMP_TEST_CHAT_ENABLED = false;
 
 export const TEMP_TEST_CONTACT_UID = 'pk_temp_test_contact';
 export const TEMP_TEST_CONTACT_NAME = 'PK Test Contact';
@@ -208,4 +208,244 @@ export function buildTempTestAutoReplyMessage(params: {
     readBy: [TEMP_TEST_CONTACT_UID],
     createdAt: nowIso,
   };
+}
+
+/**
+ * TEMPORARY PRE-RELEASE GLOBAL ALERT VERIFICATION HELPERS
+ * Strictly gated behind `TEMP_TEST_CHAT_ENABLED === true` — zero Supabase writes,
+ * client-only preview presets & clearly labeled [TEST DRILL] cards.
+ */
+export interface TempAlertCountryPreset {
+  code: 'LK' | 'IN' | 'US' | 'GB' | 'AE';
+  label: string;
+  country: string;
+  city: string;
+  region: string;
+  latitude: number;
+  longitude: number;
+  suggestedLanguage: string;
+}
+
+export const TEMP_ALERT_TEST_COUNTRIES: readonly TempAlertCountryPreset[] = [
+  {
+    code: 'LK',
+    label: 'LK · Sri Lanka',
+    country: 'Sri Lanka',
+    city: 'Colombo',
+    region: 'Western Province',
+    latitude: 6.9271,
+    longitude: 79.8612,
+    suggestedLanguage: 'ta',
+  },
+  {
+    code: 'IN',
+    label: 'IN · India',
+    country: 'India',
+    city: 'Chennai',
+    region: 'Tamil Nadu',
+    latitude: 13.0827,
+    longitude: 80.2707,
+    suggestedLanguage: 'hi',
+  },
+  {
+    code: 'US',
+    label: 'US · United States',
+    country: 'United States',
+    city: 'Miami',
+    region: 'Florida',
+    latitude: 25.7617,
+    longitude: -80.1918,
+    suggestedLanguage: 'en',
+  },
+  {
+    code: 'GB',
+    label: 'GB · UK',
+    country: 'United Kingdom',
+    city: 'London',
+    region: 'Greater London',
+    latitude: 51.5072,
+    longitude: -0.1276,
+    suggestedLanguage: 'en',
+  },
+  {
+    code: 'AE',
+    label: 'AE · UAE',
+    country: 'United Arab Emirates',
+    city: 'Dubai',
+    region: 'Dubai',
+    latitude: 25.2048,
+    longitude: 55.2708,
+    suggestedLanguage: 'ar',
+  },
+];
+
+export interface TempAlertDrillPayload {
+  id: string;
+  title: string;
+  description: string;
+  country: string;
+  countryCode: string;
+  region: string;
+  source: string;
+  sourceUrl: string;
+  issuedAt: string;
+  createdAt: string;
+  expiresAt: string;
+  category: string;
+  hazardType: string;
+  severity: 'extreme' | 'warning' | 'watch' | 'advisory';
+  isMajor: boolean;
+  wideScale: boolean;
+  isVerified: boolean;
+  isActive: boolean;
+  isTestDrill: boolean;
+  latitude?: number;
+  longitude?: number;
+  translations?: Partial<Record<'en' | 'ta' | 'si', { title?: string; description?: string }>>;
+}
+
+export function buildTempAlertTestDrillItems(): TempAlertDrillPayload[] {
+  if (!TEMP_TEST_CHAT_ENABLED) return [];
+  const now = Date.now();
+  const expiresAt = new Date(now + 4 * 60 * 60 * 1000).toISOString();
+
+  return [
+    {
+      id: `drill_lk_flood_${now}`,
+      title: '[TEST DRILL] Heavy Rain & Flash Flood Warning — Colombo & Kelani Basin',
+      description:
+        '[TEST DRILL] Local-only verification alert. Move away from low-lying riverbanks and follow Sri Lanka DMC and Department of Meteorology safety guidance.',
+      country: 'Sri Lanka',
+      countryCode: 'LK',
+      region: 'Colombo, Gampaha, Kalutara — Sri Lanka',
+      source: 'Disaster Management Centre (Sri Lanka)',
+      sourceUrl: 'https://www.dmc.gov.lk/',
+      issuedAt: new Date(now - 5 * 60 * 1000).toISOString(),
+      createdAt: new Date(now - 5 * 60 * 1000).toISOString(),
+      expiresAt,
+      category: 'flood',
+      hazardType: 'flood',
+      severity: 'extreme',
+      isMajor: true,
+      wideScale: true,
+      isVerified: true,
+      isActive: true,
+      isTestDrill: true,
+      latitude: 6.9271,
+      longitude: 79.8612,
+      translations: {
+        en: {
+          title: '[TEST DRILL] Heavy Rain & Flash Flood Warning — Colombo & Kelani Basin',
+          description:
+            '[TEST DRILL] Local-only verification alert. Move away from low-lying riverbanks and follow Sri Lanka DMC and Department of Meteorology safety guidance.',
+        },
+        ta: {
+          title: '[சோதனை ஒத்திகை] கனமழை மற்றும் திடீர் வெள்ள எச்சரிக்கை — கொழும்பு',
+          description:
+            '[சோதனை ஒத்திகை] உள்ளூர் சரிபார்ப்பு எச்சரிக்கை. தாழ்வான நதிக்கரைப் பகுதிகளில் இருந்து பாதுகாப்பான இடத்திற்குச் சென்று இலங்கை அனர்த்த முகாமைத்துவ நிலையத்தின் வழிகாட்டுதலைப் பின்பற்றுங்கள்.',
+        },
+        si: {
+          title: '[පෙරහුරු පරීක්ෂණය] තද වැසි සහ ක්ෂණික ගංවතුර අනතුරු ඇඟවීම — කොළඹ',
+          description:
+            '[පෙරහුරු පරීක්ෂණය] දේශීය සත්‍යාපන පණිවිඩයකි. පහත් ගංගා ආශ්‍රිත ප්‍රදේශවලින් ඉවත් වී ශ්‍රී ලංකා ආපදා කළමනාකරණ මධ්‍යස්ථානයේ උපදෙස් පිළිපදින්න.',
+        },
+      },
+    },
+    {
+      id: `drill_in_cyclone_${now}`,
+      title: '[TEST DRILL] Coastal Cyclone & Strong Wind Warning — Chennai & Coastal Tamil Nadu',
+      description:
+        '[TEST DRILL] Local-only verification alert. Fishermen are advised not to venture into the sea. Follow NDMA SACHET and India Meteorological Department instructions.',
+      country: 'India',
+      countryCode: 'IN',
+      region: 'Chennai, Coastal Tamil Nadu — India',
+      source: 'National Disaster Management Authority (NDMA SACHET — IMD)',
+      sourceUrl: 'https://sachet.ndma.gov.in/',
+      issuedAt: new Date(now - 4 * 60 * 1000).toISOString(),
+      createdAt: new Date(now - 4 * 60 * 1000).toISOString(),
+      expiresAt,
+      category: 'cyclone',
+      hazardType: 'cyclone',
+      severity: 'warning',
+      isMajor: true,
+      wideScale: false,
+      isVerified: true,
+      isActive: true,
+      isTestDrill: true,
+      latitude: 13.0827,
+      longitude: 80.2707,
+    },
+    {
+      id: `drill_us_storm_${now}`,
+      title: '[TEST DRILL] Severe Thunderstorm & Coastal Flood Warning — South Florida',
+      description:
+        '[TEST DRILL] Local-only verification alert. Seek sturdy indoor shelter away from windows and avoid flooded roadways per NOAA National Weather Service guidance.',
+      country: 'United States',
+      countryCode: 'US',
+      region: 'Miami-Dade, Florida — United States',
+      source: 'NOAA National Weather Service',
+      sourceUrl: 'https://www.weather.gov/',
+      issuedAt: new Date(now - 3 * 60 * 1000).toISOString(),
+      createdAt: new Date(now - 3 * 60 * 1000).toISOString(),
+      expiresAt,
+      category: 'severe_weather',
+      hazardType: 'severe_weather',
+      severity: 'warning',
+      isMajor: true,
+      wideScale: false,
+      isVerified: true,
+      isActive: true,
+      isTestDrill: true,
+      latitude: 25.7617,
+      longitude: -80.1918,
+    },
+    {
+      id: `drill_gb_flood_${now}`,
+      title: '[TEST DRILL] Amber Heavy Rain & Surface Flooding Warning — Greater London',
+      description:
+        '[TEST DRILL] Local-only verification alert. Expect travel disruption and localized flooding. Follow UK Met Office and local emergency authority advisories.',
+      country: 'United Kingdom',
+      countryCode: 'GB',
+      region: 'Greater London — United Kingdom',
+      source: 'UK Met Office',
+      sourceUrl: 'https://www.metoffice.gov.uk/',
+      issuedAt: new Date(now - 2 * 60 * 1000).toISOString(),
+      createdAt: new Date(now - 2 * 60 * 1000).toISOString(),
+      expiresAt,
+      category: 'flood',
+      hazardType: 'flood',
+      severity: 'warning',
+      isMajor: true,
+      wideScale: false,
+      isVerified: true,
+      isActive: true,
+      isTestDrill: true,
+      latitude: 51.5072,
+      longitude: -0.1276,
+    },
+    {
+      id: `drill_ae_weather_${now}`,
+      title: '[TEST DRILL] Dust Storm & Low Visibility Advisory — Dubai & Northern Emirates',
+      description:
+        '[TEST DRILL] Local-only verification alert. Reduce driving speed during low visibility and follow National Center of Meteorology (UAE) guidance.',
+      country: 'United Arab Emirates',
+      countryCode: 'AE',
+      region: 'Dubai — United Arab Emirates',
+      source: 'National Center of Meteorology (UAE)',
+      sourceUrl: 'https://www.ncm.ae/',
+      issuedAt: new Date(now - 60 * 1000).toISOString(),
+      createdAt: new Date(now - 60 * 1000).toISOString(),
+      expiresAt,
+      category: 'severe_weather',
+      hazardType: 'severe_weather',
+      severity: 'warning',
+      isMajor: true,
+      wideScale: false,
+      isVerified: true,
+      isActive: true,
+      isTestDrill: true,
+      latitude: 25.2048,
+      longitude: 55.2708,
+    },
+  ];
 }

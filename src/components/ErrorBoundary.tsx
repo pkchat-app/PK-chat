@@ -70,11 +70,11 @@ export class ErrorBoundary extends React.Component<
     return (
       <div className="min-h-screen bg-gradient-to-br from-[#d5eeff] via-[#e6f5ff] to-[#bfe4ff] dark:bg-slate-950 flex items-center justify-center p-6">
         <div className="max-w-md w-full bg-[#e3f3ff]/82 dark:bg-slate-900/90 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 rounded-3xl p-6 sm:p-8 shadow-xl text-center space-y-4">
-          <div className="w-20 h-20 mx-auto rounded-2xl bg-[#01123A] p-0.5 ring-2 ring-[#38bdf8]/75 shadow-[0_0_24px_rgba(56,189,248,0.4)]">
+          <div className="w-20 h-20 aspect-square mx-auto rounded-2xl overflow-hidden bg-black shadow-[0_0_24px_rgba(56,189,248,0.4)]">
             <img
               src={BRAND_LOGO_URL}
               alt="PK CHAT"
-              className="w-full h-full rounded-[14px] object-cover"
+              className="w-full h-full object-contain"
               referrerPolicy="no-referrer"
             />
           </div>

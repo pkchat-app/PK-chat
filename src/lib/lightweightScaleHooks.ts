@@ -60,6 +60,7 @@ export function sanitizeServerMediaRef(
   mediaUrl: string | null | undefined,
   options?: {
     allowSmallImageDataUrl?: boolean;
+    allowSmallAudioDataUrl?: boolean;
     maxDataUrlBytes?: number;
   }
 ): string | null {
@@ -71,10 +72,20 @@ export function sanitizeServerMediaRef(
     return trimmed;
   }
 
+  const maxBytes = options?.maxDataUrlBytes ?? DEFAULT_MAX_INLINE_DATA_URL_BYTES;
+
   if (
     options?.allowSmallImageDataUrl &&
     trimmed.startsWith('data:image/') &&
-    trimmed.length <= (options.maxDataUrlBytes ?? DEFAULT_MAX_INLINE_DATA_URL_BYTES)
+    trimmed.length <= maxBytes
+  ) {
+    return trimmed;
+  }
+
+  if (
+    options?.allowSmallAudioDataUrl &&
+    trimmed.startsWith('data:audio/') &&
+    trimmed.length <= maxBytes
   ) {
     return trimmed;
   }
@@ -90,6 +101,7 @@ export function buildLightweightServerPayload<T extends Record<string, unknown>>
   payload: T,
   options?: {
     allowSmallImageDataUrl?: boolean;
+    allowSmallAudioDataUrl?: boolean;
     maxDataUrlBytes?: number;
   }
 ): T {

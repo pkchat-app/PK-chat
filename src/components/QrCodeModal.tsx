@@ -26,6 +26,7 @@ import {
   verifyServerQrToken,
 } from '../lib/api';
 import { BRAND_LOGO_URL } from '../data/constants';
+import { getSupabaseClient } from '../lib/supabaseClient';
 import { UserAvatar } from './UserAvatar';
 import { PkQrCodeGraphic, drawPkBrandLogoOnCanvas } from './PkChatQrEmblem';
 
@@ -113,10 +114,11 @@ export function QrCodeModal({
     setLoadingToken(true);
     setTokenError(null);
     try {
-      const idToken = undefined;
+      const { data: sessionData } = await getSupabaseClient().auth.getSession().catch(() => ({ data: { session: null } }));
+      const idToken = sessionData?.session?.access_token || undefined;
       const issued = await issueServerQrToken({
         uid: myUid,
-        fullName: userProfile?.fullName || 'PK Chat Member',
+        fullName: userProfile?.fullName || userAccount?.phoneNumber || 'Friend',
         phoneNumber: userAccount?.phoneNumber || '',
         country: userProfile?.country || 'Sri Lanka',
         countryCode: userProfile?.countryCode || 'LK',
@@ -349,11 +351,12 @@ export function QrCodeModal({
     setRotatingToken(true);
     setTokenError(null);
     try {
-      const idToken = undefined;
+      const { data: sessionData } = await getSupabaseClient().auth.getSession().catch(() => ({ data: { session: null } }));
+      const idToken = sessionData?.session?.access_token || undefined;
       const next = await revokeServerQrToken({
         uid: myUid,
         currentToken: tokenState?.token,
-        fullName: userProfile?.fullName || 'PK Chat Member',
+        fullName: userProfile?.fullName || userAccount?.phoneNumber || 'Friend',
         phoneNumber: userAccount?.phoneNumber || '',
         country: userProfile?.country || 'Sri Lanka',
         countryCode: userProfile?.countryCode || 'LK',
@@ -575,13 +578,13 @@ export function QrCodeModal({
               <div className="-mb-1 rounded-full ring-4 ring-sky-400/25">
                 <UserAvatar
                   src={myAvatar}
-                  name={userProfile?.fullName || 'PK Chat Member'}
+                  name={userProfile?.fullName || userAccount?.phoneNumber || 'Friend'}
                   size="lg"
                 />
               </div>
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                  {userProfile?.fullName || 'PK Chat Member'}
+                  {userProfile?.fullName || userAccount?.phoneNumber || 'Friend'}
                 </h3>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
                   {userAccount?.phoneNumber || `${userProfile?.country || 'Global'} · PK Chat contact`}

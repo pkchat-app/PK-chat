@@ -739,7 +739,7 @@ export function detectFullScreenEmojiEffect(text: string): FullScreenEffectType 
   if (
     t.includes('🩵') ||
     lower.includes('pk i love you') ||
-    lower.includes('pkz i love you') ||
+    lower.includes('pk chat i love you') ||
     t.includes('❤️') ||
     t.includes('❤') ||
     t.includes('😘') ||

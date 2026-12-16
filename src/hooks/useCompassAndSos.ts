@@ -449,7 +449,7 @@ export function useCompassAndSos(params: UseCompassAndSosParams) {
         const supabaseResult = await saveSosAlertToSupabase({
           alertId,
           userId: userId || 'pkchat_user',
-          userName: userName || 'PK Chat User',
+          userName: userName || 'Friend',
           latitude: shareLiveLocation ? resolvedFix?.lat : undefined,
           longitude: shareLiveLocation ? resolvedFix?.lng : undefined,
           accuracyMeters: shareLiveLocation ? resolvedFix?.accuracy : undefined,

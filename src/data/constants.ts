@@ -17,7 +17,7 @@ const APP_BASE_URL =
     (import.meta as unknown as { env?: { BASE_URL?: string } }).env?.BASE_URL) ||
   './';
 
-export const BRAND_LOGO_URL = `${APP_BASE_URL}assets/aistudio/WhatsApp_Image_2026-11-18_at_4.59.42_PM_e151f1c5.jpeg`;
+export const BRAND_LOGO_URL = `${APP_BASE_URL}assets/aistudio/WhatsApp_Image_2026-12-16_at_11.38.29_AM_25539e81.jpeg`;
 export const PK_WORLD_PEACE_WALLPAPER_URL = PK_SIGNATURE_WALLPAPER_URL || wpWorldPeaceUrl;
 export const PK_FULL_RINGTONE_URL = `${APP_BASE_URL}sounds/pk_full_ringtone.mp3`;
 export { PK_SIGNATURE_WALLPAPER_URL };
@@ -216,6 +216,6 @@ export const INTEGRATION_CHECKLIST: IntegrationChecklistItem[] = [
     area: 'Android Packaging & Billing',
     component: 'Google Play TWA / APK (.aab) & Google Play Billing 8.0.0+',
     status: 'test_mode',
-    notes: 'Packaged for com.pkset.app with 90-day free trial and Google Play Store Billing support.',
+    notes: 'Packaged for com.pkset.app with 1-year free usage followed by $5/year and Paid Ad Status ($5 / $10 / $100 2-month unlimited) Google Play Billing support.',
   },
 ];

@@ -11,7 +11,7 @@ export interface ComposerEmojiLanguageOption {
 
 export interface ViberStickerItem {
   id: string;
-  key: GreetingLocalizationKey | 'pkz_love' | 'on_the_way' | 'take_care' | 'thanks' | 'congrats';
+  key: GreetingLocalizationKey | 'pk_chat_love' | 'on_the_way' | 'take_care' | 'thanks' | 'congrats';
   title: string;
   emoji: string;
   subtitle: string;
@@ -700,7 +700,7 @@ export const YEAR_TIME_GREETING_EMOJIS: Array<{
 export const VIBER_STYLE_STICKERS: ViberStickerItem[] = [
   {
     id: 'viber_pk_love',
-    key: 'pkz_love',
+    key: 'pk_chat_love',
     title: 'PK I love you',
     emoji: '🩵',
     subtitle: 'Blue Glass Heart',

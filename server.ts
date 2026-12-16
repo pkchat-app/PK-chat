@@ -14,10 +14,9 @@ import {
 } from './src/data/worldLanguages';
 import {
   GOOGLE_PLAY_BILLING_CONFIG,
-  resolveServerAccessProfile,
   STANDARD_ANNUAL_PRICE_USD,
   STANDARD_FREE_TRIAL_DAYS,
-  UNLIMITED_ADS_ANNUAL_PRICE_USD,
+  UNLIMITED_ADS_2MONTH_PRICE_USD,
   UNLIMITED_ADS_DURATION_DAYS,
 } from './src/lib/subscriptionBilling';
 import {
@@ -26,9 +25,14 @@ import {
   sanitizePublicText,
 } from './src/lib/pkCoreController';
 import {
+  FALSE_REPORT_REOPEN_PROMPT,
+  calculateAdStatusUnits,
   classifyAdScaleDeterministic,
+  inferAdTargetScope,
   normalizeTargetCountries,
+  normalizeTargetDistricts,
   preScreenAdContentSafety,
+  sanitizeReviewOrChatText,
 } from './src/lib/businessAdsEngine';
 import {
   detectExplicitSexualContent,
@@ -39,17 +43,25 @@ import {
   isVerifiedOfficialDisasterAgency,
 } from './src/lib/securityShield';
 import {
+  type CountryWeatherBriefing,
   OFFICIAL_GLOBAL_SOURCES_LIST,
   fetchAllOfficialGovernmentFeeds,
+  fetchCountryWeatherSnapshotAndBulletin,
 } from './src/lib/globalOfficialBulletins';
 import type {
   AdFulfillmentRequest,
   AdFulfillmentType,
+  AdInlineChatMessage,
+  AdPackageSelection,
   AdReportCategory,
+  AdReviewRecord,
   AdSafetyEvaluationResult,
+  AdTargetScope,
   AdViolationWarningNotice,
+  AdvertiserSafetyPenaltyStatus,
   AdvertiserUnlimitedPassStatus,
   BusinessAdCardProfile,
+  FalseReportAccountLockStatus,
   LanguageOption,
   RemoteAdPricingConfig,
   SponsoredPublicAd,
@@ -171,16 +183,27 @@ const rateLimitMap = new Map<string, { count: number; resetAt: number }>();
 const rateBreachMap = new Map<string, { breaches: number; resetAt: number }>();
 let strictRateLimitMode = false;
 
-function pruneExpiredMap<T extends { resetAt?: number; expiresAt?: number }>(map: Map<string, T>, maxEntries = 5000) {
+function pruneExpiredMap<T extends { resetAt?: number; expiresAt?: number; expiresAtMs?: number }>(
+  map: Map<string, T>,
+  maxEntries = 5000
+) {
   if (map.size <= maxEntries) return;
   const now = Date.now();
   for (const [k, v] of map.entries()) {
-    const expiry = v.resetAt ?? v.expiresAt ?? 0;
-    if (now > expiry) {
+    const expiry = v.resetAt ?? v.expiresAt ?? v.expiresAtMs ?? 0;
+    if (expiry > 0 && now > expiry) {
       map.delete(k);
     }
     if (map.size <= maxEntries) break;
   }
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
+
+function capMapSize<K, V>(map: Map<K, V>, maxEntries: number) {
   while (map.size > maxEntries) {
     const oldestKey = map.keys().next().value;
     if (oldestKey === undefined) break;
@@ -738,7 +761,7 @@ async function startServer() {
     return {};
   };
 
-  async function verifyAuthenticatedFirebaseUser(_req: express.Request): Promise<{
+  async function verifyAuthenticatedFirebaseUser(req: express.Request): Promise<{
     ok: boolean;
     status: number;
     uid?: string;
@@ -747,11 +770,45 @@ async function startServer() {
     isAdmin?: boolean;
     error?: string;
   }> {
+    const verified = await verifySupabaseBearerUser(req);
+    if (!verified.ok) {
+      return {
+        ok: false,
+        status: verified.status,
+        error: verified.error,
+      };
+    }
+    const normalizedEmail = (verified.email || '').trim().toLowerCase();
+    const isAdmin = Boolean(normalizedEmail && OWNER_EMAIL_ALLOWLIST.has(normalizedEmail));
     return {
-      ok: false,
-      status: 401,
-      error: 'Firebase authentication has been disabled in PK Chat.',
+      ok: true,
+      status: 200,
+      uid: verified.uid,
+      email: normalizedEmail || undefined,
+      emailVerified: Boolean(normalizedEmail),
+      isAdmin,
     };
+  }
+
+  async function enforceUidMatchesBearerIfPresent(
+    req: express.Request,
+    targetUid: string
+  ): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+    const verified = await verifySupabaseBearerUser(req);
+    if (!verified.ok) {
+      return { ok: false, status: verified.status, error: verified.error };
+    }
+    if (targetUid && verified.uid !== targetUid) {
+      const normalizedEmail = (verified.email || '').trim().toLowerCase();
+      if (!OWNER_EMAIL_ALLOWLIST.has(normalizedEmail)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Forbidden: authenticated user does not match target account.',
+        };
+      }
+    }
+    return { ok: true };
   }
 
   async function verifyAdminFirebaseToken(req: express.Request): Promise<{
@@ -798,7 +855,7 @@ async function startServer() {
       return;
     }
     res.json({
-      creator: 'Prashanth Keransiya',
+      creator: 'PRASANTH KERANSIYA',
       authorityLevel: 'ROOT_MASTER_ADMIN',
       ownerEmail: authCheck.email,
       masterKeyConfigured: Boolean(process.env.PKCHAT_MASTER_KEY),
@@ -832,6 +889,7 @@ async function startServer() {
     }
     if (req.path.startsWith('/media/file/')) {
       if (!checkRateLimit(`media_stream:${clientKey}`, 600, 60_000)) {
+        res.setHeader('Retry-After', '5');
         res.status(429).json({
           error: 'Media streaming throttle reached. Wait briefly before retrying.',
         });
@@ -842,6 +900,7 @@ async function startServer() {
     }
     if (!checkRateLimit(clientKey)) {
       const now = Date.now();
+      pruneExpiredMap(rateBreachMap, 5000);
       const b = rateBreachMap.get(clientKey);
       const nextCount = !b || now > b.resetAt ? 1 : b.breaches + 1;
       rateBreachMap.set(clientKey, { breaches: nextCount, resetAt: now + 60_000 });
@@ -854,6 +913,9 @@ async function startServer() {
           actorId: 'rate_limit_sensor',
         });
       }
+      const rlEntry = rateLimitMap.get(clientKey);
+      const retryAfterSec = rlEntry ? Math.max(2, Math.min(60, Math.ceil((rlEntry.resetAt - now) / 1000))) : 10;
+      res.setHeader('Retry-After', String(retryAfterSec));
       res.status(429).json({
         error: 'Rate limit exceeded. Please wait briefly before retrying.',
       });
@@ -1493,6 +1555,7 @@ async function startServer() {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({ raw: encodedEmail }),
+        signal: AbortSignal.timeout(8000),
       });
 
       const sendData = (await sendRes.json()) as { id?: string; threadId?: string; error?: { message?: string } };
@@ -1582,6 +1645,7 @@ async function startServer() {
         `https://gmail.googleapis.com/gmail/v1/users/me/threads/${encodeURIComponent(record.threadId)}?format=full`,
         {
           headers: { Authorization: `Bearer ${gmailToken}` },
+          signal: AbortSignal.timeout(8000),
         }
       );
       const threadData = (await threadRes.json()) as {
@@ -1709,6 +1773,7 @@ async function startServer() {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify({ raw: encodedConfirm, threadId: record.threadId }),
+          signal: AbortSignal.timeout(8000),
         });
         if (confRes.ok) {
           const confData = (await confRes.json()) as { id?: string };
@@ -1733,7 +1798,7 @@ async function startServer() {
   });
 
   // 2. Server-Side Real-Time Translation, Entity Preservation & Confidence Guard
-  const FOUNDER_CANONICAL_NAME = 'Prashanth Keransiya';
+  const FOUNDER_CANONICAL_NAME = 'PRASANTH KERANSIYA';
   function enforceFounderNameProtection(text: string): string {
     return text
       .replace(/பிரசாந்த்\s+கிரன்சியா|பிரசாத்\s+கிரன்சியா|பிரசாந்த்\s+கெரன்சியா|பிரஷாந்த்\s+கெரன்சியா/g, FOUNDER_CANONICAL_NAME)
@@ -1979,10 +2044,10 @@ async function startServer() {
       }
 
       const { text: rawJson } = await translateWithModelResilience(
-        `Translate the following UI labels naturally and concisely into ${targetLanguageName || langEntry.name} (${langEntry.code}). Keep keys identical and keep "PK CHAT", "Prashanth Keransiya", "SOS", "GPS", "USGS", "NOAA", "NASA", "E2EE" untranslated in exact Latin script.\nItems: ${JSON.stringify(inputEntries)}`,
+        `Translate the following UI labels naturally and concisely into ${targetLanguageName || langEntry.name} (${langEntry.code}). Keep keys identical and keep "PK CHAT", "PRASANTH KERANSIYA", "SOS", "GPS", "USGS", "NOAA", "NASA", "E2EE" untranslated in exact Latin script.\nItems: ${JSON.stringify(inputEntries)}`,
         {
           systemInstruction:
-            'You are a native UI localizer. Return JSON with an array "items" containing { "key": string, "value": string } for every input item. Never translate or transliterate the proper name "Prashanth Keransiya".',
+            'You are a native UI localizer. Return JSON with an array "items" containing { "key": string, "value": string } for every input item. Never translate or transliterate the proper name "PRASANTH KERANSIYA".',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -2134,7 +2199,7 @@ async function startServer() {
         }),
         {
           systemInstruction:
-            'You are PK CHAT high-accuracy universal translation engine supporting all ISO 639 world, regional, minority, and indigenous languages and regional dialects, including romanized Tanglish (Tamil written in Latin script like "Vanakkam! Neengal saptirgala?") and Kanglish/Hinglish/Singlish. Detect the source language, preserve original meaning and conversational context, and translate naturally into the exact requested target language/dialect. Strictly preserve proper names—especially the founder name "Prashanth Keransiya"—phone/reference numbers, dates, times, and geographic locations without translating, transliterating, or altering digits or entity spelling. List preserved entities in preservedEntities. Evaluate confidenceScore (0.0 to 1.0) and set confidenceLevel strictly to lowercase "high", "medium", "low", or "uncertain". If speech/text is garbled, incomplete, heavily ambiguous, or contains [unclear], set confidenceScore below 0.65, set clarificationNeeded=true, and provide a helpful clarificationPrompt instead of inventing missing meaning.',
+            'You are PK CHAT high-accuracy universal translation engine supporting all ISO 639 world, regional, minority, and indigenous languages and regional dialects, including romanized Tanglish (Tamil written in Latin script like "Vanakkam! Neengal saptirgala?") and Kanglish/Hinglish/Singlish. Detect the source language, preserve original meaning and conversational context, and translate naturally into the exact requested target language/dialect. Strictly preserve proper names—especially the founder name "PRASANTH KERANSIYA"—phone/reference numbers, dates, times, and geographic locations without translating, transliterating, or altering digits or entity spelling. List preserved entities in preservedEntities. Evaluate confidenceScore (0.0 to 1.0) and set confidenceLevel strictly to lowercase "high", "medium", "low", or "uncertain". If speech/text is garbled, incomplete, heavily ambiguous, or contains [unclear], set confidenceScore below 0.65, set clarificationNeeded=true, and provide a helpful clarificationPrompt instead of inventing missing meaning.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -2262,7 +2327,7 @@ async function startServer() {
           config: {
             thinkingConfig: { thinkingLevel },
             systemInstruction:
-              'You are PK CHAT streaming translation engine. Output ONLY JSON matching the schema. Preserve names (never translate or transliterate "Prashanth Keransiya"), numbers, dates, locations, and conversational context accurately. Set confidenceLevel to lowercase high, medium, low, or uncertain. Flag low confidence (<0.68) with clarificationNeeded=true rather than guessing meaning.',
+              'You are PK CHAT streaming translation engine. Output ONLY JSON matching the schema. Preserve names (never translate or transliterate "PRASANTH KERANSIYA"), numbers, dates, locations, and conversational context accurately. Set confidenceLevel to lowercase high, medium, low, or uncertain. Flag low confidence (<0.68) with clarificationNeeded=true rather than guessing meaning.',
             responseMimeType: 'application/json',
             responseSchema: streamSchema,
           },
@@ -2361,7 +2426,7 @@ async function startServer() {
         `Translate the following message into each requested target language.\nTargets: ${JSON.stringify(uniqueTargets)}\nMessage:\n${cleanBatchText}`,
         {
           systemInstruction:
-            'Detect the source language once, then produce accurate, natural translations for every target language code requested while preserving names (never translate or transliterate "Prashanth Keransiya"), numbers, dates, and locations.',
+            'Detect the source language once, then produce accurate, natural translations for every target language code requested while preserving names (never translate or transliterate "PRASANTH KERANSIYA"), numbers, dates, and locations.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -2433,22 +2498,26 @@ async function startServer() {
         return;
       }
 
-      const transcriptionResponse = await ai.models.generateContent({
-        model: 'gemini-3.5-transcribe',
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: forensics.normalizedMime,
-                data: audioBase64.replace(/\s+/g, ''),
+      const transcriptionResponse = await withPromiseTimeout(
+        ai.models.generateContent({
+          model: 'gemini-3.5-transcribe',
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: forensics.normalizedMime,
+                  data: audioBase64.replace(/\s+/g, ''),
+                },
               },
-            },
-            {
-              text: `Transcribe this spoken audio verbatim in its original language. Speaker accent hint: ${accentHint || 'auto-detect natural accent'}. Speaking speed: ${speakingSpeed || 'normal'}. Preserve proper names, numbers, dates, and locations accurately. If any segment is inaudible or unclear, mark only that word as [unclear] instead of guessing.`,
-            },
-          ],
-        },
-      });
+              {
+                text: `Transcribe this spoken audio verbatim in its original language. Speaker accent hint: ${accentHint || 'auto-detect natural accent'}. Speaking speed: ${speakingSpeed || 'normal'}. Preserve proper names, numbers, dates, and locations accurately. If any segment is inaudible or unclear, mark only that word as [unclear] instead of guessing.`,
+              },
+            ],
+          },
+        }),
+        20_000,
+        'speech_transcribe'
+      );
 
       const transcript = (transcriptionResponse.text ?? '').trim();
       if (!transcript) {
@@ -2627,23 +2696,27 @@ async function startServer() {
               text: text.slice(0, 1500),
             };
 
-        const response = await ai.models.generateContent({
-          model: ttsModel,
-          contents: [
-            {
-              role: 'user',
-              parts: [part],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: selectedVoice },
+        const response = await withPromiseTimeout(
+          ai.models.generateContent({
+            model: ttsModel,
+            contents: [
+              {
+                role: 'user',
+                parts: [part],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: selectedVoice },
+                },
               },
             },
-          },
-        });
+          }),
+          18_000,
+          'speech_tts'
+        );
         const parts = response.candidates?.[0]?.content?.parts || [];
         const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
         return {
@@ -3494,6 +3567,11 @@ async function startServer() {
     };
   }
 
+  let inFlightDisasterIngest: Promise<{
+    routedRecords: MasterCoreVaultAlert[];
+    feedErrors: string[];
+  }> | null = null;
+
   async function ingestGlobalDisasterFeedsIntoMasterCore(options?: {
     forceHoldInVault?: boolean;
     forceRefresh?: boolean;
@@ -3514,11 +3592,65 @@ async function startServer() {
       };
     }
 
-    const { bulletins, feedErrors } = await fetchAllOfficialGovernmentFeeds();
-    const routedRecords = bulletins.map((b) => routeAlertToMasterAdminCore(b, options));
-    lastGlobalDisasterIngestAtMs = Date.now();
-    lastGlobalDisasterFeedErrors = feedErrors;
-    return { routedRecords, feedErrors };
+    const activeTask =
+      inFlightDisasterIngest && !options?.forceHoldInVault
+        ? inFlightDisasterIngest
+        : (() => {
+            let createdTask: Promise<{
+              routedRecords: MasterCoreVaultAlert[];
+              feedErrors: string[];
+            }> | null = null;
+            createdTask = (async () => {
+              try {
+                const { bulletins, feedErrors } = await withPromiseTimeout(
+                  fetchAllOfficialGovernmentFeeds(),
+                  10_500,
+                  'global_official_feeds'
+                );
+                const routedRecords = bulletins.map((b) => routeAlertToMasterAdminCore(b, options));
+                lastGlobalDisasterIngestAtMs = Date.now();
+                lastGlobalDisasterFeedErrors = feedErrors;
+                return { routedRecords, feedErrors };
+              } catch (err) {
+                const msg =
+                  err instanceof Error ? err.message : 'Official government feeds temporarily slow';
+                lastGlobalDisasterFeedErrors = [msg];
+                return {
+                  routedRecords: Array.from(masterCoreAlertVault.values()),
+                  feedErrors: [msg],
+                };
+              } finally {
+                if (inFlightDisasterIngest === createdTask) {
+                  inFlightDisasterIngest = null;
+                }
+              }
+            })();
+            if (!options?.forceHoldInVault) {
+              inFlightDisasterIngest = createdTask;
+            }
+            return createdTask;
+          })();
+
+    const softWaitMs = options?.forceRefresh ? 8_500 : 7_000;
+    let softTimer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        activeTask,
+        new Promise<{ routedRecords: MasterCoreVaultAlert[]; feedErrors: string[] }>((resolve) => {
+          softTimer = setTimeout(() => {
+            resolve({
+              routedRecords: Array.from(masterCoreAlertVault.values()),
+              feedErrors:
+                masterCoreAlertVault.size > 0
+                  ? lastGlobalDisasterFeedErrors
+                  : ['Syncing live global official feeds in background...'],
+            });
+          }, softWaitMs);
+        }),
+      ]);
+    } finally {
+      if (softTimer) clearTimeout(softTimer);
+    }
   }
 
   app.get('/api/disasters/master-core/queue', async (req, res) => {
@@ -3731,14 +3863,38 @@ async function startServer() {
     res.json({ blocked: true, adminCoreId: MASTER_ADMIN_CORE_ID, alert: blocked });
   });
 
+  const ISO_COUNTRY_NAMES_MAP: Record<string, string> = {
+    LK: 'Sri Lanka',
+    IN: 'India',
+    GB: 'United Kingdom',
+    UK: 'United Kingdom',
+    US: 'United States',
+    AE: 'United Arab Emirates',
+    SG: 'Singapore',
+    MY: 'Malaysia',
+    AU: 'Australia',
+    CA: 'Canada',
+    JP: 'Japan',
+    FR: 'France',
+    DE: 'Germany',
+    ID: 'Indonesia',
+    MV: 'Maldives',
+    BD: 'Bangladesh',
+    PK: 'Pakistan',
+    SA: 'Saudi Arabia',
+    QA: 'Qatar',
+    CH: 'Switzerland',
+    NZ: 'New Zealand',
+  };
+
   // 7b. Unified Global Verified Official Government Disaster & Weather Bulletin Engine (Sri Lanka + International CAP)
   app.get('/api/disasters/official', async (req, res) => {
     try {
       const userLat = req.query.lat !== undefined ? Number(req.query.lat) : NaN;
       const userLng = req.query.lng !== undefined ? Number(req.query.lng) : NaN;
-      const userCountry =
+      let userCountry =
         typeof req.query.country === 'string' ? req.query.country.trim().slice(0, 80) : '';
-      const userCountryCode =
+      let userCountryCode =
         typeof req.query.countryCode === 'string'
           ? req.query.countryCode.trim().toUpperCase().slice(0, 8)
           : typeof req.query.region === 'string'
@@ -3749,6 +3905,28 @@ async function startServer() {
       const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
       const founderGlobalFeed = req.query.global === '1' || req.query.global === 'true';
 
+      let countryDetectionSource: 'query' | 'cdn_header' | 'global' =
+        founderGlobalFeed ? 'global' : 'query';
+
+      if (!founderGlobalFeed && !userCountry && !userCountryCode) {
+        const headerCode = String(
+          req.headers['cf-ipcountry'] ||
+            req.headers['x-vercel-ip-country'] ||
+            req.headers['x-appengine-country'] ||
+            ''
+        )
+          .trim()
+          .toUpperCase();
+        if (/^[A-Z]{2}$/.test(headerCode) && headerCode !== 'XX' && headerCode !== 'T1') {
+          userCountryCode = headerCode;
+          userCountry = ISO_COUNTRY_NAMES_MAP[headerCode] || headerCode;
+          countryDetectionSource = 'cdn_header';
+        }
+      }
+      if (userCountryCode && !userCountry && ISO_COUNTRY_NAMES_MAP[userCountryCode]) {
+        userCountry = ISO_COUNTRY_NAMES_MAP[userCountryCode];
+      }
+
       const hasLocationContext =
         !founderGlobalFeed &&
         (Boolean(userCountry) ||
@@ -3757,13 +3935,35 @@ async function startServer() {
           (Number.isFinite(userLat) && Number.isFinite(userLng) && isValidHardenedServerGps(userLat, userLng)));
 
       let feedErrors: string[] = [];
-      try {
-        const ingestResult = await ingestGlobalDisasterFeedsIntoMasterCore({ forceRefresh });
-        feedErrors = ingestResult.feedErrors;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'External official alert feeds temporarily unreachable';
+      let countryBriefing: CountryWeatherBriefing | null = null;
+
+      const [ingestOutcome, weatherOutcome] = await Promise.allSettled([
+        ingestGlobalDisasterFeedsIntoMasterCore({ forceRefresh }),
+        fetchCountryWeatherSnapshotAndBulletin({
+          country: userCountry || undefined,
+          countryCode: userCountryCode || undefined,
+          lat: Number.isFinite(userLat) ? userLat : undefined,
+          lng: Number.isFinite(userLng) ? userLng : undefined,
+          district: userDistrict || undefined,
+        }),
+      ]);
+
+      if (ingestOutcome.status === 'fulfilled') {
+        feedErrors = ingestOutcome.value.feedErrors;
+      } else {
+        const msg =
+          ingestOutcome.reason instanceof Error
+            ? ingestOutcome.reason.message
+            : 'External official alert feeds temporarily unreachable';
         feedErrors = [msg];
         recordServerError('/api/disasters/official', 502, msg);
+      }
+
+      if (weatherOutcome.status === 'fulfilled') {
+        countryBriefing = weatherOutcome.value.snapshot;
+        if (weatherOutcome.value.severeBulletin) {
+          routeAlertToMasterAdminCore(weatherOutcome.value.severeBulletin);
+        }
       }
 
       const nowMs = Date.now();
@@ -3826,10 +4026,13 @@ async function startServer() {
         alerts,
         verifiedGovOnly: true,
         locationFiltered: hasLocationContext,
+        resolvedCountry: userCountry || countryBriefing?.country || 'Global',
+        resolvedCountryCode: userCountryCode || countryBriefing?.countryCode || 'GLOBAL',
+        countryDetectionSource,
+        countryBriefing,
         rejectedUnofficialSourcesCount: rejectedUnofficialAlertsCount,
         sourcesChecked: OFFICIAL_GLOBAL_SOURCES_LIST,
         masterCoreRouting: {
-          adminCoreId: MASTER_ADMIN_CORE_ID,
           interceptedFirst: true,
           strictManualHold: masterCoreStrictManualHold,
           vaultLockedCount: lockedCount,
@@ -3850,7 +4053,6 @@ async function startServer() {
         rejectedUnofficialSourcesCount: rejectedUnofficialAlertsCount,
         sourcesChecked: OFFICIAL_GLOBAL_SOURCES_LIST,
         masterCoreRouting: {
-          adminCoreId: MASTER_ADMIN_CORE_ID,
           interceptedFirst: true,
           strictManualHold: masterCoreStrictManualHold,
           vaultLockedCount: 0,
@@ -3882,7 +4084,13 @@ async function startServer() {
     });
   });
 
-  // 6b. Real-Time 24/7 Weather Proxy (Open-Meteo Live API - Zero Mock Data)
+  // 6b. Real-Time 24/7 Weather Proxy (Open-Meteo Live API - 60s cache + singleflight concurrency protection)
+  const weatherProxyCache = new Map<
+    string,
+    { expiresAt: number; payload: Record<string, unknown> }
+  >();
+  const inFlightWeatherRequests = new Map<string, Promise<Record<string, unknown>>>();
+
   app.get('/api/weather', async (req, res) => {
     const rawLat = typeof req.query.lat === 'string' ? Number(req.query.lat) : NaN;
     const rawLng = typeof req.query.lng === 'string' ? Number(req.query.lng) : NaN;
@@ -3915,6 +4123,13 @@ async function startServer() {
       Number.isFinite(rawLat) && Number.isFinite(rawLng)
         ? rawCountry || `${lat.toFixed(2)}, ${lng.toFixed(2)}`
         : centroid.label;
+    const cacheKey = `${lat.toFixed(1)}:${lng.toFixed(1)}:${locationLabel.toLowerCase()}`;
+
+    const cached = weatherProxyCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      res.json(cached.payload);
+      return;
+    }
 
     const mapWmoWeather = (code: number): { icon: string; label: string } => {
       if (code === 0) return { icon: '☀️', label: 'Clear Sky' };
@@ -3927,42 +4142,51 @@ async function startServer() {
     };
 
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 5000);
-      const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(
-        String(lat)
-      )}&longitude=${encodeURIComponent(
-        String(lng)
-      )}&current=temperature_2m,precipitation_probability,weather_code&timezone=auto`;
-      const weatherRes = await fetch(url, { signal: controller.signal });
-      clearTimeout(timeout);
-      if (!weatherRes.ok) {
-        res.status(502).json({ error: `Open-Meteo HTTP ${weatherRes.status}` });
-        return;
+      let flight = inFlightWeatherRequests.get(cacheKey);
+      if (!flight) {
+        flight = (async () => {
+          const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(
+            String(lat)
+          )}&longitude=${encodeURIComponent(
+            String(lng)
+          )}&current=temperature_2m,precipitation_probability,weather_code&timezone=auto`;
+          const weatherRes = await fetch(url, { signal: AbortSignal.timeout(5000) });
+          if (!weatherRes.ok) {
+            throw new Error(`Open-Meteo HTTP ${weatherRes.status}`);
+          }
+          const data = (await weatherRes.json()) as {
+            current?: {
+              temperature_2m?: number;
+              precipitation_probability?: number;
+              weather_code?: number;
+            };
+          };
+          const current = data.current;
+          if (!current || typeof current.temperature_2m !== 'number') {
+            throw new Error('Weather payload unavailable');
+          }
+          const code = typeof current.weather_code === 'number' ? current.weather_code : 1;
+          const mapped = mapWmoWeather(code);
+          const payload = {
+            temperatureC: current.temperature_2m,
+            rainPct: typeof current.precipitation_probability === 'number' ? current.precipitation_probability : 0,
+            weatherCode: code,
+            icon: mapped.icon,
+            conditionLabel: mapped.label,
+            locationLabel,
+            fetchedAt: new Date().toISOString(),
+          };
+          capMapSize(weatherProxyCache, 250);
+          weatherProxyCache.set(cacheKey, { expiresAt: Date.now() + 60_000, payload });
+          return payload;
+        })().finally(() => {
+          inFlightWeatherRequests.delete(cacheKey);
+        });
+        inFlightWeatherRequests.set(cacheKey, flight);
       }
-      const data = (await weatherRes.json()) as {
-        current?: {
-          temperature_2m?: number;
-          precipitation_probability?: number;
-          weather_code?: number;
-        };
-      };
-      const current = data.current;
-      if (!current || typeof current.temperature_2m !== 'number') {
-        res.status(502).json({ error: 'Weather payload unavailable' });
-        return;
-      }
-      const code = typeof current.weather_code === 'number' ? current.weather_code : 1;
-      const mapped = mapWmoWeather(code);
-      res.json({
-        temperatureC: current.temperature_2m,
-        rainPct: typeof current.precipitation_probability === 'number' ? current.precipitation_probability : 0,
-        weatherCode: code,
-        icon: mapped.icon,
-        conditionLabel: mapped.label,
-        locationLabel,
-        fetchedAt: new Date().toISOString(),
-      });
+
+      const payload = await flight;
+      res.json(payload);
     } catch (err) {
       res.status(502).json({
         error: err instanceof Error ? err.message : 'Unable to fetch live weather forecast',
@@ -3991,67 +4215,35 @@ async function startServer() {
       return;
     }
 
-    const { action, provider, phoneNumber, userPhoneNumber, trialDaysCompleted } = body;
-    const phoneCandidate =
-      typeof phoneNumber === 'string'
-        ? phoneNumber
-        : typeof userPhoneNumber === 'string'
-        ? userPhoneNumber
-        : '';
-    // Strictly evaluate VIP status server-side (never trust client-submitted isVip / vipFounderBypass flags)
-    const serverAccess = resolveServerAccessProfile(phoneCandidate, process.env.PK_VIP_NUMBERS);
-    const isVipFounder = serverAccess.isVip;
+    const { action, provider, trialDaysCompleted, playBillingPurchaseToken } = body;
     const now = new Date();
 
     if (action === 'verify_billing') {
       const daysDone = Number.isFinite(Number(trialDaysCompleted))
         ? Math.max(0, Number(trialDaysCompleted))
         : 0;
-      const allowed = isVipFounder || daysDone <= STANDARD_FREE_TRIAL_DAYS;
+      const allowed = daysDone <= STANDARD_FREE_TRIAL_DAYS;
       res.json({
         valid: true,
         allowed,
-        vipFounderBypass: isVipFounder,
+        vipFounderBypass: false,
         enforcedServerSide: true,
         freeTrialLimitDays: STANDARD_FREE_TRIAL_DAYS,
-        annualPriceUsd: isVipFounder ? 0 : STANDARD_ANNUAL_PRICE_USD,
-        description: isVipFounder
-          ? 'VIP Founder Lifetime 100% Free Access (Subscription, Ads & Video Status Fee Bypassed)'
-          : daysDone <= STANDARD_FREE_TRIAL_DAYS
-          ? `90-Day (3-Month) Free Trial Active (${Math.max(0, STANDARD_FREE_TRIAL_DAYS - daysDone)} days remaining)`
-          : '90-Day (3-Month) Free Trial Completed — $10.00/year (once every 12 months) via Google Play Store Billing Required',
+        annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
+        description:
+          daysDone <= STANDARD_FREE_TRIAL_DAYS
+            ? `1-Year (365-Day) Free Usage Active (${Math.max(0, STANDARD_FREE_TRIAL_DAYS - daysDone)} days remaining)`
+            : '1-Year Free Usage Completed — $5.00/year via Google Play Billing (saved card on Google Play account) Required',
       });
       return;
     }
 
-    if (
-      action === 'verify_vip_founder' ||
-      (isVipFounder &&
-        (action === 'start_trial' ||
-          action === 'subscribe_monthly' ||
-          action === 'subscribe_annual'))
-    ) {
-      if (action === 'verify_vip_founder' && !isVipFounder) {
-        res.status(403).json({
-          valid: false,
-          vipFounderBypass: false,
-          error: 'Phone number is not in the VIP Founder Free Access allowlist.',
-        });
-        return;
-      }
-      res.json({
-        valid: true,
-        vipFounderBypass: true,
-        plan: 'free',
-        status: 'active',
-        monthlyPriceUsd: 0,
-        annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
-        autoRenew: false,
-        paymentMode: 'test',
-        provider: provider || 'google_play_test',
-        currentPeriodEnd: '2099-12-31T23:59:59.000Z',
-        amountChargedUsd: 0,
-        description: 'VIP Founder Lifetime 100% Free Access Verified (Subscription, Ads & Video Status Fee Bypassed)',
+    if (action === 'verify_vip_founder') {
+      res.status(403).json({
+        valid: false,
+        vipFounderBypass: false,
+        error:
+          'VIP/founder phone exemptions are disabled. All users follow the 1-year free window then $5/year via Google Play Billing.',
       });
       return;
     }
@@ -4074,12 +4266,22 @@ async function startServer() {
         trialEndAt: trialEnd.toISOString(),
         currentPeriodEnd: trialEnd.toISOString(),
         amountChargedUsd: 0,
-        description: '90-Day (3-Month) Free Trial Activated (Then USD $10.00/year once every 12 months via Google Play Store Billing unless cancelled)',
+        description:
+          '1-Year (365-Day) Free App Usage Activated (Then USD $5.00/year via Google Play Billing card checkout unless cancelled)',
       });
       return;
     }
 
     if (action === 'subscribe_monthly' || action === 'subscribe_annual') {
+      const tokenClean =
+        typeof playBillingPurchaseToken === 'string' ? playBillingPurchaseToken.trim() : '';
+      if (!tokenClean || tokenClean.length < 8) {
+        res.status(402).json({
+          valid: false,
+          error: `Google Play Billing card checkout confirmation (${GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku} - $${STANDARD_ANNUAL_PRICE_USD}/year) is required.`,
+        });
+        return;
+      }
       const periodEnd = new Date(now.getTime() + 365 * 24 * 60 * 60 * 1000);
       res.json({
         valid: true,
@@ -4093,7 +4295,8 @@ async function startServer() {
         provider: provider || 'google_play_test',
         currentPeriodEnd: periodEnd.toISOString(),
         amountChargedUsd: STANDARD_ANNUAL_PRICE_USD,
-        description: 'PK CHAT Global Annual Subscription — USD $10.00/year (once every 12 months via Google Play Store Billing)',
+        description:
+          'PK CHAT Annual Subscription — USD $5.00/year billed via Google Play Billing (saved card on your Google Play account)',
       });
       return;
     }
@@ -4112,15 +4315,9 @@ async function startServer() {
     res.status(400).json({ error: 'Unsupported subscription validation action.' });
   });
 
-  // Authoritative Server-Side VIP & Subscription Entitlement Verification
+  // Authoritative Server-Side Subscription Entitlement Verification (No VIP Bypasses)
   app.post('/api/subscriptions/entitlement', (req, res) => {
     const body = req.body ?? {};
-    const phoneCandidate =
-      typeof body.phoneNumber === 'string'
-        ? body.phoneNumber.trim()
-        : typeof body.userPhoneNumber === 'string'
-          ? body.userPhoneNumber.trim()
-          : '';
     const trialDaysCompleted = Number.isFinite(Number(body.trialDaysCompleted))
       ? Math.max(0, Number(body.trialDaysCompleted))
       : 0;
@@ -4129,23 +4326,20 @@ async function startServer() {
         body.playBillingPurchaseToken.trim().length >= 8
     );
 
-    const access = resolveServerAccessProfile(phoneCandidate, process.env.PK_VIP_NUMBERS);
     const trialActive = trialDaysCompleted <= STANDARD_FREE_TRIAL_DAYS;
-    const hasAccess = access.isVip || hasVerifiedPaidReceipt || trialActive;
+    const hasAccess = hasVerifiedPaidReceipt || trialActive;
 
     res.json({
       enforcedServerSide: true,
-      isVip: access.isVip,
-      hasLifetimeFreeAccess: access.hasLifetimeFreeAccess,
-      isExemptFromAdFees: access.isExemptFromAdFees,
+      isVip: false,
+      hasLifetimeFreeAccess: false,
+      isExemptFromAdFees: false,
       hasAccess,
       requiresPaidSubscription: !hasAccess,
-      plan: access.isVip ? 'free' : hasVerifiedPaidReceipt ? 'pro_monthly' : 'trial',
-      status: access.isVip || hasVerifiedPaidReceipt ? 'active' : trialActive ? 'trialing' : 'expired',
-      annualPriceUsd: access.isVip ? 0 : STANDARD_ANNUAL_PRICE_USD,
-      trialDaysRemaining: access.isVip
-        ? null
-        : Math.max(0, STANDARD_FREE_TRIAL_DAYS - trialDaysCompleted),
+      plan: hasVerifiedPaidReceipt ? 'pro_monthly' : 'trial',
+      status: hasVerifiedPaidReceipt ? 'active' : trialActive ? 'trialing' : 'expired',
+      annualPriceUsd: STANDARD_ANNUAL_PRICE_USD,
+      trialDaysRemaining: Math.max(0, STANDARD_FREE_TRIAL_DAYS - trialDaysCompleted),
     });
   });
 
@@ -4229,7 +4423,7 @@ async function startServer() {
     const { phoneNumber, deliveryMethod } = req.body ?? {};
     const method: 'sms' | 'call' = deliveryMethod === 'call' ? 'call' : 'sms';
     if (typeof phoneNumber !== 'string' || !/^\+\d{8,15}$/.test(phoneNumber.trim())) {
-      res.status(400).json({ error: 'Valid E.164 phoneNumber (e.g. +94717860693) is required.' });
+      res.status(400).json({ error: 'Valid E.164 phoneNumber (e.g. +15550100000) is required.' });
       return;
     }
     const cleanPhone = phoneNumber.trim();
@@ -4291,6 +4485,7 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: params.toString(),
+            signal: AbortSignal.timeout(8000),
           }
         );
         if (!vRes.ok) {
@@ -4316,6 +4511,7 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: params.toString(),
+            signal: AbortSignal.timeout(8000),
           }
         );
         if (!callRes.ok) {
@@ -4339,6 +4535,7 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: params.toString(),
+            signal: AbortSignal.timeout(8000),
           }
         );
         if (!twRes.ok) {
@@ -4361,6 +4558,7 @@ async function startServer() {
               type: 'text',
               text: { body: `PK CHAT verification code: ${code}. Valid for 2 minutes.` },
             }),
+            signal: AbortSignal.timeout(8000),
           }
         );
         if (!waRes.ok) {
@@ -4381,6 +4579,7 @@ async function startServer() {
             phoneNumber: cleanPhone,
             message: `PK CHAT OTP: ${code}. Valid for 2 minutes.`,
           }),
+          signal: AbortSignal.timeout(8000),
         });
         if (!gwRes.ok) {
           const errText = await gwRes.text();
@@ -4391,9 +4590,7 @@ async function startServer() {
 
       if (!channel.startsWith('twilio_verify_')) {
         pruneExpiredMap(otpChallenges, 2000);
-        if (lastOtpHashByPhone.size > 2000) {
-          lastOtpHashByPhone.clear();
-        }
+        capMapSize(lastOtpHashByPhone, 1999);
         lastOtpHashByPhone.set(cleanPhone, hash);
         otpChallenges.set(cleanPhone, {
           hash,
@@ -4441,6 +4638,7 @@ async function startServer() {
               'Content-Type': 'application/x-www-form-urlencoded',
             },
             body: params.toString(),
+            signal: AbortSignal.timeout(8000),
           }
         );
         const checkData = (await checkRes.json()) as { status?: string; message?: string };
@@ -4787,6 +4985,25 @@ async function startServer() {
 
     const supabaseUrl = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/+$/, '');
     const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+    const receiverUid =
+      typeof body.receiverUid === 'string' ? body.receiverUid.trim().slice(0, 128) : '';
+
+    let verifiedActorUid = '';
+    if (req.headers.authorization || process.env.NODE_ENV === 'production') {
+      const verified = await verifySupabaseBearerUser(req);
+      if (!verified.ok) {
+        res.status(verified.status).json({ error: verified.error, cleaned: false });
+        return;
+      }
+      verifiedActorUid = verified.uid;
+      if (receiverUid && receiverUid !== verifiedActorUid) {
+        res.status(403).json({
+          error: 'Forbidden: delivery ACK cleanup caller must match the authenticated user.',
+          cleaned: false,
+        });
+        return;
+      }
+    }
 
     if (!supabaseUrl || !serviceKey) {
       res.json({
@@ -4806,6 +5023,41 @@ async function startServer() {
           ? `${idColumn}=eq.${encodeURIComponent(recordId)}&chat_id=eq.${encodeURIComponent(chatId)}`
           : `${idColumn}=eq.${encodeURIComponent(recordId)}`;
 
+      // Verify actor participation before deleting a shared message/call record with service role
+      if (verifiedActorUid) {
+        const checkResp = await fetch(
+          `${supabaseUrl}/rest/v1/${table}?${query}&select=participant_ids,${kind === 'call' ? 'caller_id' : 'sender_id'}&limit=1`,
+          {
+            method: 'GET',
+            headers: {
+              apikey: serviceKey,
+              Authorization: `Bearer ${serviceKey}`,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
+        if (checkResp.ok) {
+          const rows = (await checkResp.json()) as Array<{
+            participant_ids?: string[];
+            caller_id?: string;
+            sender_id?: string;
+          }>;
+          const row = rows[0];
+          if (row) {
+            const participants = Array.isArray(row.participant_ids) ? row.participant_ids : [];
+            const ownerCol = kind === 'call' ? row.caller_id : row.sender_id;
+            if (ownerCol !== verifiedActorUid && !participants.includes(verifiedActorUid)) {
+              res.status(403).json({
+                error: 'Forbidden: authenticated user is not a participant of this record.',
+                cleaned: false,
+              });
+              return;
+            }
+          }
+        }
+      }
+
       const delResp = await fetch(`${supabaseUrl}/rest/v1/${table}?${query}`, {
         method: 'DELETE',
         headers: {
@@ -4813,6 +5065,7 @@ async function startServer() {
           Authorization: `Bearer ${serviceKey}`,
           Prefer: 'return=minimal',
         },
+        signal: AbortSignal.timeout(8000),
       });
 
       res.json({
@@ -4874,56 +5127,56 @@ async function startServer() {
       const greetingPrefix = cleanRecipient ? `Dear ${cleanRecipient}, ` : '';
       if (isMidnightNewYear || /new year|புத்தாண்டு/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🎆🥂✨ Happy New Year! Wishing you and your family bright happiness, good health, and lasting peace with God's abundant blessings throughout the year ahead. — Prashanth Keransiya Family`
+          `${greetingPrefix}🎆🥂✨ Happy New Year! Wishing you and your family bright happiness, good health, and lasting peace with God's abundant blessings throughout the year ahead. — PRASANTH KERANSIYA Family`
         );
       }
       if (/christmas|கிறிஸ்துமஸ்/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🎄✨ Merry Christmas! May your home be filled with love, joy, happiness, and peace with God's richest blessings this Christmas season. — Prashanth Keransiya Family`
+          `${greetingPrefix}🎄✨ Merry Christmas! May your home be filled with love, joy, happiness, and peace with God's richest blessings this Christmas season. — PRASANTH KERANSIYA Family`
         );
       }
       if (/national|independence|republic|தேசிய|சுதந்திர/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🕊️✨ Warm wishes on ${cleanFestival}! May God's blessings bring unity, happiness, and lasting peace to you, your family, and your nation. — Prashanth Keransiya Family`
+          `${greetingPrefix}🕊️✨ Warm wishes on ${cleanFestival}! May God's blessings bring unity, happiness, and lasting peace to you, your family, and your nation. — PRASANTH KERANSIYA Family`
         );
       }
       if (/taj mahal|தாஜ்மஹால்/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🏛️❤️✨ Wishing you and your family timeless love, happiness, and peace with God's blessings. — Prashanth Keransiya Family`
+          `${greetingPrefix}🏛️❤️✨ Wishing you and your family timeless love, happiness, and peace with God's blessings. — PRASANTH KERANSIYA Family`
         );
       }
       if (/birthday|பிறந்தநாள்/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🎂🎈🎉 Happy Birthday! May God's blessings fill your life and your family with endless happiness, good health, and peace today and always. — Prashanth Keransiya Family`
+          `${greetingPrefix}🎂🎈🎉 Happy Birthday! May God's blessings fill your life and your family with endless happiness, good health, and peace today and always. — PRASANTH KERANSIYA Family`
         );
       }
       if (/wedding|newlywed|கல்யாணம்|மங்கள திருமண/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}💒💐✨ Happy Wedding Day! Wishing you both a lifetime of love, joy, togetherness, and God's richest blessings as you begin this beautiful journey. — Prashanth Keransiya Family`
+          `${greetingPrefix}💒💐✨ Happy Wedding Day! Wishing you both a lifetime of love, joy, togetherness, and God's richest blessings as you begin this beautiful journey. — PRASANTH KERANSIYA Family`
         );
       }
       if (/take care|takecare|stay safe|பாதுகாப்பாக|கவனமாக/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}🫂💙✨ Take Care! Stay safe, healthy, and blessed always — thinking of you and wishing you peace and wellbeing. — Prashanth Keransiya Family`
+          `${greetingPrefix}🫂💙✨ Take Care! Stay safe, healthy, and blessed always — thinking of you and wishing you peace and wellbeing. — PRASANTH KERANSIYA Family`
         );
       }
       if (/anniversary|திருமண/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}💍❤️✨ Happy Anniversary! Wishing you and your family many joyful years of love, happiness, and peace with God's blessings. — Prashanth Keransiya Family`
+          `${greetingPrefix}💍❤️✨ Happy Anniversary! Wishing you and your family many joyful years of love, happiness, and peace with God's blessings. — PRASANTH KERANSIYA Family`
         );
       }
       if (/mother|அன்னையர்/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}👩‍👧‍👦💖🌹 Happy Mother's Day! Wishing you and your family abundant happiness and peace with God's blessings. — Prashanth Keransiya Family`
+          `${greetingPrefix}👩‍👧‍👦💖🌹 Happy Mother's Day! Wishing you and your family abundant happiness and peace with God's blessings. — PRASANTH KERANSIYA Family`
         );
       }
       if (/father|தந்தை/i.test(cleanFestival)) {
         return enforceFounderNameProtection(
-          `${greetingPrefix}👨‍👧‍👦💙🌟 Happy Father's Day! Wishing you and your family strength, happiness, and peace with God's blessings. — Prashanth Keransiya Family`
+          `${greetingPrefix}👨‍👧‍👦💙🌟 Happy Father's Day! Wishing you and your family strength, happiness, and peace with God's blessings. — PRASANTH KERANSIYA Family`
         );
       }
       return enforceFounderNameProtection(
-        `${greetingPrefix}🎉✨ Warm wishes on ${cleanFestival}! Wishing you and your family lasting happiness and peace with God's abundant blessings. — Prashanth Keransiya Family`
+        `${greetingPrefix}🎉✨ Warm wishes on ${cleanFestival}! Wishing you and your family lasting happiness and peace with God's abundant blessings. — PRASANTH KERANSIYA Family`
       );
     };
 
@@ -4943,21 +5196,25 @@ async function startServer() {
         `Do NOT use phrases like "like our own relative" or "சொந்த உறவினர்".`,
         cleanRecipient ? `Recipient name: ${cleanRecipient}.` : '',
         isMidnightNewYear ? 'It is for a global midnight New Year broadcast at 12:00 AM local time.' : '',
-        `End the greeting with "Prashanth Keransiya Family" in exact English Latin script — NEVER alter or transliterate "Prashanth Keransiya".`,
+        `End the greeting with "PRASANTH KERANSIYA Family" in exact English Latin script — NEVER alter or transliterate "PRASANTH KERANSIYA".`,
         `Write primarily in clear ${cleanLangName} (${cleanLangCode}) with 2-3 matching celebratory emojis, under 280 characters total. Return ONLY the greeting message text without quotes or markdown.`,
       ]
         .filter(Boolean)
         .join('\n');
 
-      const aiRes = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: {
-          temperature: 0.7,
-          maxOutputTokens: 160,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
-      });
+      const aiRes = await withPromiseTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: prompt,
+          config: {
+            temperature: 0.7,
+            maxOutputTokens: 160,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        }),
+        10_000,
+        'greetings_ai_auto'
+      );
       const text = enforceFounderNameProtection(
         (aiRes.text || '').trim().replace(/^["']|["']$/g, '').slice(0, 480)
       );
@@ -4980,13 +5237,41 @@ async function startServer() {
   // =========================================================================
   // Real-Time Server-Backed Cryptographic QR Profile Tokens & Verification
   // =========================================================================
-  app.get('/api/qr/stream', (req, res) => {
+  app.get('/api/qr/stream', async (req, res) => {
     const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
     if (!checkRateLimit(`qr_sse:${ip}`, 30, 60_000)) {
       res.status(429).json({ error: 'Too many live QR stream connections. Please retry shortly.' });
       return;
     }
     const uid = typeof req.query.uid === 'string' ? req.query.uid.trim().slice(0, 128) : '';
+    if (uid && req.headers.authorization) {
+      const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+      if (!uidCheck.ok) {
+        res.status(uidCheck.status).json({ error: uidCheck.error });
+        return;
+      }
+    }
+
+    req.setTimeout(0);
+
+    // Cap active concurrent SSE streams per UID so abandoned mobile connections don't accumulate
+    if (uid) {
+      const uidClients: string[] = [];
+      for (const [key, entry] of qrStreamClients.entries()) {
+        if (entry.uid === uid) uidClients.push(key);
+      }
+      while (uidClients.length >= 5) {
+        const dropKey = uidClients.shift();
+        if (!dropKey) break;
+        const stale = qrStreamClients.get(dropKey);
+        try {
+          stale?.res.end();
+        } catch {
+          // ignore closed socket
+        }
+        qrStreamClients.delete(dropKey);
+      }
+    }
 
     // Enforce bounded SSE client pool (stateless-safe memory cap for high concurrency)
     const MAX_QR_SSE_CLIENTS = 2000;
@@ -5014,7 +5299,10 @@ async function startServer() {
       `event: connected\ndata: ${JSON.stringify({ connected: true, uid, serverTime: new Date().toISOString() })}\n\n`
     );
 
+    let cleaned = false;
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
       qrStreamClients.delete(clientId);
     };
@@ -5030,6 +5318,7 @@ async function startServer() {
 
     req.on('close', cleanup);
     req.on('error', cleanup);
+    res.on('close', cleanup);
   });
 
   app.post('/api/qr/token', async (req, res) => {
@@ -5040,16 +5329,18 @@ async function startServer() {
     }
 
     const body = (req.body || {}) as Record<string, unknown>;
-    let verifiedUid = typeof body.uid === 'string' ? body.uid.trim() : '';
-
-    if (req.headers.authorization) {
-      const authRes = await verifyAuthenticatedFirebaseUser(req);
-      if (!authRes.ok || !authRes.uid) {
-        res.status(authRes.status).json({ error: authRes.error || 'Unauthorized QR token request.' });
-        return;
-      }
-      verifiedUid = authRes.uid;
+    const authRes = await verifyAuthenticatedFirebaseUser(req);
+    if (!authRes.ok || !authRes.uid) {
+      res.status(authRes.status || 401).json({ error: authRes.error || 'Unauthorized QR token request.' });
+      return;
     }
+
+    const requestedUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    if (requestedUid && requestedUid !== authRes.uid && !authRes.isAdmin) {
+      res.status(403).json({ error: 'Authenticated user UID does not match requested QR account.' });
+      return;
+    }
+    const verifiedUid = requestedUid && authRes.isAdmin ? requestedUid : authRes.uid;
 
     if (!verifiedUid || !/^[a-zA-Z0-9_-]{2,128}$/.test(verifiedUid)) {
       res.status(400).json({ error: 'Valid user UID is required to generate a QR token.' });
@@ -5425,7 +5716,7 @@ async function startServer() {
   runServerMaintenanceCycle('boot');
 
   // Periodic 5-minute memory-bounded cache pruning for continuous high-traffic resilience
-  setInterval(() => {
+  const maintenanceSweepTimer = setInterval(() => {
     try {
       pruneExpiredMap(translationCache, 1500);
       pruneExpiredMap(uiPackCache, 500);
@@ -5435,10 +5726,11 @@ async function startServer() {
     } catch {
       // Non-fatal
     }
-  }, 5 * 60_000).unref();
+  }, 5 * 60_000);
+  maintenanceSweepTimer.unref();
 
   // Check every 60 seconds for Sri Lanka Time (Asia/Colombo) 12:00 AM Midnight Maintenance
-  setInterval(() => {
+  const midnightMaintenanceTimer = setInterval(() => {
     try {
       const formatter = new Intl.DateTimeFormat('en-CA', {
         timeZone: 'Asia/Colombo',
@@ -5461,7 +5753,8 @@ async function startServer() {
     } catch {
       // Ignore timezone edge formatting errors
     }
-  }, 60_000).unref();
+  }, 60_000);
+  midnightMaintenanceTimer.unref();
 
   app.get('/api/network/routing', (req, res) => {
     const lowSignal = String(req.query.lowSignal || '').toLowerCase() === 'true';
@@ -5698,24 +5991,43 @@ async function startServer() {
     return 'document';
   };
 
-  app.post('/api/media/upload/init', async (req, res) => {
-    cleanupExpiredMediaRelayFiles();
-    const body = (req.body || {}) as Record<string, unknown>;
-    const rawUid = typeof body.uid === 'string' ? body.uid.trim() : '';
-
-    if (req.headers.authorization) {
-      const auth = await verifyAuthenticatedFirebaseUser(req);
-      if (!auth.ok || !auth.uid) {
-        res.status(auth.status || 401).json({ error: auth.error || 'Authentication failed.' });
-        return;
-      }
-      if (rawUid && rawUid !== auth.uid) {
-        res.status(403).json({ error: 'Authenticated user UID does not match upload owner.' });
-        return;
+  const uploadChunkQueues = new Map<string, Promise<void>>();
+  const runSerializedUploadTask = async (uploadId: string, work: () => Promise<void>) => {
+    const prev = uploadChunkQueues.get(uploadId) || Promise.resolve();
+    const next = prev.catch(() => {}).then(work);
+    uploadChunkQueues.set(uploadId, next);
+    try {
+      await next;
+    } finally {
+      if (uploadChunkQueues.get(uploadId) === next) {
+        uploadChunkQueues.delete(uploadId);
       }
     }
+  };
 
-    if (!/^[a-zA-Z0-9_-]{3,128}$/.test(rawUid)) {
+  app.post('/api/media/upload/init', async (req, res) => {
+    cleanupExpiredMediaRelayFiles();
+    if (mediaUploadSessions.size >= 250) {
+      res.status(503).json({
+        error: 'Media relay is temporarily busy with concurrent uploads. Please retry shortly.',
+      });
+      return;
+    }
+    const body = (req.body || {}) as Record<string, unknown>;
+    const auth = await verifyAuthenticatedFirebaseUser(req);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.status || 401).json({ error: auth.error || 'Authentication failed.' });
+      return;
+    }
+
+    const rawUid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    if (rawUid && rawUid !== auth.uid && !auth.isAdmin) {
+      res.status(403).json({ error: 'Authenticated user UID does not match upload owner.' });
+      return;
+    }
+    const ownerUid = rawUid || auth.uid;
+
+    if (!/^[a-zA-Z0-9_-]{3,128}$/.test(ownerUid)) {
       res.status(400).json({ error: 'Valid user UID is required to initialize upload.' });
       return;
     }
@@ -5750,7 +6062,7 @@ async function startServer() {
     }
 
     const uploadId = `upl_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
-    const uploadToken = signMediaUploadToken(uploadId, rawUid);
+    const uploadToken = signMediaUploadToken(uploadId, ownerUid);
     const filePath = path.join(MEDIA_RELAY_DIR, `${uploadId}.part`);
 
     try {
@@ -5765,7 +6077,7 @@ async function startServer() {
     mediaUploadSessions.set(uploadId, {
       uploadId,
       uploadToken,
-      uid: rawUid,
+      uid: ownerUid,
       kind,
       fileName: fileName.slice(0, 180),
       mimeType: mimeType.slice(0, 120),
@@ -5810,24 +6122,17 @@ async function startServer() {
       const offset = Number(req.query.offset);
       const token = String(req.headers['x-upload-token'] || '');
 
-      const session = mediaUploadSessions.get(uploadId);
-      if (!session) {
+      const initialSession = mediaUploadSessions.get(uploadId);
+      if (!initialSession) {
         res.status(404).json({ error: 'Upload session not found or expired.' });
         return;
       }
-      if (!verifyMediaUploadToken(session, token)) {
+      if (!verifyMediaUploadToken(initialSession, token)) {
         res.status(403).json({ error: 'Invalid upload session token.' });
         return;
       }
       if (!Number.isInteger(offset) || offset < 0) {
         res.status(400).json({ error: 'Valid non-negative integer chunk offset is required.' });
-        return;
-      }
-      if (offset !== session.bytesReceived) {
-        res.status(409).json({
-          error: 'Chunk offset does not match server received offset.',
-          expectedOffset: session.bytesReceived,
-        });
         return;
       }
 
@@ -5836,55 +6141,71 @@ async function startServer() {
         res.status(400).json({ error: 'Empty binary chunk payload.' });
         return;
       }
-      if (session.bytesReceived + buf.length > session.totalBytes + 4096) {
-        res.status(400).json({ error: 'Uploaded chunk exceeds declared total file size.' });
-        return;
-      }
 
-      // Inspect magic bytes on initial offset=0 chunk before writing further bytes
-      if (offset === 0) {
-        const deepScan = inspectMagicBytesBuffer(
-          buf.subarray(0, Math.min(512, buf.length)),
-          {
-            fileName: session.fileName,
-            mimeType: session.mimeType,
-          }
-        );
-        if (!deepScan.safe) {
-          mediaUploadSessions.delete(uploadId);
-          scheduleMediaRegistryPersist();
-          if (isInsideMediaRelayDir(session.filePath)) {
-            fs.promises.unlink(session.filePath).catch(() => {});
-          }
-          res.status(400).json({
-            error: deepScan.blockedReason || 'Blocked by Cyber Shield Magic-Byte inspection.',
+      await runSerializedUploadTask(uploadId, async () => {
+        const session = mediaUploadSessions.get(uploadId);
+        if (!session) {
+          res.status(404).json({ error: 'Upload session not found or expired.' });
+          return;
+        }
+        if (offset !== session.bytesReceived) {
+          res.status(409).json({
+            error: 'Chunk offset does not match server received offset.',
+            expectedOffset: session.bytesReceived,
           });
           return;
         }
-      }
+        if (session.bytesReceived + buf.length > session.totalBytes + 4096) {
+          res.status(400).json({ error: 'Uploaded chunk exceeds declared total file size.' });
+          return;
+        }
 
-      if (!isInsideMediaRelayDir(session.filePath)) {
-        res.status(400).json({ error: 'Invalid media relay file path.' });
-        return;
-      }
+        // Inspect magic bytes on initial offset=0 chunk before writing further bytes
+        if (offset === 0) {
+          const deepScan = inspectMagicBytesBuffer(
+            buf.subarray(0, Math.min(512, buf.length)),
+            {
+              fileName: session.fileName,
+              mimeType: session.mimeType,
+            }
+          );
+          if (!deepScan.safe) {
+            mediaUploadSessions.delete(uploadId);
+            uploadChunkQueues.delete(uploadId);
+            scheduleMediaRegistryPersist();
+            if (isInsideMediaRelayDir(session.filePath)) {
+              fs.promises.unlink(session.filePath).catch(() => {});
+            }
+            res.status(400).json({
+              error: deepScan.blockedReason || 'Blocked by Cyber Shield Magic-Byte inspection.',
+            });
+            return;
+          }
+        }
 
-      let handle: fs.promises.FileHandle | null = null;
-      try {
-        handle = await fs.promises.open(session.filePath, 'r+');
-        await handle.write(buf, 0, buf.length, offset);
-        session.bytesReceived += buf.length;
-        session.updatedAtMs = Date.now();
-        scheduleMediaRegistryPersist();
-        res.json({
-          ok: true,
-          bytesReceived: session.bytesReceived,
-          totalBytes: session.totalBytes,
-        });
-      } catch {
-        res.status(500).json({ error: 'Failed writing media chunk to relay disk.' });
-      } finally {
-        await handle?.close().catch(() => {});
-      }
+        if (!isInsideMediaRelayDir(session.filePath)) {
+          res.status(400).json({ error: 'Invalid media relay file path.' });
+          return;
+        }
+
+        let handle: fs.promises.FileHandle | null = null;
+        try {
+          handle = await fs.promises.open(session.filePath, 'r+');
+          await handle.write(buf, 0, buf.length, offset);
+          session.bytesReceived += buf.length;
+          session.updatedAtMs = Date.now();
+          scheduleMediaRegistryPersist();
+          res.json({
+            ok: true,
+            bytesReceived: session.bytesReceived,
+            totalBytes: session.totalBytes,
+          });
+        } catch {
+          res.status(500).json({ error: 'Failed writing media chunk to relay disk.' });
+        } finally {
+          await handle?.close().catch(() => {});
+        }
+      });
     }
   );
 
@@ -5892,54 +6213,63 @@ async function startServer() {
     const body = (req.body || {}) as Record<string, unknown>;
     const uploadId = typeof body.uploadId === 'string' ? body.uploadId.trim() : '';
     const token = String(req.headers['x-upload-token'] || '');
-    const session = mediaUploadSessions.get(uploadId);
-    if (!session) {
+    const initialSession = mediaUploadSessions.get(uploadId);
+    if (!initialSession) {
       res.status(404).json({ error: 'Upload session not found or already completed.' });
       return;
     }
-    if (!verifyMediaUploadToken(session, token)) {
+    if (!verifyMediaUploadToken(initialSession, token)) {
       res.status(403).json({ error: 'Invalid upload session token.' });
       return;
     }
-    if (session.bytesReceived <= 0 || session.bytesReceived !== session.totalBytes) {
-      res.status(400).json({
-        error: `Upload incomplete (${session.bytesReceived}/${session.totalBytes} bytes received).`,
+
+    await runSerializedUploadTask(uploadId, async () => {
+      const session = mediaUploadSessions.get(uploadId);
+      if (!session) {
+        res.status(404).json({ error: 'Upload session not found or already completed.' });
+        return;
+      }
+      if (session.bytesReceived <= 0 || session.bytesReceived !== session.totalBytes) {
+        res.status(400).json({
+          error: `Upload incomplete (${session.bytesReceived}/${session.totalBytes} bytes received).`,
+        });
+        return;
+      }
+
+      const mediaId = `med_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
+      const ext = path.extname(session.fileName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
+      const finalPath = path.join(MEDIA_RELAY_DIR, `${mediaId}${ext}`);
+      if (!isInsideMediaRelayDir(session.filePath) || !isInsideMediaRelayDir(finalPath)) {
+        res.status(400).json({ error: 'Invalid media storage path.' });
+        return;
+      }
+      try {
+        await fs.promises.rename(session.filePath, finalPath);
+      } catch {
+        res.status(500).json({ error: 'Unable to finalize uploaded media file.' });
+        return;
+      }
+
+      mediaUploadSessions.delete(uploadId);
+      uploadChunkQueues.delete(uploadId);
+      completedMediaById.set(mediaId, {
+        mediaId,
+        uid: session.uid,
+        kind: session.kind,
+        fileName: session.fileName,
+        mimeType: session.mimeType,
+        sizeBytes: session.bytesReceived,
+        filePath: finalPath,
+        createdAtMs: Date.now(),
       });
-      return;
-    }
+      scheduleMediaRegistryPersist();
 
-    const mediaId = `med_${Date.now().toString(36)}_${crypto.randomBytes(6).toString('hex')}`;
-    const ext = path.extname(session.fileName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 12);
-    const finalPath = path.join(MEDIA_RELAY_DIR, `${mediaId}${ext}`);
-    if (!isInsideMediaRelayDir(session.filePath) || !isInsideMediaRelayDir(finalPath)) {
-      res.status(400).json({ error: 'Invalid media storage path.' });
-      return;
-    }
-    try {
-      await fs.promises.rename(session.filePath, finalPath);
-    } catch {
-      res.status(500).json({ error: 'Unable to finalize uploaded media file.' });
-      return;
-    }
-
-    mediaUploadSessions.delete(uploadId);
-    completedMediaById.set(mediaId, {
-      mediaId,
-      uid: session.uid,
-      kind: session.kind,
-      fileName: session.fileName,
-      mimeType: session.mimeType,
-      sizeBytes: session.bytesReceived,
-      filePath: finalPath,
-      createdAtMs: Date.now(),
-    });
-    scheduleMediaRegistryPersist();
-
-    res.json({
-      mediaId,
-      url: `/api/media/file/${mediaId}`,
-      mimeType: session.mimeType,
-      sizeBytes: session.bytesReceived,
+      res.json({
+        mediaId,
+        url: `/api/media/file/${mediaId}`,
+        mimeType: session.mimeType,
+        sizeBytes: session.bytesReceived,
+      });
     });
   });
 
@@ -5955,6 +6285,7 @@ async function startServer() {
       return;
     }
     mediaUploadSessions.delete(session.uploadId);
+    uploadChunkQueues.delete(session.uploadId);
     scheduleMediaRegistryPersist();
     if (isInsideMediaRelayDir(session.filePath)) {
       fs.promises.unlink(session.filePath).catch(() => {});
@@ -6008,7 +6339,11 @@ async function startServer() {
       res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
       res.setHeader('Content-Length', String(end - start + 1));
       const stream = fs.createReadStream(rec.filePath, { start, end });
+      res.on('close', () => {
+        stream.destroy();
+      });
       stream.on('error', () => {
+        stream.destroy();
         if (!res.headersSent) res.status(500).end();
       });
       stream.pipe(res);
@@ -6017,7 +6352,11 @@ async function startServer() {
 
     res.setHeader('Content-Length', String(total));
     const stream = fs.createReadStream(rec.filePath);
+    res.on('close', () => {
+      stream.destroy();
+    });
     stream.on('error', () => {
+      stream.destroy();
       if (!res.headersSent) res.status(500).end();
     });
     stream.pipe(res);
@@ -6058,13 +6397,17 @@ async function startServer() {
     unlimitedPasses?: Array<
       AdvertiserUnlimitedPassStatus & { uid: string; billingTokenMasked: string }
     >;
+    adCredits?: Array<[string, number]>;
+    adInlineChats?: Array<[string, AdInlineChatMessage[]]>;
+    advertiserSafetyPenalties?: AdvertiserSafetyPenaltyStatus[];
+    falseReportLocks?: FalseReportAccountLockStatus[];
   }
 
   let remoteAdConfig: RemoteAdPricingConfig = {
     billingLibraryVersion: GOOGLE_PLAY_BILLING_CONFIG.billingLibraryVersion,
     smallAdPriceUsd: GOOGLE_PLAY_BILLING_CONFIG.adTiers.small.priceUsd,
     largeAdPriceUsd: GOOGLE_PLAY_BILLING_CONFIG.adTiers.large.priceUsd,
-    unlimitedAdPriceUsd: UNLIMITED_ADS_ANNUAL_PRICE_USD,
+    unlimitedAdPriceUsd: UNLIMITED_ADS_2MONTH_PRICE_USD,
     unlimitedAdDurationDays: UNLIMITED_ADS_DURATION_DAYS,
     unlimitedAdSku: GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku,
     annualProPriceUsd: STANDARD_ANNUAL_PRICE_USD,
@@ -6085,20 +6428,54 @@ async function startServer() {
     string,
     AdvertiserUnlimitedPassStatus & { uid: string; billingTokenMasked: string }
   >();
+  const adCreditsByUid = new Map<string, number>();
+  const adInlineChatsByAdId = new Map<string, AdInlineChatMessage[]>();
+  const advertiserSafetyPenaltiesByUid = new Map<string, AdvertiserSafetyPenaltyStatus>();
+  const falseReportLocksByUid = new Map<string, FalseReportAccountLockStatus>();
+
+  const buildAdsRegistrySnapshot = (): PersistedAdsRegistry => ({
+    remoteAdConfig,
+    businessProfiles: Array.from(businessProfilesByUid.values()),
+    privateAdvertiserContacts: Array.from(privateAdvertiserContactsByUid.values()),
+    sponsoredAds: Array.from(sponsoredAdsById.values()),
+    adFulfillmentRequests: Array.from(adFulfillmentRequestsById.values()),
+    adReports: Array.from(adReportsByAdId.entries()),
+    violationWarnings: Array.from(violationWarningsByUid.entries()),
+    unlimitedPasses: Array.from(unlimitedPassesByUid.values()),
+    adCredits: Array.from(adCreditsByUid.entries()),
+    adInlineChats: Array.from(adInlineChatsByAdId.entries()),
+    advertiserSafetyPenalties: Array.from(advertiserSafetyPenaltiesByUid.values()),
+    falseReportLocks: Array.from(falseReportLocksByUid.values()),
+  });
 
   const persistAdsRegistry = () => {
-    const payload: PersistedAdsRegistry = {
-      remoteAdConfig,
-      businessProfiles: Array.from(businessProfilesByUid.values()),
-      privateAdvertiserContacts: Array.from(privateAdvertiserContactsByUid.values()),
-      sponsoredAds: Array.from(sponsoredAdsById.values()),
-      adFulfillmentRequests: Array.from(adFulfillmentRequestsById.values()),
-      adReports: Array.from(adReportsByAdId.entries()),
-      violationWarnings: Array.from(violationWarningsByUid.entries()),
-      unlimitedPasses: Array.from(unlimitedPassesByUid.values()),
-    };
+    const payload = buildAdsRegistrySnapshot();
     writeDurableJsonAtomic(ADS_REGISTRY_PATH, payload);
     saveServerStateToSupabase('ads_registry', payload);
+  };
+
+  let adsRegistryPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  let adsRegistryWriteChain: Promise<void> = Promise.resolve();
+  const scheduleAdsRegistryPersist = () => {
+    if (adsRegistryPersistTimer) clearTimeout(adsRegistryPersistTimer);
+    adsRegistryPersistTimer = setTimeout(() => {
+      adsRegistryPersistTimer = null;
+      const payload = buildAdsRegistrySnapshot();
+      adsRegistryWriteChain = adsRegistryWriteChain
+        .catch(() => {})
+        .then(async () => {
+          const dir = path.dirname(ADS_REGISTRY_PATH);
+          await fs.promises.mkdir(dir, { recursive: true });
+          const tmp = `${ADS_REGISTRY_PATH}.${process.pid}.${Date.now()}.tmp`;
+          await fs.promises.writeFile(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+          await fs.promises.rename(tmp, ADS_REGISTRY_PATH);
+        })
+        .catch((err) => {
+          console.error('[PKCHAT Persist Warning] ads_registry async write failed:', err);
+        });
+      saveServerStateToSupabase('ads_registry', payload);
+    }, 250);
+    adsRegistryPersistTimer.unref?.();
   };
 
   const hydrateAdsRegistryPayload = (raw: PersistedAdsRegistry | null) => {
@@ -6107,17 +6484,15 @@ async function startServer() {
       remoteAdConfig = {
         ...remoteAdConfig,
         ...raw.remoteAdConfig,
-        // Always upgrade legacy 30-day cached value up to 90-day (3-month) free trial
-        freeTrialDays: Math.max(
-          STANDARD_FREE_TRIAL_DAYS,
-          Number(raw.remoteAdConfig.freeTrialDays || STANDARD_FREE_TRIAL_DAYS)
-        ),
-        unlimitedAdPriceUsd:
-          Number(raw.remoteAdConfig.unlimitedAdPriceUsd) || UNLIMITED_ADS_ANNUAL_PRICE_USD,
-        unlimitedAdDurationDays:
-          Number(raw.remoteAdConfig.unlimitedAdDurationDays) || UNLIMITED_ADS_DURATION_DAYS,
-        unlimitedAdSku:
-          raw.remoteAdConfig.unlimitedAdSku || GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku,
+        // Always enforce 1-year (365-day) free usage, $5/yr subscription, and 2-month (60-day) $100 unlimited pass
+        freeTrialDays: STANDARD_FREE_TRIAL_DAYS,
+        annualProPriceUsd: STANDARD_ANNUAL_PRICE_USD,
+        annualProSku: GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku,
+        smallAdSku: GOOGLE_PLAY_BILLING_CONFIG.adTiers.small.sku,
+        largeAdSku: GOOGLE_PLAY_BILLING_CONFIG.adTiers.large.sku,
+        unlimitedAdPriceUsd: UNLIMITED_ADS_2MONTH_PRICE_USD,
+        unlimitedAdDurationDays: UNLIMITED_ADS_DURATION_DAYS,
+        unlimitedAdSku: GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku,
       };
     }
     for (const prof of raw.businessProfiles || []) {
@@ -6151,8 +6526,28 @@ async function startServer() {
       }
     }
     for (const pass of raw.unlimitedPasses || []) {
-      if (pass?.uid && !unlimitedPassesByUid.has(pass.uid)) {
+      if (pass?.uid && !pass.vipFree && !unlimitedPassesByUid.has(pass.uid)) {
         unlimitedPassesByUid.set(pass.uid, pass);
+      }
+    }
+    for (const [uid, credits] of raw.adCredits || []) {
+      if (uid && Number.isFinite(credits) && credits > 0 && !adCreditsByUid.has(uid)) {
+        adCreditsByUid.set(uid, Math.floor(credits));
+      }
+    }
+    for (const [adId, msgs] of raw.adInlineChats || []) {
+      if (adId && Array.isArray(msgs) && !adInlineChatsByAdId.has(adId)) {
+        adInlineChatsByAdId.set(adId, msgs.slice(-100));
+      }
+    }
+    for (const pen of raw.advertiserSafetyPenalties || []) {
+      if (pen?.uid && !advertiserSafetyPenaltiesByUid.has(pen.uid)) {
+        advertiserSafetyPenaltiesByUid.set(pen.uid, pen);
+      }
+    }
+    for (const lockRec of raw.falseReportLocks || []) {
+      if (lockRec?.uid && !falseReportLocksByUid.has(lockRec.uid)) {
+        falseReportLocksByUid.set(lockRec.uid, lockRec);
       }
     }
   };
@@ -6166,61 +6561,124 @@ async function startServer() {
     if (remote) hydrateAdsRegistryPayload(remote);
   });
 
-  const getUnlimitedPassForSeller = (
-    sellerUid: string,
-    sellerPhone?: string
-  ): (AdvertiserUnlimitedPassStatus & { billingTokenMasked?: string }) => {
-    if (resolveServerAccessProfile(sellerPhone || '', process.env.PK_VIP_NUMBERS).isVip) {
-      return {
-        active: true,
-        vipFree: true,
-        sku: 'pk_vip_free_bypass',
-        pricePaidUsd: 0,
-        expiresAt: '2099-12-31T23:59:59.000Z',
-        billingTokenMasked: 'vip_free_0',
-      };
+  const getAdvertiserPenalty = (uid: string): AdvertiserSafetyPenaltyStatus => {
+    const existing = advertiserSafetyPenaltiesByUid.get(uid);
+    if (!existing) {
+      return { uid, sexualStrikeCount: 0, lockedUntil: null, permanentlyBanned: false };
     }
+    return existing;
+  };
+
+  const applySexualActivityPenalty = (
+    uid: string,
+    reason: string
+  ): AdvertiserSafetyPenaltyStatus => {
+    const current = getAdvertiserPenalty(uid);
+    const nextStrikes = current.sexualStrikeCount + 1;
+    const isRepeat = nextStrikes >= 2;
+    const nowIsoStr = new Date().toISOString();
+    const updated: AdvertiserSafetyPenaltyStatus = {
+      uid,
+      sexualStrikeCount: nextStrikes,
+      lockedUntil: isRepeat
+        ? null
+        : new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      permanentlyBanned: current.permanentlyBanned || isRepeat,
+      banReason: isRepeat
+        ? `Permanent full ban after repeat sexual/explicit activity violation: ${reason}`
+        : `24-hour account lock after 1st sexual/explicit activity violation: ${reason}`,
+      updatedAt: nowIsoStr,
+    };
+    advertiserSafetyPenaltiesByUid.set(uid, updated);
+    if (advertiserSafetyPenaltiesByUid.size > 5000) {
+      const oldestKey = advertiserSafetyPenaltiesByUid.keys().next().value;
+      if (oldestKey) advertiserSafetyPenaltiesByUid.delete(oldestKey);
+    }
+    return updated;
+  };
+
+  const getUnlimitedPassForSeller = (
+    sellerUid: string
+  ): (AdvertiserUnlimitedPassStatus & { billingTokenMasked?: string }) => {
+    const adCreditsRemaining = adCreditsByUid.get(sellerUid) || 0;
     const stored = unlimitedPassesByUid.get(sellerUid);
-    if (stored && stored.active && stored.expiresAt && new Date(stored.expiresAt).getTime() > Date.now()) {
-      return stored;
+    if (
+      stored &&
+      stored.active &&
+      !stored.vipFree &&
+      stored.expiresAt &&
+      new Date(stored.expiresAt).getTime() > Date.now()
+    ) {
+      return {
+        ...stored,
+        durationDays: stored.durationDays || remoteAdConfig.unlimitedAdDurationDays,
+        adCreditsRemaining,
+      };
     }
     return {
       active: false,
       vipFree: false,
       sku: remoteAdConfig.unlimitedAdSku,
       pricePaidUsd: remoteAdConfig.unlimitedAdPriceUsd,
+      durationDays: remoteAdConfig.unlimitedAdDurationDays,
+      adCreditsRemaining,
     };
   };
 
-  const sanitizePublicAdDto = (ad: SponsoredPublicAd): SponsoredPublicAd => ({
-    adId: ad.adId,
-    businessId: ad.businessId,
-    sellerUid: ad.sellerUid,
-    businessName: ad.businessName,
-    category: ad.category,
-    title: ad.title,
-    description: ad.description,
-    mediaType: ad.mediaType,
-    mediaUrl: ad.mediaUrl,
-    mediaMimeType: ad.mediaMimeType,
-    durationSeconds: ad.durationSeconds,
-    targetCountry: ad.targetCountry,
-    targetCountries: normalizeTargetCountries(ad.targetCountry, ad.targetCountries),
-    targetLanguage: ad.targetLanguage,
-    adScale: ad.adScale,
-    pricePaidUsd: ad.pricePaidUsd,
-    playBillingSku: ad.playBillingSku,
-    selfieVerified: ad.selfieVerified,
-    enableDirectCall: ad.enableDirectCall,
-    enableLiveClass: ad.enableLiveClass,
-    city: ad.city,
-    status: ad.status,
-    reportCount: ad.reportCount,
-    underReviewThreshold: ad.underReviewThreshold,
-    aiModerationSummary: ad.aiModerationSummary,
-    createdAt: ad.createdAt,
-    updatedAt: ad.updatedAt,
-  });
+  const sanitizePublicAdDto = (ad: SponsoredPublicAd): SponsoredPublicAd => {
+    const seenByUids = Array.isArray(ad.seenByUids) ? ad.seenByUids : [];
+    const likedByUids = Array.isArray(ad.likedByUids) ? ad.likedByUids : [];
+    const starredByUids = Array.isArray(ad.starredByUids) ? ad.starredByUids : [];
+    const reviews = Array.isArray(ad.reviews) ? ad.reviews.slice(-50) : [];
+    const targetCountries = normalizeTargetCountries(ad.targetCountry, ad.targetCountries);
+    const targetDistricts = normalizeTargetDistricts(ad.targetDistricts);
+    const targetScope = inferAdTargetScope({
+      targetScope: ad.targetScope,
+      targetCountries,
+      targetDistricts,
+    });
+    return {
+      adId: ad.adId,
+      businessId: ad.businessId,
+      sellerUid: ad.sellerUid,
+      businessName: ad.businessName,
+      category: ad.category,
+      title: ad.title,
+      description: ad.description,
+      mediaType: ad.mediaType,
+      mediaUrl: ad.mediaUrl,
+      mediaMimeType: ad.mediaMimeType,
+      durationSeconds: ad.durationSeconds,
+      adUnitsUsed: ad.adUnitsUsed || calculateAdStatusUnits(ad.mediaType, ad.durationSeconds),
+      targetScope,
+      targetCountry: ad.targetCountry,
+      targetCountries,
+      targetDistricts,
+      targetLanguage: ad.targetLanguage,
+      adScale: ad.adScale,
+      pricePaidUsd: ad.pricePaidUsd,
+      playBillingSku: ad.playBillingSku,
+      selfieVerified: ad.selfieVerified,
+      contactVerified: Boolean(ad.contactVerified ?? true),
+      enableDirectCall: ad.enableDirectCall,
+      enableLiveClass: ad.enableLiveClass,
+      city: ad.city,
+      status: ad.status,
+      reportCount: ad.reportCount,
+      underReviewThreshold: ad.underReviewThreshold,
+      aiModerationSummary: ad.aiModerationSummary,
+      seenByUids,
+      seenCount: seenByUids.length,
+      likedByUids,
+      starredByUids,
+      likeCount: likedByUids.length,
+      starCount: starredByUids.length,
+      combinedEngagementCount: likedByUids.length + starredByUids.length,
+      reviews,
+      createdAt: ad.createdAt,
+      updatedAt: ad.updatedAt,
+    };
+  };
 
   async function evaluateAdWithGeminiOrFallback(params: {
     businessName: string;
@@ -6238,6 +6696,7 @@ async function startServer() {
       title: params.title,
       description: params.description,
     });
+    const requiredUnits = calculateAdStatusUnits(params.mediaType, params.durationSeconds);
     const deterministicScale = classifyAdScaleDeterministic({
       title: params.title,
       description: params.description,
@@ -6252,21 +6711,25 @@ async function startServer() {
       scale: 'small' | 'large',
       aiSummary: string,
       engine: string,
-      blockedReason?: string
+      blockedReason?: string,
+      sexualViolationDetected?: boolean
     ): AdSafetyEvaluationResult => {
+      const units: 1 | 2 = scale === 'large' || requiredUnits === 2 ? 2 : 1;
       const priceUsd =
-        scale === 'large' ? remoteAdConfig.largeAdPriceUsd : remoteAdConfig.smallAdPriceUsd;
-      const skuId = scale === 'large' ? remoteAdConfig.largeAdSku : remoteAdConfig.smallAdSku;
+        units === 2 ? remoteAdConfig.largeAdPriceUsd : remoteAdConfig.smallAdPriceUsd;
+      const skuId = units === 2 ? remoteAdConfig.largeAdSku : remoteAdConfig.smallAdSku;
       return {
         safe,
         blockedReason,
-        adScale: scale,
+        sexualViolationDetected: Boolean(sexualViolationDetected),
+        adScale: units === 2 ? 'large' : 'small',
+        requiredUnits: units,
         priceUsd,
         skuId,
         tierLabel:
-          scale === 'large'
-            ? `Large Business / Extended Campaign ($${priceUsd} USD)`
-            : `Small Business / Short Ad ($${priceUsd} USD)`,
+          units === 2
+            ? `Two-Ad Status Pack / 31–60s Video ($${priceUsd} USD · 2 Units)`
+            : `Single Ad Status / Up to 30s ($${priceUsd} USD · 1 Unit)`,
         aiSummary,
         engine,
       };
@@ -6278,24 +6741,23 @@ async function startServer() {
         deterministicScale,
         preCheck.reason || 'Content rejected by pre-publish policy safety shield.',
         'pk-safety-deterministic-shield',
-        preCheck.reason
+        preCheck.reason,
+        preCheck.sexualViolation
       );
     }
 
     if (process.env.GEMINI_API_KEY) {
       try {
-        const prompt = `Evaluate this sponsored business listing for Google Play Store UGC & advertising policy safety and classify business/campaign scale.
+        const prompt = `Evaluate this sponsored business status ad for Google Play Store UGC & advertising policy safety.
 Business: ${params.businessName}
 Category: ${params.category}
 Title: ${params.title}
 Description: ${params.description}
 Media: ${params.mediaType}${params.durationSeconds ? ` (${params.durationSeconds}s)` : ''}
-Target Country: ${params.targetCountry || 'Global'}
-Live Class Enabled: ${Boolean(params.enableLiveClass)}
 
 Rules:
-1. Set safe=false if there is ANY sexual/NSFW/explicit content, illegal weapons/drugs, financial scam/fraud, hate speech, violence, or counterfeit solicitation.
-2. Classify adScale='small' for local small businesses/short local offers ($5 tier), or adScale='large' for enterprise, wholesale, export, nationwide/global reach, or extended campaigns ($10 tier).`;
+1. Set safe=false and sexualViolation=true if there is ANY sexual/NSFW/explicit/adult content.
+2. Set safe=false if there are illegal weapons/drugs, financial scams/fraud, hate speech, violence, or counterfeit solicitation.`;
 
         const { text, engine } = await translateWithModelResilience(prompt, {
           responseMimeType: 'application/json',
@@ -6303,24 +6765,23 @@ Rules:
             type: Type.OBJECT,
             properties: {
               safe: { type: Type.BOOLEAN },
+              sexualViolation: { type: Type.BOOLEAN },
               blockedReason: { type: Type.STRING },
-              adScale: { type: Type.STRING },
               summary: { type: Type.STRING },
             },
-            required: ['safe', 'adScale', 'summary'],
+            required: ['safe', 'summary'],
           },
         });
         const parsed = JSON.parse(text) as {
           safe?: boolean;
+          sexualViolation?: boolean;
           blockedReason?: string;
-          adScale?: string;
           summary?: string;
         };
-        const scale = parsed.adScale === 'large' ? 'large' : deterministicScale;
         if (parsed.safe === false) {
           return buildTierResponse(
             false,
-            scale,
+            deterministicScale,
             sanitizePublicText(
               parsed.summary || 'Blocked by PK Pre-Publish Safety Guard.',
               'Blocked by PK Pre-Publish Safety Guard.'
@@ -6329,46 +6790,76 @@ Rules:
             sanitizePublicText(
               parsed.blockedReason ||
                 parsed.summary ||
-                'Ad violates Google Play safety and acceptable content rules.',
-              'Ad violates Google Play safety and acceptable content rules.'
-            )
+                'Ad violates PK CHAT safety and acceptable content rules.',
+              'Ad violates PK CHAT safety and acceptable content rules.'
+            ),
+            Boolean(parsed.sexualViolation)
           );
         }
         return buildTierResponse(
           true,
-          scale,
+          deterministicScale,
           sanitizePublicText(
-            parsed.summary || 'PK Safety Shield verified business listing.',
-            'PK Safety Shield verified business listing.'
+            parsed.summary || 'PK Safety Shield verified business ad status.',
+            'PK Safety Shield verified business ad status.'
           ),
-          engine
+          engine,
+          undefined,
+          false
         );
       } catch {
-        // Fallback cleanly to deterministic safety & scale classification if network/quota fails
+        // Fallback cleanly to deterministic safety & 30s unit classification
       }
     }
 
     return buildTierResponse(
       true,
       deterministicScale,
-      deterministicScale === 'large'
-        ? 'Verified safe listing classified for Extended/Large Business reach.'
-        : 'Verified safe listing classified for Small/Local Business reach.',
-      'pk-ads-policy-evaluator'
+      requiredUnits === 2
+        ? 'Verified safe 31–60s video ad status (2 units = $10 Google Play Billing).'
+        : 'Verified safe ad status up to 30s (1 unit = $5 Google Play Billing).',
+      'pk-ads-policy-evaluator',
+      undefined,
+      false
     );
   }
 
   app.get('/api/ads/config', (_req, res) => {
-    res.json(remoteAdConfig);
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.status(200).json({
+      ...remoteAdConfig,
+      billingLibraryVersion:
+        remoteAdConfig.billingLibraryVersion || GOOGLE_PLAY_BILLING_CONFIG.billingLibraryVersion,
+      smallAdPriceUsd: Number(
+        remoteAdConfig.smallAdPriceUsd ?? GOOGLE_PLAY_BILLING_CONFIG.adTiers.small.priceUsd
+      ),
+      largeAdPriceUsd: Number(
+        remoteAdConfig.largeAdPriceUsd ?? GOOGLE_PLAY_BILLING_CONFIG.adTiers.large.priceUsd
+      ),
+      unlimitedAdPriceUsd: Number(
+        remoteAdConfig.unlimitedAdPriceUsd ?? UNLIMITED_ADS_2MONTH_PRICE_USD
+      ),
+      unlimitedAdDurationDays: Number(
+        remoteAdConfig.unlimitedAdDurationDays ?? UNLIMITED_ADS_DURATION_DAYS
+      ),
+      unlimitedAdSku:
+        remoteAdConfig.unlimitedAdSku || GOOGLE_PLAY_BILLING_CONFIG.unlimitedPackage.sku,
+      annualProPriceUsd: Number(remoteAdConfig.annualProPriceUsd ?? STANDARD_ANNUAL_PRICE_USD),
+      freeTrialDays: Number(remoteAdConfig.freeTrialDays ?? STANDARD_FREE_TRIAL_DAYS),
+      smallAdSku: remoteAdConfig.smallAdSku || GOOGLE_PLAY_BILLING_CONFIG.adTiers.small.sku,
+      largeAdSku: remoteAdConfig.largeAdSku || GOOGLE_PLAY_BILLING_CONFIG.adTiers.large.sku,
+      annualProSku:
+        remoteAdConfig.annualProSku || GOOGLE_PLAY_BILLING_CONFIG.generalSubscription.sku,
+      updatedAt: remoteAdConfig.updatedAt || new Date().toISOString(),
+    });
   });
 
   app.post('/api/ads/config', async (req, res) => {
-    if (req.headers.authorization) {
-      const auth = await verifyAdminFirebaseToken(req);
-      if (!auth.ok) {
-        res.status(auth.status).json({ error: auth.error });
-        return;
-      }
+    const auth = await verifyAdminFirebaseToken(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
     }
     const body = req.body ?? {};
     const small = Number(body.smallAdPriceUsd);
@@ -6391,83 +6882,160 @@ Rules:
       remoteAdConfig.billingLibraryVersion = body.billingLibraryVersion.trim().slice(0, 24);
     }
     remoteAdConfig.updatedAt = new Date().toISOString();
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json(remoteAdConfig);
   });
 
-  app.get('/api/ads/unlimited/status/:uid', (req, res) => {
+  app.get('/api/ads/unlimited/status/:uid', async (req, res) => {
     const uid = String(req.params.uid || '').trim();
-    const phone = typeof req.query.phone === 'string' ? req.query.phone.trim() : '';
-    const status = getUnlimitedPassForSeller(uid, phone);
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    const status = getUnlimitedPassForSeller(uid);
     res.json({
       active: status.active,
-      vipFree: status.vipFree,
+      vipFree: false,
       sku: status.sku,
       pricePaidUsd: status.pricePaidUsd,
+      durationDays: status.durationDays || remoteAdConfig.unlimitedAdDurationDays,
+      adCreditsRemaining: status.adCreditsRemaining || 0,
       activatedAt: status.activatedAt,
       expiresAt: status.expiresAt,
     } satisfies AdvertiserUnlimitedPassStatus);
   });
 
-  app.post('/api/ads/unlimited/activate', (req, res) => {
+  app.post('/api/ads/unlimited/activate', async (req, res) => {
     const body = req.body ?? {};
     const uid = typeof body.uid === 'string' ? body.uid.trim().slice(0, 128) : '';
-    const sellerPhone = typeof body.sellerPhone === 'string' ? body.sellerPhone.trim() : '';
     const playBillingPurchaseToken =
       typeof body.playBillingPurchaseToken === 'string' ? body.playBillingPurchaseToken.trim() : '';
 
     if (!uid) {
-      res.status(400).json({ error: 'uid is required to activate Unlimited Ads & Videos.' });
+      res.status(400).json({ error: 'uid is required to activate Unlimited Ad Statuses.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
       return;
     }
 
-    if (resolveServerAccessProfile(sellerPhone, process.env.PK_VIP_NUMBERS).isVip) {
-      res.json({
-        active: true,
-        vipFree: true,
-        sku: 'pk_vip_free_bypass',
-        pricePaidUsd: 0,
-        activatedAt: new Date().toISOString(),
-        expiresAt: '2099-12-31T23:59:59.000Z',
-      } satisfies AdvertiserUnlimitedPassStatus);
+    const penalty = getAdvertiserPenalty(uid);
+    if (penalty.permanentlyBanned) {
+      res.status(403).json({
+        error: penalty.banReason || 'This advertiser account is permanently banned from Paid Ad Statuses.',
+      });
       return;
     }
 
     if (!playBillingPurchaseToken || playBillingPurchaseToken.length < 8) {
       res.status(402).json({
-        error: `Google Play Billing confirmation (${remoteAdConfig.unlimitedAdSku} - $${remoteAdConfig.unlimitedAdPriceUsd}/year) is required.`,
+        error: `Google Play Billing card checkout confirmation (${remoteAdConfig.unlimitedAdSku} - $${remoteAdConfig.unlimitedAdPriceUsd} for 2 months) is required.`,
       });
       return;
     }
 
+    const durationDays = remoteAdConfig.unlimitedAdDurationDays || UNLIMITED_ADS_DURATION_DAYS;
     const activatedAt = new Date().toISOString();
-    const expiresAt = new Date(
-      Date.now() + remoteAdConfig.unlimitedAdDurationDays * 24 * 60 * 60 * 1000
-    ).toISOString();
+    const expiresAt = new Date(Date.now() + durationDays * 24 * 60 * 60 * 1000).toISOString();
     const passRecord = {
       uid,
       active: true,
       vipFree: false,
       sku: remoteAdConfig.unlimitedAdSku,
       pricePaidUsd: remoteAdConfig.unlimitedAdPriceUsd,
+      durationDays,
       activatedAt,
       expiresAt,
       billingTokenMasked: `gpb_***${playBillingPurchaseToken.slice(-4)}`,
     };
     unlimitedPassesByUid.set(uid, passRecord);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
 
     res.json({
       active: passRecord.active,
-      vipFree: passRecord.vipFree,
+      vipFree: false,
       sku: passRecord.sku,
       pricePaidUsd: passRecord.pricePaidUsd,
+      durationDays: passRecord.durationDays,
+      adCreditsRemaining: adCreditsByUid.get(uid) || 0,
       activatedAt: passRecord.activatedAt,
       expiresAt: passRecord.expiresAt,
     } satisfies AdvertiserUnlimitedPassStatus);
   });
 
-  app.post('/api/ads/business-profile', (req, res) => {
+  app.get('/api/ads/safety-status/:uid', async (req, res) => {
+    const uid = String(req.params.uid || '').trim();
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    res.json(getAdvertiserPenalty(uid));
+  });
+
+  app.get('/api/ads/account-lock/:uid', async (req, res) => {
+    const uid = String(req.params.uid || '').trim();
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    const lock = falseReportLocksByUid.get(uid);
+    if (!lock) {
+      res.json({
+        uid,
+        locked: false,
+        acknowledgementRequiredPrompt: FALSE_REPORT_REOPEN_PROMPT,
+      } satisfies FalseReportAccountLockStatus);
+      return;
+    }
+    res.json(lock);
+  });
+
+  app.post('/api/ads/account-lock/reopen', async (req, res) => {
+    const body = req.body ?? {};
+    const uid = typeof body.uid === 'string' ? body.uid.trim().slice(0, 128) : '';
+    const ackRaw =
+      typeof body.acknowledgementText === 'string' ? body.acknowledgementText.trim() : '';
+    if (!uid) {
+      res.status(400).json({ error: 'uid is required.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    const existing = falseReportLocksByUid.get(uid);
+    if (!existing || !existing.locked) {
+      res.json({
+        uid,
+        locked: false,
+        acknowledgementRequiredPrompt: FALSE_REPORT_REOPEN_PROMPT,
+      } satisfies FalseReportAccountLockStatus);
+      return;
+    }
+    const cleanAck = sanitizeReviewOrChatText(ackRaw, 400);
+    if (cleanAck.length < 12) {
+      res.status(400).json({
+        error: `Please write a genuine explanation answering "${FALSE_REPORT_REOPEN_PROMPT}" (at least 12 characters) to reopen your account.`,
+      });
+      return;
+    }
+    const reopened: FalseReportAccountLockStatus = {
+      ...existing,
+      locked: false,
+      reopenedAt: new Date().toISOString(),
+    };
+    falseReportLocksByUid.set(uid, reopened);
+    scheduleAdsRegistryPersist();
+    res.json(reopened);
+  });
+
+  app.post('/api/ads/business-profile', async (req, res) => {
     const body = req.body ?? {};
     const ownerUid = typeof body.ownerUid === 'string' ? body.ownerUid.trim().slice(0, 128) : '';
     const businessName =
@@ -6479,21 +7047,40 @@ Rules:
       res.status(400).json({ error: 'ownerUid and businessName are required.' });
       return;
     }
+    const ownerCheck = await enforceUidMatchesBearerIfPresent(req, ownerUid);
+    if (!ownerCheck.ok) {
+      res.status(ownerCheck.status).json({ error: ownerCheck.error });
+      return;
+    }
 
     const profileSafety = detectExplicitSexualContent(
       `${businessName}\n${category}\n${tagline}\n${city}`
     );
     if (!profileSafety.safe) {
+      const pen = applySexualActivityPenalty(ownerUid, 'Sexual/explicit business profile content.');
+      scheduleAdsRegistryPersist();
       res.status(400).json({
-        error:
-          profileSafety.blockedReason ||
-          'Explicit or adult content is strictly prohibited on PK CHAT business profiles.',
+        error: pen.banReason || 'Explicit or sexual content is strictly prohibited on PK CHAT.',
       });
       return;
     }
 
     const existing = businessProfilesByUid.get(ownerUid);
+    const existingPrivate = privateAdvertiserContactsByUid.get(ownerUid);
+    const phoneRaw = typeof body.privatePhone === 'string' ? body.privatePhone.trim() : '';
+    const emailRaw = typeof body.privateEmail === 'string' ? body.privateEmail.trim().toLowerCase() : '';
+    const phoneDigits = phoneRaw.replace(/\D/g, '');
+    const phoneValid = phoneDigits.length >= 7;
+    const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw);
+
     const nowIsoStr = new Date().toISOString();
+    const nextPhoneHash = phoneValid
+      ? crypto.createHash('sha256').update(phoneRaw).digest('hex')
+      : existingPrivate?.phoneHash || '';
+    const nextEmailHash = emailValid
+      ? crypto.createHash('sha256').update(emailRaw).digest('hex')
+      : existingPrivate?.emailHash || '';
+
     const profile: BusinessAdCardProfile = {
       businessId: existing?.businessId || `biz_${crypto.randomBytes(5).toString('hex')}`,
       ownerUid,
@@ -6513,6 +7100,8 @@ Rules:
         typeof body.primaryLanguage === 'string' && body.primaryLanguage.trim()
           ? body.primaryLanguage.trim().slice(0, 48)
           : existing?.primaryLanguage || 'English',
+      contactPhoneVerified: Boolean(nextPhoneHash),
+      contactEmailVerified: Boolean(nextEmailHash),
       enableDirectCall: Boolean(body.enableDirectCall ?? existing?.enableDirectCall ?? true),
       enableLiveClass: Boolean(body.enableLiveClass ?? existing?.enableLiveClass ?? false),
       selfieVerified: existing?.selfieVerified ?? false,
@@ -6522,35 +7111,32 @@ Rules:
     };
     businessProfilesByUid.set(ownerUid, profile);
 
-    // Isolate private phone/email strictly server-side; never include in public responses
-    const existingPrivate = privateAdvertiserContactsByUid.get(ownerUid);
-    const phoneRaw = typeof body.privatePhone === 'string' ? body.privatePhone.trim() : '';
-    const emailRaw = typeof body.privateEmail === 'string' ? body.privateEmail.trim() : '';
-    if (phoneRaw || emailRaw) {
+    if (nextPhoneHash || nextEmailHash) {
       privateAdvertiserContactsByUid.set(ownerUid, {
         ownerUid,
-        phoneHash: phoneRaw
-          ? crypto.createHash('sha256').update(phoneRaw).digest('hex')
-          : existingPrivate?.phoneHash || '',
-        emailHash: emailRaw
-          ? crypto.createHash('sha256').update(emailRaw.toLowerCase()).digest('hex')
-          : existingPrivate?.emailHash || '',
+        phoneHash: nextPhoneHash,
+        emailHash: nextEmailHash,
         selfieVerificationHash: existingPrivate?.selfieVerificationHash || '',
         verifiedAt: existingPrivate?.verifiedAt || nowIsoStr,
       });
     }
 
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json({ profile });
   });
 
-  app.get('/api/ads/business-profile/:uid', (req, res) => {
+  app.get('/api/ads/business-profile/:uid', async (req, res) => {
     const uid = String(req.params.uid || '').trim();
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
     const profile = businessProfilesByUid.get(uid) || null;
     res.json({ profile });
   });
 
-  app.post('/api/ads/verify-selfie', (req, res) => {
+  app.post('/api/ads/verify-selfie', async (req, res) => {
     const body = req.body ?? {};
     const ownerUid = typeof body.ownerUid === 'string' ? body.ownerUid.trim().slice(0, 128) : '';
     const selfieDataUrl =
@@ -6560,6 +7146,11 @@ Rules:
 
     if (!ownerUid || !selfieDataUrl) {
       res.status(400).json({ error: 'ownerUid and live selfie image are required.' });
+      return;
+    }
+    const ownerCheck = await enforceUidMatchesBearerIfPresent(req, ownerUid);
+    if (!ownerCheck.ok) {
+      res.status(ownerCheck.status).json({ error: ownerCheck.error });
       return;
     }
 
@@ -6582,10 +7173,23 @@ Rules:
       .digest('hex')
       .slice(0, 32);
 
+    const existingPrivate = privateAdvertiserContactsByUid.get(ownerUid);
+    const phoneDigits = phoneRaw.replace(/\D/g, '');
+    const nextPhoneHash =
+      phoneDigits.length >= 7
+        ? crypto.createHash('sha256').update(phoneRaw).digest('hex')
+        : existingPrivate?.phoneHash || '';
+    const nextEmailHash =
+      /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw)
+        ? crypto.createHash('sha256').update(emailRaw).digest('hex')
+        : existingPrivate?.emailHash || '';
+
     const existing = businessProfilesByUid.get(ownerUid);
     const profile: BusinessAdCardProfile = existing
       ? {
           ...existing,
+          contactPhoneVerified: Boolean(nextPhoneHash || existing.contactPhoneVerified),
+          contactEmailVerified: Boolean(nextEmailHash || existing.contactEmailVerified),
           selfieVerified: true,
           selfieVerifiedAt: verifiedAt,
           selfieVerificationHash,
@@ -6601,6 +7205,8 @@ Rules:
           country: 'Sri Lanka',
           countryCode: 'LK',
           primaryLanguage: 'English',
+          contactPhoneVerified: Boolean(nextPhoneHash),
+          contactEmailVerified: Boolean(nextEmailHash),
           enableDirectCall: true,
           enableLiveClass: false,
           selfieVerified: true,
@@ -6612,13 +7218,13 @@ Rules:
 
     privateAdvertiserContactsByUid.set(ownerUid, {
       ownerUid,
-      phoneHash: phoneRaw ? crypto.createHash('sha256').update(phoneRaw).digest('hex') : '',
-      emailHash: emailRaw ? crypto.createHash('sha256').update(emailRaw).digest('hex') : '',
+      phoneHash: nextPhoneHash,
+      emailHash: nextEmailHash,
       selfieVerificationHash,
       verifiedAt,
     });
 
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json({
       verified: true,
       selfieVerificationHash,
@@ -6639,15 +7245,13 @@ Rules:
     const mediaType = body.mediaType === 'video' ? 'video' : 'image';
     const durationSeconds = Number(body.durationSeconds || 0);
     const targetCountry =
-      typeof body.targetCountry === 'string' ? body.targetCountry.trim().slice(0, 80) : 'Global';
+      typeof body.targetCountry === 'string' ? body.targetCountry.trim().slice(0, 80) : 'All Country';
     const targetCountries = normalizeTargetCountries(
       targetCountry,
       Array.isArray(body.targetCountries) ? body.targetCountries : undefined
     );
     const canonicalCountryForScale = targetCountries.includes('All Country')
       ? 'All Country'
-      : targetCountries.length > 1
-      ? 'Global'
       : targetCountries[0] || targetCountry;
     const enableLiveClass = Boolean(body.enableLiveClass);
 
@@ -6668,7 +7272,13 @@ Rules:
   app.post('/api/ads/publish', async (req, res) => {
     const body = req.body ?? {};
     const sellerUid = typeof body.sellerUid === 'string' ? body.sellerUid.trim().slice(0, 128) : '';
+    const sellerCheck = await enforceUidMatchesBearerIfPresent(req, sellerUid);
+    if (!sellerCheck.ok) {
+      res.status(sellerCheck.status).json({ error: sellerCheck.error });
+      return;
+    }
     const sellerPhone = typeof body.sellerPhone === 'string' ? body.sellerPhone.trim() : '';
+    const sellerEmail = typeof body.sellerEmail === 'string' ? body.sellerEmail.trim().toLowerCase() : '';
     const businessName =
       typeof body.businessName === 'string' ? body.businessName.trim().slice(0, 100) : '';
     const category =
@@ -6680,22 +7290,38 @@ Rules:
     const mediaUrl = typeof body.mediaUrl === 'string' ? body.mediaUrl.trim() : '';
     const mediaMimeType =
       typeof body.mediaMimeType === 'string' ? body.mediaMimeType.trim().slice(0, 64) : 'image/jpeg';
-    const durationSeconds = Number(body.durationSeconds || 0);
+    const durationSeconds = Math.max(0, Math.min(60, Number(body.durationSeconds || 0)));
     const targetCountryRaw =
       typeof body.targetCountry === 'string' && body.targetCountry.trim()
         ? body.targetCountry.trim().slice(0, 80)
-        : 'Global';
+        : 'All Country';
     const targetCountries = normalizeTargetCountries(
       targetCountryRaw,
       Array.isArray(body.targetCountries) ? body.targetCountries : undefined
     );
-    const targetCountry = targetCountries.includes('All Country')
-      ? 'All Country'
-      : targetCountries[0] || targetCountryRaw;
+    const targetDistricts = normalizeTargetDistricts(
+      Array.isArray(body.targetDistricts) ? body.targetDistricts : undefined
+    );
+    const rawScope = typeof body.targetScope === 'string' ? (body.targetScope as AdTargetScope) : undefined;
+    const targetScope = inferAdTargetScope({
+      targetScope: rawScope,
+      targetCountries,
+      targetDistricts,
+    });
+    const targetCountry =
+      targetScope === 'selected_districts' || targetScope === 'sri_lanka'
+        ? 'Sri Lanka'
+        : targetCountries.includes('All Country')
+          ? 'All Country'
+          : targetCountries[0] || targetCountryRaw;
     const targetLanguage =
       typeof body.targetLanguage === 'string' && body.targetLanguage.trim()
         ? body.targetLanguage.trim().slice(0, 48)
         : 'English';
+    const packageSelection =
+      typeof body.packageSelection === 'string'
+        ? (body.packageSelection as AdPackageSelection)
+        : undefined;
     const playBillingPurchaseToken =
       typeof body.playBillingPurchaseToken === 'string' ? body.playBillingPurchaseToken.trim() : '';
 
@@ -6706,12 +7332,69 @@ Rules:
       return;
     }
 
-    const bizProfile = businessProfilesByUid.get(sellerUid);
-    if (!bizProfile?.selfieVerified) {
+    // Check advertiser safety penalties (permanent ban or active 24h sexual-violation lock)
+    const penalty = getAdvertiserPenalty(sellerUid);
+    if (penalty.permanentlyBanned) {
       res.status(403).json({
-        error: 'Live Photo Verification is required before publishing any Sponsored Public Status ad.',
+        error:
+          penalty.banReason ||
+          'This advertiser account is permanently banned from publishing Paid Ad Statuses.',
       });
       return;
+    }
+    if (penalty.lockedUntil && new Date(penalty.lockedUntil).getTime() > Date.now()) {
+      res.status(403).json({
+        error: `Publishing locked for 24 hours due to sexual/explicit policy violation (unlocks ${new Date(penalty.lockedUntil).toLocaleString()}). Repeat offenses result in a permanent full ban.`,
+      });
+      return;
+    }
+
+    // Check false-report account lock
+    const repLock = falseReportLocksByUid.get(sellerUid);
+    if (repLock?.locked) {
+      res.status(403).json({
+        error: `Account locked due to confirmed false reporting. Complete the "${FALSE_REPORT_REOPEN_PROMPT}" acknowledgement to reopen.`,
+      });
+      return;
+    }
+
+    // Pre-upload advertiser verification/contact/email checks
+    const bizProfile = businessProfilesByUid.get(sellerUid);
+    const privContacts = privateAdvertiserContactsByUid.get(sellerUid);
+    const hasPhone =
+      Boolean(privContacts?.phoneHash) || sellerPhone.replace(/\D/g, '').length >= 7;
+    const hasEmail =
+      Boolean(privContacts?.emailHash) || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sellerEmail);
+
+    if (!bizProfile?.selfieVerified) {
+      res.status(403).json({
+        error: 'Pre-upload Live Photo Verification is required before publishing any Paid Ad Status.',
+      });
+      return;
+    }
+    if (!hasPhone || !hasEmail) {
+      res.status(400).json({
+        error:
+          'Pre-upload verification requires a valid advertiser contact phone number and email address.',
+      });
+      return;
+    }
+    if (sellerPhone || sellerEmail) {
+      privateAdvertiserContactsByUid.set(sellerUid, {
+        ownerUid: sellerUid,
+        phoneHash:
+          sellerPhone.replace(/\D/g, '').length >= 7
+            ? crypto.createHash('sha256').update(sellerPhone).digest('hex')
+            : privContacts?.phoneHash || '',
+        emailHash: /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(sellerEmail)
+          ? crypto.createHash('sha256').update(sellerEmail).digest('hex')
+          : privContacts?.emailHash || '',
+        selfieVerificationHash: privContacts?.selfieVerificationHash || bizProfile.selfieVerificationHash || '',
+        verifiedAt: privContacts?.verifiedAt || new Date().toISOString(),
+      });
+      bizProfile.contactPhoneVerified = true;
+      bizProfile.contactEmailVerified = true;
+      businessProfilesByUid.set(sellerUid, bizProfile);
     }
 
     const safetyEval = await evaluateAdWithGeminiOrFallback({
@@ -6720,37 +7403,104 @@ Rules:
       title,
       description,
       mediaType,
-      durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
-      targetCountry: targetCountries.length > 1 ? 'All Country' : targetCountry,
+      durationSeconds,
+      targetCountry,
       enableLiveClass: Boolean(body.enableLiveClass),
     });
 
     if (!safetyEval.safe) {
+      if (safetyEval.sexualViolationDetected) {
+        const updatedPenalty = applySexualActivityPenalty(
+          sellerUid,
+          `Blocked ad "${title}" containing sexual/explicit content.`
+        );
+        const warnNotice: AdViolationWarningNotice = {
+          warningId: `warn_${crypto.randomBytes(5).toString('hex')}`,
+          adId: 'blocked_prepublish',
+          sellerUid,
+          businessName,
+          violationCategory: 'explicit_adult',
+          evidenceSummary:
+            updatedPenalty.banReason ||
+            'Sexual/explicit content blocked immediately before publication.',
+          reporterCount: 0,
+          policyClause: 'PK CHAT Zero-Tolerance Sexual Content Safety Policy',
+          actionTaken: updatedPenalty.permanentlyBanned ? 'permanent_ad_ban' : 'locked_24h',
+          issuedBy: 'PK CHAT Safety Shield',
+          issuedAt: new Date().toISOString(),
+          read: false,
+        };
+        const existingWarns = violationWarningsByUid.get(sellerUid) || [];
+        existingWarns.unshift(warnNotice);
+        violationWarningsByUid.set(sellerUid, existingWarns.slice(0, 50));
+        scheduleAdsRegistryPersist();
+        res.status(403).json({
+          error: updatedPenalty.banReason || safetyEval.blockedReason,
+          penalty: updatedPenalty,
+          evaluation: safetyEval,
+        });
+        return;
+      }
       res.status(400).json({
         error: sanitizePublicText(
-          safetyEval.blockedReason || 'Pre-publish PK safety shield rejected this ad content.'
+          safetyEval.blockedReason || 'Pre-publish safety shield rejected this ad content.'
         ),
         evaluation: safetyEval,
       });
       return;
     }
 
-    const activeUnlimitedOrVip = getUnlimitedPassForSeller(sellerUid, sellerPhone);
-    const hasFreePass = activeUnlimitedOrVip.active;
+    // Server-side Google Play Billing enforcement (NO VIP bypass; applies before & after 1 year)
+    const requiredUnits: 1 | 2 = calculateAdStatusUnits(mediaType, durationSeconds);
+    const activeUnlimited = getUnlimitedPassForSeller(sellerUid);
+    const currentCredits = adCreditsByUid.get(sellerUid) || 0;
 
-    if (!hasFreePass && (!playBillingPurchaseToken || playBillingPurchaseToken.length < 8)) {
-      res.status(402).json({
-        error: `Google Play Billing purchase confirmation (${safetyEval.skuId} - $${safetyEval.priceUsd}) or $100/year Unlimited Ads Pass is required to publish.`,
-        requiredTier: safetyEval,
-      });
-      return;
+    let resolvedPricePaidUsd = 0;
+    let resolvedPlaySku = remoteAdConfig.smallAdSku;
+    let resolvedTokenMask = 'unlimited_2m_pass';
+
+    if (activeUnlimited.active) {
+      resolvedPricePaidUsd = 0;
+      resolvedPlaySku = activeUnlimited.sku;
+      resolvedTokenMask = activeUnlimited.billingTokenMasked || 'unlimited_2m_pass';
+    } else if (packageSelection === 'pack2_10usd') {
+      if (!playBillingPurchaseToken || playBillingPurchaseToken.length < 8) {
+        res.status(402).json({
+          error: `Google Play Billing card checkout (${remoteAdConfig.largeAdSku} - $${remoteAdConfig.largeAdPriceUsd} Two-Ad Status Pack) is required.`,
+          requiredTier: safetyEval,
+        });
+        return;
+      }
+      resolvedPricePaidUsd = remoteAdConfig.largeAdPriceUsd;
+      resolvedPlaySku = remoteAdConfig.largeAdSku;
+      resolvedTokenMask = `gpb_***${playBillingPurchaseToken.slice(-4)}`;
+      const remainingAfter = Math.max(0, 2 - requiredUnits);
+      if (remainingAfter > 0) {
+        adCreditsByUid.set(sellerUid, currentCredits + remainingAfter);
+      }
+    } else if (currentCredits >= requiredUnits && !playBillingPurchaseToken) {
+      adCreditsByUid.set(sellerUid, currentCredits - requiredUnits);
+      resolvedPricePaidUsd = 0;
+      resolvedPlaySku = 'pk_ad_pack2_credit';
+      resolvedTokenMask = 'pack2_credit';
+    } else {
+      if (!playBillingPurchaseToken || playBillingPurchaseToken.length < 8) {
+        const expectedPrice =
+          requiredUnits === 2 ? remoteAdConfig.largeAdPriceUsd : remoteAdConfig.smallAdPriceUsd;
+        const expectedSku =
+          requiredUnits === 2 ? remoteAdConfig.largeAdSku : remoteAdConfig.smallAdSku;
+        res.status(402).json({
+          error: `Google Play Billing card checkout (${expectedSku} - $${expectedPrice}) or $100 (2 Months) Unlimited Pass is required to publish.`,
+          requiredTier: safetyEval,
+        });
+        return;
+      }
+      resolvedPricePaidUsd =
+        requiredUnits === 2 ? remoteAdConfig.largeAdPriceUsd : remoteAdConfig.smallAdPriceUsd;
+      resolvedPlaySku =
+        requiredUnits === 2 ? remoteAdConfig.largeAdSku : remoteAdConfig.smallAdSku;
+      resolvedTokenMask = `gpb_***${playBillingPurchaseToken.slice(-4)}`;
     }
-
-    const resolvedPricePaidUsd = hasFreePass ? 0 : safetyEval.priceUsd;
-    const resolvedPlaySku = hasFreePass ? activeUnlimitedOrVip.sku : safetyEval.skuId;
-    const resolvedTokenMask = hasFreePass
-      ? activeUnlimitedOrVip.billingTokenMasked || 'unlimited_pass'
-      : `gpb_***${playBillingPurchaseToken.slice(-4)}`;
 
     const nowIsoStr = new Date().toISOString();
     const ad: SponsoredPublicAd = {
@@ -6764,15 +7514,23 @@ Rules:
       mediaType,
       mediaUrl: mediaUrl.slice(0, 450_000),
       mediaMimeType,
-      durationSeconds: Number.isFinite(durationSeconds) ? Math.max(0, durationSeconds) : 0,
+      durationSeconds,
+      adUnitsUsed: requiredUnits,
+      targetScope,
       targetCountry,
-      targetCountries,
+      targetCountries:
+        targetScope === 'selected_districts' || targetScope === 'sri_lanka'
+          ? ['Sri Lanka']
+          : targetCountries,
+      targetDistricts:
+        targetScope === 'selected_districts' ? targetDistricts : [],
       targetLanguage,
-      adScale: safetyEval.adScale,
+      adScale: requiredUnits === 2 ? 'large' : 'small',
       pricePaidUsd: resolvedPricePaidUsd,
       playBillingSku: resolvedPlaySku,
       billingTokenMasked: resolvedTokenMask,
       selfieVerified: true,
+      contactVerified: true,
       enableDirectCall: Boolean(body.enableDirectCall ?? bizProfile.enableDirectCall ?? true),
       enableLiveClass: Boolean(body.enableLiveClass ?? bizProfile.enableLiveClass ?? false),
       city: typeof body.city === 'string' ? body.city.trim().slice(0, 80) : bizProfile.city || '',
@@ -6780,76 +7538,317 @@ Rules:
       reportCount: 0,
       underReviewThreshold: UNDER_REVIEW_REPORT_THRESHOLD,
       aiModerationSummary: safetyEval.aiSummary,
+      seenByUids: [sellerUid],
+      likedByUids: [],
+      starredByUids: [],
+      reviews: [],
       createdAt: nowIsoStr,
       updatedAt: nowIsoStr,
     };
 
     sponsoredAdsById.set(ad.adId, ad);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json({
       ad: sanitizePublicAdDto(ad),
       billingVerified: true,
+      adCreditsRemaining: adCreditsByUid.get(sellerUid) || 0,
     });
   });
 
-  app.get('/api/ads/public', (req, res) => {
-    const country = typeof req.query.country === 'string' ? req.query.country.trim() : '';
-    const language = typeof req.query.language === 'string' ? req.query.language.trim() : '';
-    const page = Math.max(1, Number(req.query.page || 1));
-    const pageSize = Math.min(20, Math.max(1, Number(req.query.pageSize || 6)));
-    const excludeSellersRaw =
-      typeof req.query.excludeSellers === 'string' ? req.query.excludeSellers.trim() : '';
-    const excludeSet = new Set(
-      excludeSellersRaw
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean)
+  app.get('/api/ads/public', async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    const pageRaw = Number(req.query.page || 1);
+    const pageSizeRaw = Number(req.query.pageSize || 6);
+    const page = Number.isFinite(pageRaw) ? Math.max(1, Math.floor(pageRaw)) : 1;
+    const pageSize = Number.isFinite(pageSizeRaw)
+      ? Math.min(24, Math.max(1, Math.floor(pageSizeRaw)))
+      : 6;
+    const requestedOwnerUid =
+      typeof req.query.ownerUid === 'string' ? req.query.ownerUid.trim().slice(0, 128) : '';
+    if (requestedOwnerUid) {
+      const ownerCheck = await enforceUidMatchesBearerIfPresent(req, requestedOwnerUid);
+      if (!ownerCheck.ok) {
+        res.status(ownerCheck.status).json({ error: ownerCheck.error });
+        return;
+      }
+    }
+    try {
+      const country = typeof req.query.country === 'string' ? req.query.country.trim() : '';
+      const district = typeof req.query.district === 'string' ? req.query.district.trim() : '';
+      const language = typeof req.query.language === 'string' ? req.query.language.trim() : '';
+      const excludeSellersRaw =
+        typeof req.query.excludeSellers === 'string' ? req.query.excludeSellers.trim() : '';
+      const excludeSet = new Set(
+        excludeSellersRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      );
+
+      const allAds = Array.from(sponsoredAdsById.values())
+        .filter((ad) => {
+          if (!ad || ad.status === 'suspended') return false;
+          if (requestedOwnerUid && ad.sellerUid !== requestedOwnerUid) return false;
+          if (excludeSet.has(ad.sellerUid)) return false;
+          const adTargets = normalizeTargetCountries(ad.targetCountry, ad.targetCountries).map((c) =>
+            String(c || '').trim().toLowerCase()
+          );
+          const adDistricts = normalizeTargetDistricts(ad.targetDistricts).map((d) =>
+            String(d || '').trim().toLowerCase()
+          );
+          const reqCountry = country.toLowerCase();
+          const reqDistrict = district.toLowerCase();
+          const countryOk =
+            !reqCountry ||
+            reqCountry === 'public' ||
+            reqCountry === 'global' ||
+            reqCountry === 'all country' ||
+            ad.targetScope === 'public' ||
+            adTargets.some((t) => t === 'global' || t === 'all country' || t === reqCountry);
+
+          const districtOk =
+            !reqDistrict ||
+            reqDistrict === 'all districts' ||
+            adDistricts.length === 0 ||
+            adDistricts.includes(reqDistrict);
+
+          const adLang = String(ad.targetLanguage || '').trim().toLowerCase();
+          const reqLang = language.toLowerCase();
+          const langOk =
+            !reqLang ||
+            reqLang === 'all languages' ||
+            adLang === 'all languages' ||
+            adLang === reqLang ||
+            adLang === 'english';
+          return countryOk && districtOk && langOk;
+        })
+        .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+      const total = allAds.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const safePage = Math.min(page, totalPages);
+      const start = (safePage - 1) * pageSize;
+      const items = allAds.slice(start, start + pageSize).map(sanitizePublicAdDto);
+
+      res.status(200).json({
+        ads: items,
+        page: safePage,
+        pageSize,
+        total,
+        totalPages,
+        hasMore: safePage < totalPages,
+        config: remoteAdConfig,
+      });
+    } catch {
+      res.status(200).json({
+        ads: [],
+        page,
+        pageSize,
+        total: 0,
+        totalPages: 1,
+        hasMore: false,
+        config: remoteAdConfig,
+      });
+    }
+  });
+
+  app.post('/api/ads/:adId/seen', async (req, res) => {
+    const adId = String(req.params.adId || '').trim();
+    const ad = sponsoredAdsById.get(adId);
+    if (!ad) {
+      res.status(404).json({ error: 'Ad not found.' });
+      return;
+    }
+    const viewerUid =
+      typeof req.body?.viewerUid === 'string' ? req.body.viewerUid.trim().slice(0, 128) : '';
+    if (viewerUid) {
+      const uidCheck = await enforceUidMatchesBearerIfPresent(req, viewerUid);
+      if (!uidCheck.ok) {
+        res.status(uidCheck.status).json({ error: uidCheck.error });
+        return;
+      }
+      const seen = Array.isArray(ad.seenByUids) ? ad.seenByUids : [];
+      if (!seen.includes(viewerUid)) {
+        seen.push(viewerUid);
+        ad.seenByUids = seen.slice(-5000);
+        ad.updatedAt = new Date().toISOString();
+        sponsoredAdsById.set(adId, ad);
+        scheduleAdsRegistryPersist();
+      }
+    }
+    res.json({ ad: sanitizePublicAdDto(ad) });
+  });
+
+  app.post('/api/ads/:adId/engage', async (req, res) => {
+    const adId = String(req.params.adId || '').trim();
+    const ad = sponsoredAdsById.get(adId);
+    if (!ad || ad.status === 'suspended') {
+      res.status(404).json({ error: 'Ad not found or no longer active.' });
+      return;
+    }
+    const uid = typeof req.body?.uid === 'string' ? req.body.uid.trim().slice(0, 128) : '';
+    const type = req.body?.type === 'star' ? 'star' : 'like';
+    if (!uid) {
+      res.status(400).json({ error: 'uid is required.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    const list = type === 'star'
+      ? Array.isArray(ad.starredByUids) ? [...ad.starredByUids] : []
+      : Array.isArray(ad.likedByUids) ? [...ad.likedByUids] : [];
+    const idx = list.indexOf(uid);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.push(uid);
+    }
+    if (type === 'star') {
+      ad.starredByUids = list.slice(-5000);
+    } else {
+      ad.likedByUids = list.slice(-5000);
+    }
+    ad.updatedAt = new Date().toISOString();
+    sponsoredAdsById.set(adId, ad);
+    scheduleAdsRegistryPersist();
+    res.json({ ad: sanitizePublicAdDto(ad) });
+  });
+
+  app.post('/api/ads/:adId/review', async (req, res) => {
+    const adId = String(req.params.adId || '').trim();
+    const ad = sponsoredAdsById.get(adId);
+    if (!ad || ad.status === 'suspended') {
+      res.status(404).json({ error: 'Ad not found or no longer active.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const authorUid =
+      typeof body.authorUid === 'string' ? body.authorUid.trim().slice(0, 128) : '';
+    const authorName = sanitizeReviewOrChatText(
+      typeof body.authorName === 'string' ? body.authorName : 'PK Chat User',
+      80
     );
-
-    const allAds = Array.from(sponsoredAdsById.values())
-      .filter((ad) => {
-        if (ad.status === 'suspended') return false;
-        if (excludeSet.has(ad.sellerUid)) return false;
-        const adTargets = normalizeTargetCountries(ad.targetCountry, ad.targetCountries).map((c) =>
-          c.trim().toLowerCase()
-        );
-        const reqCountry = country.toLowerCase();
-        const countryOk =
-          !reqCountry ||
-          reqCountry === 'global' ||
-          reqCountry === 'all country' ||
-          adTargets.some((t) => t === 'global' || t === 'all country' || t === reqCountry);
-
-        const adLang = ad.targetLanguage.trim().toLowerCase();
-        const reqLang = language.toLowerCase();
-        const langOk =
-          !reqLang ||
-          reqLang === 'all languages' ||
-          adLang === 'all languages' ||
-          adLang === reqLang ||
-          adLang === 'english';
-        return countryOk && langOk;
-      })
-      .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-
-    const total = allAds.length;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const safePage = Math.min(page, totalPages);
-    const start = (safePage - 1) * pageSize;
-    const items = allAds.slice(start, start + pageSize).map(sanitizePublicAdDto);
-
-    res.json({
-      ads: items,
-      page: safePage,
-      pageSize,
-      total,
-      totalPages,
-      hasMore: safePage < totalPages,
-      config: remoteAdConfig,
-    });
+    const comment = sanitizeReviewOrChatText(
+      typeof body.comment === 'string' ? body.comment : '',
+      320
+    );
+    if (!authorUid || comment.length < 2) {
+      res.status(400).json({ error: 'Please write a short review comment before posting.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, authorUid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    const repLock = falseReportLocksByUid.get(authorUid);
+    if (repLock?.locked) {
+      res.status(403).json({
+        error: `Account locked due to confirmed false reporting. Complete "${FALSE_REPORT_REOPEN_PROMPT}" to reopen.`,
+      });
+      return;
+    }
+    const safety = detectExplicitSexualContent(comment);
+    if (!safety.safe) {
+      res.status(400).json({
+        error: 'Explicit or abusive review comments are strictly prohibited.',
+      });
+      return;
+    }
+    const review: AdReviewRecord = {
+      reviewId: `rev_${crypto.randomBytes(5).toString('hex')}`,
+      adId,
+      authorUid,
+      authorName: authorName || 'PK Chat User',
+      comment,
+      createdAt: new Date().toISOString(),
+    };
+    const reviews = Array.isArray(ad.reviews) ? [...ad.reviews, review] : [review];
+    ad.reviews = reviews.slice(-80);
+    ad.updatedAt = new Date().toISOString();
+    sponsoredAdsById.set(adId, ad);
+    scheduleAdsRegistryPersist();
+    res.json({ ad: sanitizePublicAdDto(ad), review });
   });
 
-  app.post('/api/ads/:adId/request', (req, res) => {
+  app.get('/api/ads/:adId/chat', async (req, res) => {
+    const auth = await verifyAuthenticatedFirebaseUser(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
+    }
+    const adId = String(req.params.adId || '').trim();
+    const messages = adInlineChatsByAdId.get(adId) || [];
+    res.json({ messages: messages.slice(-60) });
+  });
+
+  app.post('/api/ads/:adId/chat', async (req, res) => {
+    const adId = String(req.params.adId || '').trim();
+    const ad = sponsoredAdsById.get(adId);
+    if (!ad || ad.status === 'suspended') {
+      res.status(404).json({ error: 'Ad not found or no longer active.' });
+      return;
+    }
+    const body = req.body ?? {};
+    const senderUid =
+      typeof body.senderUid === 'string' ? body.senderUid.trim().slice(0, 128) : '';
+    const senderName = sanitizeReviewOrChatText(
+      typeof body.senderName === 'string' ? body.senderName : 'PK Chat User',
+      80
+    );
+    const text = sanitizeReviewOrChatText(typeof body.text === 'string' ? body.text : '', 320);
+    let locationPin: AdInlineChatMessage['locationPin'] = null;
+    if (
+      body.locationPin &&
+      typeof body.locationPin === 'object' &&
+      typeof body.locationPin.latitude === 'number' &&
+      typeof body.locationPin.longitude === 'number' &&
+      Number.isFinite(body.locationPin.latitude) &&
+      Number.isFinite(body.locationPin.longitude)
+    ) {
+      locationPin = {
+        latitude: Number(body.locationPin.latitude.toFixed(6)),
+        longitude: Number(body.locationPin.longitude.toFixed(6)),
+        label:
+          typeof body.locationPin.label === 'string'
+            ? sanitizeReviewOrChatText(body.locationPin.label, 120)
+            : undefined,
+      };
+    }
+    if (!senderUid || (!text && !locationPin)) {
+      res.status(400).json({ error: 'Message text or delivery location pin is required.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, senderUid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
+    if (text && !detectExplicitSexualContent(text).safe) {
+      res.status(400).json({ error: 'Explicit or sexual messages are strictly prohibited.' });
+      return;
+    }
+    const msg: AdInlineChatMessage = {
+      messageId: `admsg_${crypto.randomBytes(5).toString('hex')}`,
+      adId,
+      senderUid,
+      senderName: senderName || 'PK Chat User',
+      text: text || 'Shared delivery location pin',
+      locationPin,
+      createdAt: new Date().toISOString(),
+    };
+    const existing = adInlineChatsByAdId.get(adId) || [];
+    const next = [...existing, msg].slice(-100);
+    adInlineChatsByAdId.set(adId, next);
+    scheduleAdsRegistryPersist();
+    res.json({ message: msg, messages: next.slice(-60) });
+  });
+
+  app.post('/api/ads/:adId/request', async (req, res) => {
     const adId = String(req.params.adId || '').trim();
     const ad = sponsoredAdsById.get(adId);
     if (!ad || ad.status === 'suspended') {
@@ -6870,6 +7869,11 @@ Rules:
 
     if (!buyerUid) {
       res.status(400).json({ error: 'buyerUid is required for a 1-to-1 private request.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, buyerUid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
       return;
     }
 
@@ -6915,14 +7919,19 @@ Rules:
     };
 
     adFulfillmentRequestsById.set(requestRecord.requestId, requestRecord);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json({ request: requestRecord });
   });
 
-  app.get('/api/ads/requests/mine', (req, res) => {
+  app.get('/api/ads/requests/mine', async (req, res) => {
     const uid = typeof req.query.uid === 'string' ? req.query.uid.trim() : '';
     if (!uid) {
       res.status(400).json({ error: 'uid query parameter is required.' });
+      return;
+    }
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
       return;
     }
     const mine = Array.from(adFulfillmentRequestsById.values())
@@ -6931,7 +7940,7 @@ Rules:
     res.json({ requests: mine });
   });
 
-  app.post('/api/ads/requests/:requestId/received', (req, res) => {
+  app.post('/api/ads/requests/:requestId/received', async (req, res) => {
     const requestId = String(req.params.requestId || '').trim();
     const existing = adFulfillmentRequestsById.get(requestId);
     if (!existing) {
@@ -6946,15 +7955,20 @@ Rules:
       });
       return;
     }
+    const buyerCheck = await enforceUidMatchesBearerIfPresent(req, buyerUid);
+    if (!buyerCheck.ok) {
+      res.status(buyerCheck.status).json({ error: buyerCheck.error });
+      return;
+    }
     existing.status = 'received';
     existing.feeUsd = 0;
     existing.receivedAt = new Date().toISOString();
     adFulfillmentRequestsById.set(requestId, existing);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
     res.json({ request: existing, feeUsd: 0 });
   });
 
-  app.post('/api/ads/:adId/report', (req, res) => {
+  app.post('/api/ads/:adId/report', async (req, res) => {
     const adId = String(req.params.adId || '').trim();
     const ad = sponsoredAdsById.get(adId);
     if (!ad) {
@@ -6962,10 +7976,25 @@ Rules:
       return;
     }
     const body = req.body ?? {};
-    const reporterUid =
-      typeof body.reporterUid === 'string' && body.reporterUid.trim()
-        ? body.reporterUid.trim().slice(0, 128)
-        : `anon_${crypto.randomBytes(4).toString('hex')}`;
+    const explicitReporterUid =
+      typeof body.reporterUid === 'string' ? body.reporterUid.trim().slice(0, 128) : '';
+    if (explicitReporterUid) {
+      const uidCheck = await enforceUidMatchesBearerIfPresent(req, explicitReporterUid);
+      if (!uidCheck.ok) {
+        res.status(uidCheck.status).json({ error: uidCheck.error });
+        return;
+      }
+    }
+    const reporterUid = explicitReporterUid || `anon_${crypto.randomBytes(4).toString('hex')}`;
+
+    const repLock = falseReportLocksByUid.get(reporterUid);
+    if (repLock?.locked) {
+      res.status(403).json({
+        error: `Account locked due to confirmed false reporting. Complete "${FALSE_REPORT_REOPEN_PROMPT}" to reopen.`,
+      });
+      return;
+    }
+
     const validCategories = new Set<AdReportCategory>([
       'spam_misleading',
       'prohibited_scam',
@@ -6994,35 +8023,75 @@ Rules:
     }
 
     ad.reportCount = reports.length;
-    // Anti-False Report Protection:
-    // Even if 20+ coordinated users report a legitimate business, NEVER auto-ban/delete.
-    // Transition cleanly to 'under_review' for human/AI evidence verification.
+
+    // Sexual activity zero-tolerance: instant removal + 24-hour lock (1st offense) / permanent full ban (repeat)
+    if (category === 'explicit_adult') {
+      ad.status = 'suspended';
+      const updatedPenalty = applySexualActivityPenalty(
+        ad.sellerUid,
+        `Sexual/explicit content reported on ad "${ad.title}".`
+      );
+      const warnNotice: AdViolationWarningNotice = {
+        warningId: `warn_${crypto.randomBytes(5).toString('hex')}`,
+        adId: ad.adId,
+        sellerUid: ad.sellerUid,
+        businessName: ad.businessName,
+        violationCategory: 'explicit_adult',
+        evidenceSummary:
+          updatedPenalty.banReason ||
+          'Instant removal for sexual/explicit content policy violation.',
+        reporterCount: reports.length,
+        policyClause: 'PK CHAT Zero-Tolerance Sexual Content Safety Policy',
+        actionTaken: updatedPenalty.permanentlyBanned ? 'permanent_ad_ban' : 'locked_24h',
+        issuedBy: 'PK CHAT Safety Shield',
+        issuedAt: new Date().toISOString(),
+        read: false,
+      };
+      const existingWarnings = violationWarningsByUid.get(ad.sellerUid) || [];
+      existingWarnings.unshift(warnNotice);
+      violationWarningsByUid.set(ad.sellerUid, existingWarnings.slice(0, 50));
+      ad.updatedAt = new Date().toISOString();
+      sponsoredAdsById.set(adId, ad);
+      scheduleAdsRegistryPersist();
+      res.json({
+        reported: true,
+        adStatus: ad.status,
+        reportCount: ad.reportCount,
+        autoBanPrevented: false,
+        instantSexualRemoval: true,
+        message: updatedPenalty.permanentlyBanned
+          ? 'Sexual activity report enforced immediately: Ad removed and repeat offender permanently banned.'
+          : 'Sexual activity report enforced immediately: Ad removed and advertiser locked for 24 hours (repeat offense triggers permanent full ban).',
+      });
+      return;
+    }
+
+    // Quality Audit Protection: non-sexual reports move into 'under_review' for evidence audit
     if (ad.reportCount >= UNDER_REVIEW_REPORT_THRESHOLD && ad.status === 'active') {
       ad.status = 'under_review';
     }
     ad.updatedAt = new Date().toISOString();
     sponsoredAdsById.set(adId, ad);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
 
     res.json({
       reported: true,
       adStatus: ad.status,
       reportCount: ad.reportCount,
       autoBanPrevented: ad.status !== 'suspended',
+      instantSexualRemoval: false,
       message:
         ad.status === 'under_review'
-          ? 'Reports recorded. Listing is marked "Under Review" (protected against false-report auto-bans pending verified evidence).'
-          : 'UGC report recorded for moderation triage.',
+          ? 'Report recorded for Quality Audit. Confirmed fake advertisers receive a permanent ad ban; confirmed false reporters receive an immediate account lock.'
+          : 'Report queued for Quality Audit review.',
     });
   });
 
   app.get('/api/ads/admin/review-queue', async (req, res) => {
-    if (req.headers.authorization || process.env.NODE_ENV === 'production') {
-      const auth = await verifyAdminFirebaseToken(req);
-      if (!auth.ok) {
-        res.status(auth.status).json({ error: auth.error });
-        return;
-      }
+    const auth = await verifyAdminFirebaseToken(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
     }
     const items = Array.from(sponsoredAdsById.values())
       .filter((ad) => ad.status === 'under_review' || ad.reportCount > 0)
@@ -7032,12 +8101,10 @@ Rules:
   });
 
   app.post('/api/ads/:adId/verify-violation', async (req, res) => {
-    if (req.headers.authorization || process.env.NODE_ENV === 'production') {
-      const auth = await verifyAdminFirebaseToken(req);
-      if (!auth.ok) {
-        res.status(auth.status).json({ error: auth.error });
-        return;
-      }
+    const auth = await verifyAdminFirebaseToken(req);
+    if (!auth.ok) {
+      res.status(auth.status).json({ error: auth.error });
+      return;
     }
     const adId = String(req.params.adId || '').trim();
     const ad = sponsoredAdsById.get(adId);
@@ -7047,17 +8114,34 @@ Rules:
     }
 
     const body = req.body ?? {};
-    const confirmedViolation = Boolean(body.confirmedViolation);
+    const auditOutcome =
+      body.auditOutcome === 'confirmed_fake_advertiser' || body.auditOutcome === 'confirmed_false_report'
+        ? body.auditOutcome
+        : body.confirmedViolation
+          ? 'confirmed_fake_advertiser'
+          : 'confirmed_false_report';
     const reports = adReportsByAdId.get(adId) || [];
     const nowIsoStr = new Date().toISOString();
 
     let warningNotice: AdViolationWarningNotice | null = null;
-    if (confirmedViolation) {
+    let permanentAdBanApplied = false;
+    const lockedFalseReporterUids: string[] = [];
+
+    if (auditOutcome === 'confirmed_fake_advertiser') {
       ad.status = 'suspended';
+      permanentAdBanApplied = true;
       const category: AdReportCategory =
         typeof body.violationCategory === 'string'
           ? (body.violationCategory as AdReportCategory)
-          : reports[0]?.category || 'prohibited_scam';
+          : reports[0]?.category || 'fake_business';
+
+      const currentPenalty = getAdvertiserPenalty(ad.sellerUid);
+      advertiserSafetyPenaltiesByUid.set(ad.sellerUid, {
+        ...currentPenalty,
+        permanentlyBanned: true,
+        banReason: `Permanent ad ban following Quality Audit confirmation of fake/fraudulent advertiser ("${ad.businessName}").`,
+        updatedAt: nowIsoStr,
+      });
 
       warningNotice = {
         warningId: `warn_${crypto.randomBytes(5).toString('hex')}`,
@@ -7068,14 +8152,14 @@ Rules:
         evidenceSummary:
           typeof body.evidenceSummary === 'string' && body.evidenceSummary.trim()
             ? body.evidenceSummary.trim().slice(0, 400)
-            : `Verified violation confirmed across ${reports.length} user report(s) for listing "${ad.title}".`,
+            : `Quality Audit confirmed fake/fraudulent listing "${ad.title}". Permanent Ad Ban enforced.`,
         reporterCount: reports.length,
         policyClause:
           typeof body.policyClause === 'string' && body.policyClause.trim()
             ? body.policyClause.trim().slice(0, 160)
-            : 'PK CHAT Sponsored Business Policy §4.2 & Google Play UGC Safety Standards',
-        actionTaken: 'suspended',
-        issuedBy: 'PK CHAT Trust & Safety Verification',
+            : 'PK CHAT Quality Audit Policy — Permanent Ad Ban for Confirmed Fake Advertisers',
+        actionTaken: 'permanent_ad_ban',
+        issuedBy: 'PK CHAT Quality Audit',
         issuedAt: nowIsoStr,
         read: false,
       };
@@ -7083,24 +8167,44 @@ Rules:
       existingWarnings.unshift(warningNotice);
       violationWarningsByUid.set(ad.sellerUid, existingWarnings.slice(0, 50));
     } else {
-      // False reports dismissed cleanly: restore listing without penalty
+      // Confirmed False Report: restore ad cleanly AND immediately lock false reporter accounts
       ad.status = 'active';
       ad.reportCount = 0;
+      for (const rep of reports) {
+        if (rep.reporterUid && !rep.reporterUid.startsWith('anon_')) {
+          falseReportLocksByUid.set(rep.reporterUid, {
+            uid: rep.reporterUid,
+            locked: true,
+            reason: `Confirmed false report against verified advertiser "${ad.businessName}".`,
+            adId: ad.adId,
+            lockedAt: nowIsoStr,
+            acknowledgementRequiredPrompt: FALSE_REPORT_REOPEN_PROMPT,
+          });
+          lockedFalseReporterUids.push(rep.reporterUid);
+        }
+      }
       adReportsByAdId.set(adId, []);
     }
 
     ad.updatedAt = nowIsoStr;
     sponsoredAdsById.set(adId, ad);
-    persistAdsRegistry();
+    scheduleAdsRegistryPersist();
 
     res.json({
       ad: sanitizePublicAdDto(ad),
       warningNotice,
+      permanentAdBanApplied,
+      lockedFalseReporterUids,
     });
   });
 
-  app.get('/api/ads/warnings/:uid', (req, res) => {
+  app.get('/api/ads/warnings/:uid', async (req, res) => {
     const uid = String(req.params.uid || '').trim();
+    const uidCheck = await enforceUidMatchesBearerIfPresent(req, uid);
+    if (!uidCheck.ok) {
+      res.status(uidCheck.status).json({ error: uidCheck.error });
+      return;
+    }
     const warnings = violationWarningsByUid.get(uid) || [];
     res.json({ warnings });
   });
@@ -7216,11 +8320,10 @@ Rules:
       const rawTurnUrl = (
         process.env.TURN_URL ||
         process.env.TURN_URLS ||
-        process.env.VITE_TURN_URL ||
         ''
       ).trim();
-      let turnUsername = (process.env.TURN_USERNAME || process.env.VITE_TURN_USERNAME || '').trim();
-      let turnCredential = (process.env.TURN_CREDENTIAL || process.env.VITE_TURN_CREDENTIAL || '').trim();
+      let turnUsername = (process.env.TURN_USERNAME || '').trim();
+      let turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
       const turnSharedSecret = (process.env.TURN_SECRET || '').trim();
       const ttlSeconds = turnSharedSecret ? 3600 : 300;
       let hasTurnRelay = false;
@@ -7343,6 +8446,7 @@ Rules:
         platform,
         updatedAt: new Date().toISOString(),
       };
+      capMapSize(pushTokensByKey, 4999);
       pushTokensByKey.set(`${rawUid}:${deviceId}`, record);
       schedulePushTokensPersist();
 
@@ -7400,7 +8504,7 @@ Rules:
         scheduleQrPersist();
       }
       if (businessProfilesByUid.delete(uid) || privateAdvertiserContactsByUid.delete(uid)) {
-        persistAdsRegistry();
+        scheduleAdsRegistryPersist();
       }
 
       let profileDataDeleted = false;
@@ -7657,22 +8761,29 @@ Rules:
       return res.download(zipPath, 'pk-chat-pages-dist.zip');
     });
 
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      base: '/',
-      server: {
-        middlewareMode: true,
-        hmr: false,
-        ws: false,
-        watch: null,
-      },
-      appType: 'spa',
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        base: '/',
+        server: {
+          middlewareMode: true,
+          hmr: false,
+          ws: false,
+          watch: null,
+        },
+        appType: 'spa',
+      })
+    );
+    vitePromise.catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err || 'Vite failed to start');
+      recordServerError('vite:init', 500, msg);
+      console.error('Failed to initialize Vite dev middleware:', err);
     });
 
     // In Vite 8 middlewareMode with HMR disabled, /@vite/client is still injected into index.html
     // and attempts a WebSocket connection to port 24678 unless neutralized cleanly.
     app.get('/@vite/client', async (_req, res, next) => {
       try {
+        const vite = await vitePromise;
         const result = await vite.transformRequest('/@vite/client');
         if (!result) {
           return next();
@@ -7709,7 +8820,14 @@ Rules:
       next();
     });
 
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      try {
+        const vite = await vitePromise;
+        vite.middlewares(req, res, next);
+      } catch (err) {
+        next(err);
+      }
+    });
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use('/PK-chat', express.static(distPath));
@@ -7728,9 +8846,123 @@ Rules:
     }
   });
 
-  app.listen(PORT, '0.0.0.0', () => {
+  // Periodic bounded-memory hygiene sweep across all in-memory maps/caches (unref so shutdown never blocks)
+  const memorySweepTimer = setInterval(() => {
+    pruneExpiredMap(rateLimitMap, 5000);
+    pruneExpiredMap(rateBreachMap, 5000);
+    pruneExpiredMap(translationCache, 1500);
+    pruneExpiredMap(uiPackCache, 250);
+    pruneExpiredMap(otpChallenges, 2000);
+    pruneExpiredMap(otpStatusCache, 250);
+    pruneExpiredMap(qrTokensById, 5000);
+    capMapSize(lastOtpHashByPhone, 2000);
+    capMapSize(activeQrTokenIdByUid, 5000);
+    capMapSize(qrStreamClients, 1000);
+    capMapSize(masterCoreAlertVault, 1000);
+    capMapSize(mediaUploadSessions, 500);
+    capMapSize(completedMediaById, 2000);
+    capMapSize(businessProfilesByUid, 3000);
+    capMapSize(privateAdvertiserContactsByUid, 3000);
+    capMapSize(sponsoredAdsById, 3000);
+    capMapSize(adFulfillmentRequestsById, 5000);
+    capMapSize(adReportsByAdId, 3000);
+    capMapSize(violationWarningsByUid, 3000);
+    capMapSize(unlimitedPassesByUid, 3000);
+    capMapSize(pushTokensByKey, 5000);
+  }, 5 * 60_000);
+  if (typeof memorySweepTimer.unref === 'function') {
+    memorySweepTimer.unref();
+  }
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`PK CHAT cloud server listening on http://0.0.0.0:${PORT}`);
+    // Pre-warm official government alert feeds non-blockingly so Preview requests respond fast
+    const warmupTimer = setTimeout(() => {
+      void ingestGlobalDisasterFeedsIntoMasterCore().catch(() => {});
+    }, 1500);
+    warmupTimer.unref?.();
   });
+  // Explicit Node HTTP timeouts aligned with Cloud Run / reverse-proxy idle windows
+  // (headersTimeout must strictly exceed keepAliveTimeout)
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+
+  // Graceful shutdown: flush durable registries, close SSE streams & HTTP sockets cleanly
+  let shuttingDown = false;
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    clearInterval(maintenanceSweepTimer);
+    clearInterval(midnightMaintenanceTimer);
+    clearInterval(memorySweepTimer);
+
+    for (const [clientId, client] of qrStreamClients.entries()) {
+      try {
+        client.res.end();
+      } catch {
+        // ignore already closed socket
+      }
+      qrStreamClients.delete(clientId);
+    }
+
+    try {
+      if (qrPersistTimer) {
+        clearTimeout(qrPersistTimer);
+        qrPersistTimer = null;
+        const now = Date.now();
+        const activeRecords = Array.from(qrTokensById.values()).filter((rec) => rec.expiresAtMs > now);
+        const activeSet = new Set(activeRecords.map((r) => r.tokenId));
+        const activeByUid: Record<string, string> = {};
+        for (const [u, tokenId] of activeQrTokenIdByUid.entries()) {
+          if (activeSet.has(tokenId)) activeByUid[u] = tokenId;
+        }
+        writeDurableJsonAtomic(QR_PERSIST_PATH, { records: activeRecords, activeByUid });
+      }
+      if (disasterVaultPersistTimer) {
+        clearTimeout(disasterVaultPersistTimer);
+        disasterVaultPersistTimer = null;
+        writeDurableJsonAtomic(DISASTER_VAULT_PERSIST_PATH, {
+          strictManualHold: masterCoreStrictManualHold,
+          rejectedUnofficialAlertsCount,
+          alerts: Array.from(masterCoreAlertVault.values()).slice(-250),
+        });
+      }
+      if (mediaRegistryPersistTimer) {
+        clearTimeout(mediaRegistryPersistTimer);
+        mediaRegistryPersistTimer = null;
+        writeDurableJsonAtomic(MEDIA_REGISTRY_PATH, {
+          sessions: Array.from(mediaUploadSessions.values()),
+          completed: Array.from(completedMediaById.values()),
+        });
+      }
+      if (pushTokensPersistTimer) {
+        clearTimeout(pushTokensPersistTimer);
+        pushTokensPersistTimer = null;
+        writeDurableJsonAtomic(PUSH_TOKENS_PERSIST_PATH, {
+          records: Array.from(pushTokensByKey.values()).slice(-2000),
+        });
+      }
+      if (adsRegistryPersistTimer) {
+        clearTimeout(adsRegistryPersistTimer);
+        adsRegistryPersistTimer = null;
+      }
+      persistAdsRegistry();
+    } catch {
+      // Non-fatal flush safeguard during exit
+    }
+
+    httpServer.close(() => {
+      console.log(`PK CHAT cloud server closed gracefully on ${signal}`);
+      process.exit(0);
+    });
+    const forceTimer = setTimeout(() => {
+      process.exit(0);
+    }, 5000);
+    forceTimer.unref?.();
+  };
+
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
 }
 
 process.on('unhandledRejection', (reason) => {

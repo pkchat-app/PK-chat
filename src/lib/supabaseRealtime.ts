@@ -187,7 +187,7 @@ export async function savePhoneProfileToSupabase(
   const row = {
     uid: safeUid,
     phone_number: cleanPhone,
-    full_name: String(profile.fullName || 'PK Chat User').trim().slice(0, 100),
+    full_name: String(profile.fullName || cleanPhone || 'Friend').trim().slice(0, 100),
     country: String(profile.country || 'Sri Lanka').trim().slice(0, 80),
     dial_code: String(profile.dialCode || '+94').trim().slice(0, 12),
     preferred_language: String(profile.preferredLanguage || 'en').trim().slice(0, 16),
@@ -247,7 +247,7 @@ export async function fetchPhoneProfileFromSupabase(
         return {
           uid: safeUid,
           phoneNumber: cleanPhone,
-          fullName: String(data.full_name || 'PK Chat User').slice(0, 100),
+          fullName: String(data.full_name || cleanPhone || 'Friend').slice(0, 100),
           country: String(data.country || 'Sri Lanka').slice(0, 80),
           dialCode: String(data.dial_code || '+94').slice(0, 12),
           preferredLanguage: String(data.preferred_language || 'en').slice(0, 16),
@@ -269,7 +269,7 @@ export async function fetchPhoneProfileFromSupabase(
     return {
       uid: safeUid,
       phoneNumber: cleanPhone,
-      fullName: String(pData.display_name || 'PK Chat User').slice(0, 100),
+      fullName: String(pData.display_name || cleanPhone || 'Friend').slice(0, 100),
       country: String(pData.country || 'Sri Lanka').slice(0, 80),
       dialCode: String(pData.dial_code || '+94').slice(0, 12),
       preferredLanguage: String(pData.preferred_language || 'en').slice(0, 16),
@@ -301,7 +301,7 @@ export async function lookupPhoneProfileInSupabase(
     return {
       phoneHash: sanitizeSupabaseChannelKey(cleanPhone),
       userId: matchedId,
-      fullName: String(match?.display_name || 'PK Chat User').trim().slice(0, 100),
+      fullName: String(match?.display_name || cleanPhone || 'Friend').trim().slice(0, 100),
       country: '',
       preferredLanguage: 'en',
       preferredLanguageName: 'English',
@@ -626,8 +626,8 @@ export async function saveProfileToSupabase(
   const safeUid = sanitizeSupabaseChannelKey(profile.uid);
   if (!safeUid) return { synced: false };
 
-  const cleanName = String(profile.displayName || 'PK Chat User').trim().slice(0, 100);
   const cleanPhone = profile.phoneNumber ? sanitizeLocalPhoneNumber(profile.phoneNumber) : '';
+  const cleanName = String(profile.displayName || cleanPhone || 'Friend').trim().slice(0, 100);
   const safeAvatar = sanitizeSafeAvatarForDb(profile.avatarUrl);
   const nowIso = profile.updatedAtIso || new Date().toISOString();
 
@@ -857,7 +857,7 @@ export async function fetchProfileFromSupabase(params: {
     if (row) {
       const resolvedUid = String(row.id || row.uid || safeUid || '').trim();
       const resolvedName = String(
-        row.display_name || row.full_name || row.username || 'PK Chat User'
+        row.display_name || row.full_name || row.username || 'Friend'
       )
         .trim()
         .slice(0, 100);
@@ -887,7 +887,7 @@ export async function fetchProfileFromSupabase(params: {
           : undefined;
       return {
         uid: resolvedUid,
-        displayName: resolvedName || 'PK Chat User',
+        displayName: resolvedName || resolvedPhone || 'Friend',
         ...(resolvedEmail ? { email: resolvedEmail } : {}),
         ...(resolvedPhone ? { phoneNumber: resolvedPhone } : {}),
         ...(resolvedPhoneCountryCode ? { phoneCountryCode: resolvedPhoneCountryCode } : {}),
@@ -999,7 +999,7 @@ export async function fetchRegisteredPhotoProfilesFromSupabase(): Promise<Regist
     return [
       {
         uid: authUid,
-        displayName: ownProfile?.displayName || 'PK Chat Member',
+        displayName: ownProfile?.displayName || ownProfile?.phoneNumber || 'Friend',
         email: ownProfile?.email,
         phoneNumber: ownProfile?.phoneNumber,
         phoneCountryCode: ownProfile?.phoneCountryCode || ownProfile?.dialCode,
@@ -1026,11 +1026,15 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
   blob: Blob;
   mimeType: string;
   mediaType: 'image' | 'video';
+  signal?: AbortSignal;
 }): Promise<{ publicUrl: string; storagePath: string } | null> {
   const maxBytes =
     params.mediaType === 'image' ? MAX_STATUS_IMAGE_UPLOAD_BYTES : MAX_STATUS_VIDEO_UPLOAD_BYTES;
   if (!params.blob || params.blob.size === 0 || params.blob.size > maxBytes) {
     return null;
+  }
+  if (params.signal?.aborted) {
+    throw new Error('Upload canceled by user.');
   }
 
   const safeUid = sanitizeSupabaseChannelKey(params.uid);
@@ -1067,15 +1071,25 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
   // First folder segment is `<uid>` so `(storage.foldername(name))[1] = auth.uid()::text` matches strictly
   const objectKey = `${safeUid}/status_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
   const client = getSupabaseClient();
+  const bucketTimeoutMs = params.mediaType === 'video' ? 35_000 : 20_000;
 
   for (const bucket of STATUS_MEDIA_BUCKETS) {
+    if (params.signal?.aborted) {
+      throw new Error('Upload canceled by user.');
+    }
     try {
-      const { error } = await client.storage.from(bucket).upload(objectKey, params.blob, {
+      const uploadPromise = client.storage.from(bucket).upload(objectKey, params.blob, {
         contentType: safeMime,
         cacheControl: '86400',
         upsert: false,
       });
-      if (error) continue;
+      const timeoutPromise = new Promise<{ error: Error }>((resolve) => {
+        window.setTimeout(() => resolve({ error: new Error('Storage upload timed out') }), bucketTimeoutMs);
+      });
+      const result = (await Promise.race([uploadPromise, timeoutPromise])) as {
+        error?: { message?: string } | Error | null;
+      };
+      if (result?.error) continue;
       const signedUrl = await createSignedStorageUrl(bucket, objectKey, 60 * 60 * 24);
       if (signedUrl) {
         return {
@@ -1101,6 +1115,7 @@ interface SupabaseStatusRow {
   background_color?: string | null;
   font_style?: string | null;
   media_url?: string | null;
+  thumbnail_url?: string | null;
   media_mime_type?: string | null;
   storage_path?: string | null;
   caption?: string | null;
@@ -1128,6 +1143,11 @@ function mapSupabaseRowToStatusUpdate(row: SupabaseStatusRow): StatusUpdate | nu
     isValidHttpsMediaUrl(rawUrl) || (rawUrl.startsWith('data:image/') && rawUrl.length <= 320000)
       ? rawUrl
       : undefined;
+  const rawThumb = typeof row.thumbnail_url === 'string' ? row.thumbnail_url.trim() : '';
+  const safeThumbnailUrl =
+    isValidHttpsMediaUrl(rawThumb) || (rawThumb.startsWith('data:image/') && rawThumb.length <= 120000)
+      ? rawThumb
+      : undefined;
 
   const createdAt =
     typeof row.created_at === 'string' && row.created_at
@@ -1153,6 +1173,7 @@ function mapSupabaseRowToStatusUpdate(row: SupabaseStatusRow): StatusUpdate | nu
         }
       : {
           mediaUrl: safeMediaUrl,
+          ...(safeThumbnailUrl ? { thumbnailUrl: safeThumbnailUrl } : {}),
           mediaMimeType: row.media_mime_type ? String(row.media_mime_type).slice(0, 80) : undefined,
           storagePath: row.storage_path ? String(row.storage_path).slice(0, 260) : undefined,
           caption: row.caption ? String(row.caption).slice(0, 500) : undefined,
@@ -1205,6 +1226,10 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
       allowSmallImageDataUrl: true,
       maxDataUrlBytes: 120_000,
     }),
+    thumbnail_url: sanitizeServerMediaRef(status.thumbnailUrl, {
+      allowSmallImageDataUrl: true,
+      maxDataUrlBytes: 60_000,
+    }),
     media_mime_type: status.mediaMimeType ? status.mediaMimeType.slice(0, 80) : null,
     storage_path: status.storagePath ? status.storagePath.slice(0, 260) : null,
     caption: status.caption ? status.caption.slice(0, 500) : null,
@@ -1241,7 +1266,15 @@ export async function publishStatusToSupabase(status: StatusUpdate): Promise<boo
     const { error } = await client
       .from('statuses')
       .upsert(row, { onConflict: 'status_id' });
-    if (!error) dbOk = true;
+    if (!error) {
+      dbOk = true;
+    } else if (/thumbnail_url|PGRST204|42703|schema cache/i.test(`${error.code || ''} ${error.message || ''}`)) {
+      const { thumbnail_url: _omitThumb, ...rowWithoutThumb } = row;
+      const { error: retryError } = await client
+        .from('statuses')
+        .upsert(rowWithoutThumb, { onConflict: 'status_id' });
+      if (!retryError) dbOk = true;
+    }
   } catch {
     // Non-fatal
   }
@@ -1319,6 +1352,38 @@ export async function deleteStatusInSupabase(
   }
 }
 
+function parseUnknownEpochMs(val: unknown): number {
+  if (typeof val === 'string') return Date.parse(val);
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (val && typeof val === 'object' && typeof (val as { toMillis?: () => number }).toMillis === 'function') {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  return Number.NaN;
+}
+
+function isAuthorizedStatusForViewer(
+  status: StatusUpdate,
+  viewerUid: string,
+  nowMs = Date.now()
+): boolean {
+  const cleanViewerUid = String(viewerUid || '').trim();
+  if (!cleanViewerUid || cleanViewerUid === 'pkchat_local_user') return false;
+  const expiresMs = parseUnknownEpochMs(status.expiresAt);
+  if (Number.isFinite(expiresMs) && expiresMs <= nowMs) return false;
+  if (status.userId === cleanViewerUid) return true;
+  if (Array.isArray(status.excludedViewerIds) && status.excludedViewerIds.includes(cleanViewerUid)) {
+    return false;
+  }
+  if (status.privacyMode === 'only_share_with') {
+    const allowList =
+      Array.isArray(status.allowedViewerIds) && status.allowedViewerIds.length > 0
+        ? status.allowedViewerIds
+        : status.authorizedViewerIds;
+    return Array.isArray(allowList) && allowList.includes(cleanViewerUid);
+  }
+  return Array.isArray(status.authorizedViewerIds) && status.authorizedViewerIds.includes(cleanViewerUid);
+}
+
 export async function fetchActiveStatusesFromSupabase(
   limitCount = 100,
   beforeCreatedAt?: string
@@ -1328,7 +1393,8 @@ export async function fetchActiveStatusesFromSupabase(
     async () => {
       const client = getSupabaseClient();
       const { data: sessionData } = await client.auth.getSession();
-      if (!sessionData?.session?.user?.id) return [];
+      const sessionUid = sessionData?.session?.user?.id;
+      if (!sessionUid || sessionUid === 'pkchat_local_user') return [];
 
       let q = client
         .from('statuses')
@@ -1341,9 +1407,10 @@ export async function fetchActiveStatusesFromSupabase(
       }
       const { data, error } = await q;
       if (error || !Array.isArray(data)) return [];
+      const nowMs = Date.now();
       return data
         .map((r) => mapSupabaseRowToStatusUpdate(r as SupabaseStatusRow))
-        .filter((s): s is StatusUpdate => s !== null)
+        .filter((s): s is StatusUpdate => s !== null && isAuthorizedStatusForViewer(s, sessionUid, nowMs))
         .reverse();
     },
     []
@@ -1353,14 +1420,41 @@ export async function fetchActiveStatusesFromSupabase(
 export function subscribeStatusesFromSupabase(handlers: {
   onUpsert: (status: StatusUpdate) => void;
   onDelete: (statusId: string) => void;
+  viewerUid?: string;
 }): () => void {
   const client = getSupabaseClient();
+  let activeSessionUid =
+    handlers.viewerUid && handlers.viewerUid !== 'pkchat_local_user'
+      ? handlers.viewerUid.trim()
+      : '';
+  let sessionChecked = Boolean(activeSessionUid);
+
+  const refreshActiveSessionUid = () => {
+    void client.auth
+      .getSession()
+      .then(({ data }) => {
+        const uid = data?.session?.user?.id || '';
+        activeSessionUid = uid && uid !== 'pkchat_local_user' ? uid : '';
+        sessionChecked = true;
+      })
+      .catch(() => {
+        sessionChecked = true;
+      });
+  };
+  refreshActiveSessionUid();
+
+  const shouldAcceptStatus = (mapped: StatusUpdate | null): mapped is StatusUpdate => {
+    if (!mapped || !sessionChecked || !activeSessionUid) return false;
+    return isAuthorizedStatusForViewer(mapped, activeSessionUid);
+  };
+
   const dbChannel = client
     .channel(`${GLOBAL_STATUS_TOPIC}:db_${Math.random().toString(36).slice(2, 7)}`)
     .on(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'statuses' },
       (payload) => {
+        if (!activeSessionUid) return;
         if (payload.eventType === 'DELETE') {
           const oldRec = (payload.old || {}) as SupabaseStatusRow;
           const delId = String(oldRec.status_id || oldRec.id || '').trim();
@@ -1368,7 +1462,7 @@ export function subscribeStatusesFromSupabase(handlers: {
           return;
         }
         const mapped = mapSupabaseRowToStatusUpdate((payload.new || {}) as SupabaseStatusRow);
-        if (mapped) handlers.onUpsert(mapped);
+        if (shouldAcceptStatus(mapped)) handlers.onUpsert(mapped);
       }
     )
     .subscribe();
@@ -1379,13 +1473,14 @@ export function subscribeStatusesFromSupabase(handlers: {
     })
     .on('broadcast', { event: 'new-status' }, (msg) => {
       const mapped = mapSupabaseRowToStatusUpdate((msg.payload || {}) as SupabaseStatusRow);
-      if (mapped) handlers.onUpsert(mapped);
+      if (shouldAcceptStatus(mapped)) handlers.onUpsert(mapped);
     })
     .on('broadcast', { event: 'update-status' }, (msg) => {
       const mapped = mapSupabaseRowToStatusUpdate((msg.payload || {}) as SupabaseStatusRow);
-      if (mapped) handlers.onUpsert(mapped);
+      if (shouldAcceptStatus(mapped)) handlers.onUpsert(mapped);
     })
     .on('broadcast', { event: 'delete-status' }, (msg) => {
+      if (!activeSessionUid) return;
       const rec = (msg.payload || {}) as SupabaseStatusRow;
       const delId = String(rec.status_id || rec.id || '').trim();
       if (delId) handlers.onDelete(delId);
@@ -1423,7 +1518,15 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
   ]);
   const rawType = String(row.message_type || 'text') as ChatMessage['messageType'];
   const messageType = validMessageTypes.has(rawType) ? rawType : 'text';
-  const safeMediaUrl = isValidHttpsMediaUrl(row.media_url) ? row.media_url!.trim() : undefined;
+  const safeMediaUrl =
+    isValidHttpsMediaUrl(row.media_url)
+      ? row.media_url!.trim()
+      : messageType === 'voice'
+        ? sanitizeServerMediaRef(row.media_url, {
+            allowSmallAudioDataUrl: true,
+            maxDataUrlBytes: 260_000,
+          }) || undefined
+        : undefined;
 
   const parsedExpiresAtMs =
     typeof row.expires_at === 'string' && row.expires_at.trim()
@@ -1599,6 +1702,30 @@ function evictLeastRecentlyUsedBroadcastChannel(): void {
   }
 }
 
+export const PKCHAT_REALTIME_RECONNECT_EVENT = 'pkchat-realtime-reconnect';
+let lastRealtimeReconnectHintMs = 0;
+
+function emitRealtimeReconnectHint(reason: string): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+  const now = Date.now();
+  if (now - lastRealtimeReconnectHintMs < 3500) return;
+  lastRealtimeReconnectHintMs = now;
+  // Defer off the Supabase Channel.trigger/onClose call stack to prevent re-entrant channel teardown
+  globalThis.setTimeout(() => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    try {
+      window.dispatchEvent(
+        new CustomEvent(PKCHAT_REALTIME_RECONNECT_EVENT, {
+          detail: { reason, atMs: now },
+        })
+      );
+    } catch {
+      // ignore dispatch failures
+    }
+  }, 0);
+}
+
 function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel | null> {
   // Reuse an already-subscribed listener channel on this exact topic so Supabase Realtime v2
   // never opens a duplicate channel with the same topic and drops incoming messages/replies.
@@ -1634,6 +1761,7 @@ function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel
       });
       record.channel = ch;
       let settled = false;
+      let cleanupScheduled = false;
       const timer = globalThis.setTimeout(() => {
         if (!settled) {
           settled = true;
@@ -1645,16 +1773,27 @@ function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel
           settled = true;
           globalThis.clearTimeout(timer);
           resolve(ch);
-        } else if ((status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') && !settled) {
-          settled = true;
-          globalThis.clearTimeout(timer);
-          activeBroadcastChannels.delete(channelName);
-          try {
-            void client.removeChannel(ch);
-          } catch {
-            // ignore
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          // Always evict dead/closed channels from cache, but NEVER call removeChannel synchronously
+          // inside the subscribe callback (removeChannel emits CLOSED synchronously -> stack overflow).
+          if (activeBroadcastChannels.get(channelName) === record) {
+            activeBroadcastChannels.delete(channelName);
           }
-          resolve(null);
+          if (!cleanupScheduled) {
+            cleanupScheduled = true;
+            globalThis.setTimeout(() => {
+              try {
+                void client.removeChannel(ch);
+              } catch {
+                // ignore
+              }
+            }, 0);
+          }
+          if (!settled) {
+            settled = true;
+            globalThis.clearTimeout(timer);
+            resolve(null);
+          }
         }
       });
     } catch {
@@ -1688,93 +1827,124 @@ export async function publishMessageToSupabase(msg: {
 }): Promise<boolean> {
   const safeChatId = sanitizeSupabaseChannelKey(msg.chatId);
   if (!safeChatId || !msg.messageId || !msg.senderId) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+
+  const isVoiceMsg = msg.messageType === 'voice';
+  const mediaSanitizeOpts = isVoiceMsg
+    ? { allowSmallAudioDataUrl: true, maxDataUrlBytes: 260_000 }
+    : undefined;
 
   const createdAt = new Date().toISOString();
-  const safeMediaUrl = sanitizeServerMediaRef(msg.mediaUrl);
+  const safeMediaUrl = sanitizeServerMediaRef(msg.mediaUrl, mediaSanitizeOpts);
   const expiresAtIso =
     typeof msg.expiresAtMs === 'number' && Number.isFinite(msg.expiresAtMs) && msg.expiresAtMs > Date.now()
       ? new Date(msg.expiresAtMs).toISOString()
       : null;
-  const rowPayload: SupabaseMessageRow = buildLightweightServerPayload({
-    message_id: msg.messageId.slice(0, 128),
-    chat_id: msg.chatId.slice(0, 128),
-    chat_type: msg.chatType === 'group' ? 'group' : 'direct',
-    participant_ids: msg.participantIds.filter(Boolean).slice(0, 100),
-    sender_id: msg.senderId.slice(0, 128),
-    sender_name: msg.senderName.slice(0, 100),
-    sender_language: msg.senderLanguage.slice(0, 16),
-    message_type: msg.messageType || 'text',
-    original_text: msg.originalText.slice(0, 10000),
-    media_url: safeMediaUrl,
-    media_name: msg.mediaName ? msg.mediaName.slice(0, 255) : null,
-    media_mime_type: msg.mediaMimeType ? msg.mediaMimeType.slice(0, 100) : null,
-    reply_to_id: msg.replyToId ? msg.replyToId.slice(0, 128) : null,
-    reply_to_text: msg.replyToText ? msg.replyToText.slice(0, 300) : null,
-    ...(msg.replyToSender ? { reply_to_sender: msg.replyToSender.slice(0, 100) } : {}),
-    ...(msg.occasionKey ? { occasion_key: msg.occasionKey.slice(0, 64) } : {}),
-    delivered_to: [msg.senderId],
-    read_by: [msg.senderId],
-    ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
-    created_at: createdAt,
-  });
+  const rowPayload: SupabaseMessageRow = buildLightweightServerPayload(
+    {
+      message_id: msg.messageId.slice(0, 128),
+      chat_id: msg.chatId.slice(0, 128),
+      chat_type: msg.chatType === 'group' ? 'group' : 'direct',
+      participant_ids: msg.participantIds.filter(Boolean).slice(0, 100),
+      sender_id: msg.senderId.slice(0, 128),
+      sender_name: msg.senderName.slice(0, 100),
+      sender_language: msg.senderLanguage.slice(0, 16),
+      message_type: msg.messageType || 'text',
+      original_text: msg.originalText.slice(0, 10000),
+      media_url: safeMediaUrl,
+      media_name: msg.mediaName ? msg.mediaName.slice(0, 255) : null,
+      media_mime_type: msg.mediaMimeType ? msg.mediaMimeType.slice(0, 100) : null,
+      reply_to_id: msg.replyToId ? msg.replyToId.slice(0, 128) : null,
+      reply_to_text: msg.replyToText ? msg.replyToText.slice(0, 300) : null,
+      ...(msg.replyToSender ? { reply_to_sender: msg.replyToSender.slice(0, 100) } : {}),
+      ...(msg.occasionKey ? { occasion_key: msg.occasionKey.slice(0, 64) } : {}),
+      delivered_to: [msg.senderId],
+      read_by: [msg.senderId],
+      ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
+      created_at: createdAt,
+    },
+    mediaSanitizeOpts
+  );
 
-  let broadcastOk = false;
-  try {
-    const ch = await getOrJoinBroadcastChannel(`pkchat:chat:${safeChatId}`);
-    if (ch) {
-      await ch.send({
+  // Dispatch chat room broadcast, recipient inbox broadcasts, and idempotent DB write in parallel
+  // for sub-150ms instant delivery without waiting on sequential round-trips.
+  const chatBroadcastTask = (async (): Promise<boolean> => {
+    try {
+      const ch = await getOrJoinBroadcastChannel(`pkchat:chat:${safeChatId}`);
+      if (!ch) return false;
+      const res = await ch.send({
         type: 'broadcast',
         event: 'new-message',
         payload: rowPayload,
       });
-      broadcastOk = true;
+      return res === 'ok' || res === undefined;
+    } catch {
+      return false;
     }
-  } catch {
-    // Non-fatal
-  }
+  })();
 
-  // Also notify each recipient's personal inbox channel so notifications & unread counts update across all chats
-  try {
-    const recipients = (rowPayload.participant_ids || [])
-      .filter((pid) => pid && pid !== rowPayload.sender_id)
-      .slice(0, 12);
-    await Promise.allSettled(
-      recipients.map(async (recipientUid) => {
-        const safeRecipient = sanitizeSupabaseChannelKey(recipientUid);
-        if (!safeRecipient) return;
-        const inboxCh = await getOrJoinBroadcastChannel(`pkchat:inbox:${safeRecipient}`);
-        if (!inboxCh) return;
-        await inboxCh.send({
-          type: 'broadcast',
-          event: 'new-message',
-          payload: rowPayload,
-        });
-      })
-    );
-  } catch {
-    // Non-fatal
-  }
-
-  let dbOk = false;
-  try {
-    const client = getSupabaseClient();
-    const { error } = await client.from('messages').insert(rowPayload);
-    if (!error) {
-      dbOk = true;
-    } else if (error.code === '42703' || error.code === 'PGRST204') {
-      // Backwards-compatible fallback if optional columns (reply_to_sender, occasion_key, expires_at) are not yet on remote SQL
-      const fallbackRow = { ...rowPayload };
-      delete fallbackRow.reply_to_sender;
-      delete fallbackRow.occasion_key;
-      if (expiresAtIso) delete fallbackRow.expires_at;
-      const retry = await client.from('messages').insert(fallbackRow);
-      if (!retry.error) dbOk = true;
+  const inboxBroadcastTask = (async (): Promise<boolean> => {
+    try {
+      const recipients = (rowPayload.participant_ids || [])
+        .filter((pid) => pid && pid !== rowPayload.sender_id)
+        .slice(0, 12);
+      if (recipients.length === 0) return false;
+      const results = await Promise.allSettled(
+        recipients.map(async (recipientUid) => {
+          const safeRecipient = sanitizeSupabaseChannelKey(recipientUid);
+          if (!safeRecipient) return false;
+          const inboxCh = await getOrJoinBroadcastChannel(`pkchat:inbox:${safeRecipient}`);
+          if (!inboxCh) return false;
+          const res = await inboxCh.send({
+            type: 'broadcast',
+            event: 'new-message',
+            payload: rowPayload,
+          });
+          return res === 'ok' || res === undefined;
+        })
+      );
+      return results.some((r) => r.status === 'fulfilled' && r.value === true);
+    } catch {
+      return false;
     }
-  } catch {
-    // Non-fatal
-  }
+  })();
 
-  return dbOk || broadcastOk;
+  const dbWriteTask = (async (): Promise<boolean> => {
+    try {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('messages')
+        .upsert(rowPayload, { onConflict: 'message_id', ignoreDuplicates: true });
+      if (!error || error.code === '23505') {
+        return true;
+      }
+      if (error.code === '42703' || error.code === 'PGRST204' || error.code === '42P10') {
+        // Backwards-compatible fallback if optional columns or unique constraint differ on remote SQL
+        const fallbackRow = { ...rowPayload };
+        if (error.code === '42703' || error.code === 'PGRST204') {
+          delete fallbackRow.reply_to_sender;
+          delete fallbackRow.occasion_key;
+          if (expiresAtIso) delete fallbackRow.expires_at;
+        }
+        const retry = await client.from('messages').insert(fallbackRow);
+        return !retry.error || retry.error.code === '23505';
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  })();
+
+  const [chatRes, inboxRes, dbRes] = await Promise.allSettled([
+    chatBroadcastTask,
+    inboxBroadcastTask,
+    dbWriteTask,
+  ]);
+  const chatOk = chatRes.status === 'fulfilled' && chatRes.value;
+  const inboxOk = inboxRes.status === 'fulfilled' && inboxRes.value;
+  const dbOk = dbRes.status === 'fulfilled' && dbRes.value;
+
+  return dbOk || chatOk || inboxOk;
 }
 
 export async function fetchChatMessagesFromSupabase(
@@ -1789,6 +1959,10 @@ export async function fetchChatMessagesFromSupabase(
   return withSupabaseRetry(
     async () => {
       const client = getSupabaseClient();
+      const { data: sessionData } = await client.auth.getSession().catch(() => ({ data: null }));
+      const sessionUid = sessionData?.session?.user?.id || '';
+      if (!sessionUid) return [];
+
       let q = client
         .from('messages')
         .select('*')
@@ -1819,7 +1993,13 @@ export async function fetchChatMessagesFromSupabase(
       if (error || !Array.isArray(data)) return [];
       return data
         .map((row) => mapSupabaseRowToChatMessage(row as SupabaseMessageRow))
-        .filter((m): m is ChatMessage => m !== null)
+        .filter((m): m is ChatMessage => {
+          if (!m) return false;
+          return (
+            m.senderId === sessionUid ||
+            (Array.isArray(m.participantIds) && m.participantIds.includes(sessionUid))
+          );
+        })
         .reverse();
     },
     []
@@ -1838,6 +2018,10 @@ export async function fetchRecentUserMessagesFromSupabase(
   return withSupabaseRetry(
     async () => {
       const client = getSupabaseClient();
+      const { data: sessionData } = await client.auth.getSession().catch(() => ({ data: null }));
+      const sessionUid = sessionData?.session?.user?.id || '';
+      if (!sessionUid || sessionUid !== cleanUid) return [];
+
       let q = client
         .from('messages')
         .select('*')
@@ -1868,7 +2052,13 @@ export async function fetchRecentUserMessagesFromSupabase(
       if (error || !Array.isArray(data)) return [];
       return data
         .map((row) => mapSupabaseRowToChatMessage(row as SupabaseMessageRow))
-        .filter((m): m is ChatMessage => m !== null)
+        .filter((m): m is ChatMessage => {
+          if (!m) return false;
+          return (
+            m.senderId === cleanUid ||
+            (Array.isArray(m.participantIds) && m.participantIds.includes(cleanUid))
+          );
+        })
         .reverse();
     },
     []
@@ -2021,6 +2211,20 @@ export async function markMessageDeliveredInSupabase(params: {
   return dbOk || broadcastOk;
 }
 
+async function getSupabaseBearerHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const { data: sessionData } = await getSupabaseClient().auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  } catch {
+    // Non-fatal
+  }
+  return headers;
+}
+
 /**
  * Deletes a temporary delivered message row from Supabase/server ONLY when delivery ACK is confirmed.
  * Never touches local device storage.
@@ -2052,9 +2256,10 @@ export async function deleteTemporaryDeliveredMessageFromSupabase(params: {
 
   if (!cleaned && typeof fetch !== 'undefined') {
     try {
+      const headers = await getSupabaseBearerHeaders();
       const resp = await fetch('/api/delivery-ack/cleanup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           kind: 'message',
           recordId: cleanMsgId,
@@ -2105,9 +2310,10 @@ export async function deleteTemporaryCompletedCallFromSupabase(params: {
 
   if (!cleaned && typeof fetch !== 'undefined') {
     try {
+      const headers = await getSupabaseBearerHeaders();
       const resp = await fetch('/api/delivery-ack/cleanup', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           kind: 'call',
           recordId: cleanCallId,
@@ -2417,7 +2623,8 @@ export function subscribeChatMessagesFromSupabase(
     readBy: string[];
   }) => void,
   onActivity?: (ev: ChatActivityEvent) => void,
-  onMessageMutation?: (ev: MessageMutationEvent) => void
+  onMessageMutation?: (ev: MessageMutationEvent) => void,
+  viewerUid?: string
 ): () => void {
   const safeChatId = sanitizeSupabaseChannelKey(chatId);
   if (!safeChatId) return () => {};
@@ -2425,10 +2632,47 @@ export function subscribeChatMessagesFromSupabase(
   const safeFilterChatId = String(chatId || '').trim().replace(/[^a-zA-Z0-9_:@.-]/g, '');
   const sharedTopic = `pkchat:chat:${safeChatId}`;
   const client = getSupabaseClient();
+  let activeViewerUid =
+    viewerUid && viewerUid !== 'pkchat_local_user' ? viewerUid.trim() : '';
+
+  void client.auth
+    .getSession()
+    .then(({ data }) => {
+      const sessionUid = data?.session?.user?.id || '';
+      if (sessionUid && sessionUid !== 'pkchat_local_user') {
+        activeViewerUid = sessionUid;
+      } else if (!viewerUid) {
+        activeViewerUid = '';
+      }
+    })
+    .catch(() => {});
+
+  const isAuthorizedParticipant = (
+    senderId: string,
+    participantIds?: string[]
+  ): boolean => {
+    if (!activeViewerUid || activeViewerUid === 'pkchat_local_user') return false;
+    if (senderId === activeViewerUid) return true;
+    return Array.isArray(participantIds) && participantIds.includes(activeViewerUid);
+  };
+
+  const handleIncomingMessage = (mapped: ChatMessage | null) => {
+    if (!mapped || mapped.chatId !== chatId) return;
+    if (!isAuthorizedParticipant(mapped.senderId, mapped.participantIds)) return;
+    onMessage(mapped);
+  };
+
   const handleReceiptPayload = (raw: Record<string, unknown>) => {
-    if (!onReadReceipt) return;
+    if (!onReadReceipt || !activeViewerUid) return;
     const messageId = String(raw.message_id || raw.id || '').trim();
     if (!messageId) return;
+    const participantIds = Array.isArray(raw.participant_ids)
+      ? raw.participant_ids.filter((id): id is string => typeof id === 'string')
+      : [];
+    const senderId = String(raw.sender_id || '').trim();
+    if (participantIds.length > 0 && !isAuthorizedParticipant(senderId, participantIds)) {
+      return;
+    }
     const deliveredTo = Array.isArray(raw.delivered_to)
       ? raw.delivered_to.filter((id): id is string => typeof id === 'string').slice(0, 100)
       : [];
@@ -2438,14 +2682,24 @@ export function subscribeChatMessagesFromSupabase(
     onReadReceipt({ messageId, deliveredTo, readBy });
   };
   const handleActivityPayload = (raw: Record<string, unknown>) => {
-    if (!onActivity) return;
+    if (!onActivity || !activeViewerUid) return;
     const parsed = parseChatActivityPayload(raw);
-    if (parsed && parsed.chatId === chatId) onActivity(parsed);
+    if (parsed && parsed.chatId === chatId && parsed.userId !== activeViewerUid) {
+      onActivity(parsed);
+    }
   };
   const handleMutationPayload = (raw: Record<string, unknown>) => {
-    if (!onMessageMutation) return;
+    if (!onMessageMutation || !activeViewerUid) return;
     const parsed = parseMessageMutationPayload(raw);
-    if (parsed && parsed.chatId === chatId) onMessageMutation(parsed);
+    if (!parsed || parsed.chatId !== chatId) return;
+    if (
+      Array.isArray(parsed.participantIds) &&
+      parsed.participantIds.length > 0 &&
+      !isAuthorizedParticipant(parsed.senderId, parsed.participantIds)
+    ) {
+      return;
+    }
+    onMessageMutation(parsed);
   };
 
   const channel = client
@@ -2462,7 +2716,7 @@ export function subscribeChatMessagesFromSupabase(
       },
       (payload) => {
         const mapped = mapSupabaseRowToChatMessage((payload.new || {}) as SupabaseMessageRow);
-        if (mapped) onMessage(mapped);
+        handleIncomingMessage(mapped);
       }
     )
     .on(
@@ -2474,18 +2728,26 @@ export function subscribeChatMessagesFromSupabase(
         filter: `chat_id=eq.${safeFilterChatId}`,
       },
       (payload) => {
+        if (!activeViewerUid) return;
         const nextRow = (payload.new || {}) as Record<string, unknown>;
         const oldRow = (payload.old || {}) as Record<string, unknown>;
         handleReceiptPayload(nextRow);
         if (onMessageMutation) {
           const messageId = String(nextRow.message_id || nextRow.id || '').trim();
           const senderId = String(nextRow.sender_id || '').trim();
+          const participantIds = Array.isArray(nextRow.participant_ids)
+            ? nextRow.participant_ids.filter((id): id is string => typeof id === 'string')
+            : [];
+          if (participantIds.length > 0 && !isAuthorizedParticipant(senderId, participantIds)) {
+            return;
+          }
           if (messageId && nextRow.deleted === true) {
             onMessageMutation({
               action: 'delete_for_everyone',
               messageId,
               chatId,
               senderId,
+              participantIds,
               deletedAtMs: Date.now(),
             });
           } else if (
@@ -2500,6 +2762,7 @@ export function subscribeChatMessagesFromSupabase(
               messageId,
               chatId,
               senderId,
+              participantIds,
               newText: nextRow.original_text.slice(0, 4000),
               editedAtMs: Date.now(),
             });
@@ -2509,7 +2772,7 @@ export function subscribeChatMessagesFromSupabase(
     )
     .on('broadcast', { event: 'new-message' }, (payload) => {
       const mapped = mapSupabaseRowToChatMessage((payload.payload || {}) as SupabaseMessageRow);
-      if (mapped && mapped.chatId === chatId) onMessage(mapped);
+      handleIncomingMessage(mapped);
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
       const rec = (payload.payload || {}) as Record<string, unknown>;
@@ -2529,8 +2792,21 @@ export function subscribeChatMessagesFromSupabase(
         ...((payload.payload || {}) as Record<string, unknown>),
         action: 'delete_for_everyone',
       });
-    })
-    .subscribe();
+    });
+
+  let disposed = false;
+  const handleChannelStatus = (status: string, tag: string) => {
+    if (disposed) return;
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      if (liveSubscribedBroadcastChannels.get(sharedTopic) === broadcastRoom) {
+        liveSubscribedBroadcastChannels.delete(sharedTopic);
+      }
+      activeBroadcastChannels.delete(sharedTopic);
+      emitRealtimeReconnectHint(tag);
+    }
+  };
+
+  channel.subscribe((status) => handleChannelStatus(status, 'chat-pg'));
 
   const broadcastRoom = client
     .channel(sharedTopic, {
@@ -2538,7 +2814,7 @@ export function subscribeChatMessagesFromSupabase(
     })
     .on('broadcast', { event: 'new-message' }, (payload) => {
       const mapped = mapSupabaseRowToChatMessage((payload.payload || {}) as SupabaseMessageRow);
-      if (mapped && mapped.chatId === chatId) onMessage(mapped);
+      handleIncomingMessage(mapped);
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
       const rec = (payload.payload || {}) as Record<string, unknown>;
@@ -2558,14 +2834,16 @@ export function subscribeChatMessagesFromSupabase(
         ...((payload.payload || {}) as Record<string, unknown>),
         action: 'delete_for_everyone',
       });
-    })
-    .subscribe();
+    });
+
+  broadcastRoom.subscribe((status) => handleChannelStatus(status, 'chat-broadcast'));
 
   liveSubscribedBroadcastChannels.set(sharedTopic, broadcastRoom);
   // Evict any stale publish-only handle for the same topic so incoming listener stays authoritative
   activeBroadcastChannels.delete(sharedTopic);
 
   return () => {
+    disposed = true;
     if (liveSubscribedBroadcastChannels.get(sharedTopic) === broadcastRoom) {
       liveSubscribedBroadcastChannels.delete(sharedTopic);
     }
@@ -2706,8 +2984,21 @@ export function subscribeAllUserMessagesFromSupabase(
           }
         }
       }
-    )
-    .subscribe();
+    );
+
+  let disposed = false;
+  const handleInboxStatus = (status: string, tag: string) => {
+    if (disposed) return;
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      if (liveSubscribedBroadcastChannels.get(inboxTopic) === inboxRoom) {
+        liveSubscribedBroadcastChannels.delete(inboxTopic);
+      }
+      activeBroadcastChannels.delete(inboxTopic);
+      emitRealtimeReconnectHint(tag);
+    }
+  };
+
+  pgChannel.subscribe((status) => handleInboxStatus(status, 'inbox-pg'));
 
   const inboxRoom = client
     .channel(inboxTopic, {
@@ -2738,13 +3029,15 @@ export function subscribeAllUserMessagesFromSupabase(
         ...((payload.payload || {}) as Record<string, unknown>),
         action: 'delete_for_everyone',
       });
-    })
-    .subscribe();
+    });
+
+  inboxRoom.subscribe((status) => handleInboxStatus(status, 'inbox-broadcast'));
 
   liveSubscribedBroadcastChannels.set(inboxTopic, inboxRoom);
   activeBroadcastChannels.delete(inboxTopic);
 
   return () => {
+    disposed = true;
     if (liveSubscribedBroadcastChannels.get(inboxTopic) === inboxRoom) {
       liveSubscribedBroadcastChannels.delete(inboxTopic);
     }
@@ -2906,6 +3199,14 @@ function ensureSharedGlobalPresenceChannel(preferredKey?: string): RealtimeChann
         sharedGlobalPresenceSubscribed = false;
         if (sharedGlobalPresenceChannel === ch) {
           sharedGlobalPresenceChannel = null;
+          if (sharedGlobalPresenceListeners.size > 0 || sharedGlobalPresenceTracked?.showOnline) {
+            const jitterDelayMs = 3000 + Math.floor(Math.random() * 2500);
+            globalThis.setTimeout(() => {
+              if (!sharedGlobalPresenceChannel && (sharedGlobalPresenceListeners.size > 0 || sharedGlobalPresenceTracked?.showOnline)) {
+                ensureSharedGlobalPresenceChannel(sharedGlobalPresenceTracked?.uid || preferredKey);
+              }
+            }, jitterDelayMs);
+          }
         }
       }
     });
@@ -3452,12 +3753,26 @@ export function subscribeUserCallSignalsFromSupabase(
     return cur;
   };
 
+  let disposed = false;
+  const handleCallSignalStatus = (status: string, tag: string) => {
+    if (disposed) return;
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      topicsToDelete.forEach((t) => {
+        activeBroadcastChannels.delete(t);
+        liveSubscribedBroadcastChannels.delete(t);
+      });
+      emitRealtimeReconnectHint(tag);
+    }
+  };
+
   const userChannel = attachBroadcastListeners(
     client.channel(topic, {
       config: { broadcast: { self: false } },
     })
   );
-  userChannel.subscribe();
+  userChannel.subscribe((status) => handleCallSignalStatus(status, 'call-user'));
+  liveSubscribedBroadcastChannels.set(topic, userChannel);
+  activeBroadcastChannels.delete(topic);
   channelsToRemove.push(userChannel);
 
   if (phoneKey) {
@@ -3468,7 +3783,9 @@ export function subscribeUserCallSignalsFromSupabase(
         config: { broadcast: { self: false } },
       })
     );
-    phoneChannel.subscribe();
+    phoneChannel.subscribe((status) => handleCallSignalStatus(status, 'call-phone'));
+    liveSubscribedBroadcastChannels.set(phoneTopic, phoneChannel);
+    activeBroadcastChannels.delete(phoneTopic);
     channelsToRemove.push(phoneChannel);
   }
 
@@ -3528,11 +3845,17 @@ export function subscribeUserCallSignalsFromSupabase(
         );
       }
     )
-    .subscribe();
+    .subscribe((status) => handleCallSignalStatus(status, 'call-db'));
   channelsToRemove.push(dbChannel);
 
   return () => {
-    topicsToDelete.forEach((t) => activeBroadcastChannels.delete(t));
+    disposed = true;
+    topicsToDelete.forEach((t) => {
+      activeBroadcastChannels.delete(t);
+      if (liveSubscribedBroadcastChannels.get(t) && channelsToRemove.includes(liveSubscribedBroadcastChannels.get(t)!)) {
+        liveSubscribedBroadcastChannels.delete(t);
+      }
+    });
     channelsToRemove.forEach((ch) => {
       try {
         void client.removeChannel(ch);
@@ -3683,8 +4006,75 @@ export function subscribeCallPeerSignalsFromSupabase(
         speakerLanguageCode: payload.speakerLanguageCode,
         sentAtIso: payload.sentAtIso,
       });
-    })
-    .subscribe();
+    });
+
+  let disposed = false;
+  let peerReconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  const resyncLatestCallRow = async () => {
+    if (disposed || !safeFilterCallId) return;
+    try {
+      const { data } = await client
+        .from('calls')
+        .select('*')
+        .eq('call_id', safeFilterCallId)
+        .maybeSingle();
+      if (disposed || !data) return;
+      const rec = mapSupabaseRowToCallRecord(data as SupabaseCallRow);
+      if (!rec || rec.callId !== callId) return;
+      if (rec.status === 'declined') {
+        handlers.onDeclined?.();
+        return;
+      }
+      if (rec.status === 'ended' || rec.status === 'missed') {
+        handlers.onEnded?.();
+        return;
+      }
+      if (rec.answerSdp) handlers.onAnswer?.(rec.answerSdp);
+      if (rec.offerSdp) handlers.onOffer?.(rec.offerSdp, rec.callType);
+      if (rec.status === 'active') handlers.onAccepted?.();
+    } catch {
+      // ignore transient resync error
+    }
+  };
+
+  const schedulePeerReconnect = () => {
+    if (disposed || peerReconnectTimer) return;
+    const delayMs = 1400 + Math.floor(Math.random() * 1200);
+    peerReconnectTimer = globalThis.setTimeout(() => {
+      peerReconnectTimer = null;
+      if (disposed) return;
+      try {
+        channel.subscribe();
+        liveSubscribedBroadcastChannels.set(topic, channel);
+      } catch {
+        // ignore resubscribe error
+      }
+      void resyncLatestCallRow();
+    }, delayMs);
+  };
+
+  channel.subscribe((status) => {
+    if (disposed) return;
+    if (status === 'SUBSCRIBED') {
+      liveSubscribedBroadcastChannels.set(topic, channel);
+    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      if (liveSubscribedBroadcastChannels.get(topic) === channel) {
+        liveSubscribedBroadcastChannels.delete(topic);
+      }
+      activeBroadcastChannels.delete(topic);
+      emitRealtimeReconnectHint('call-peer');
+      schedulePeerReconnect();
+    }
+  });
+  liveSubscribedBroadcastChannels.set(topic, channel);
+  activeBroadcastChannels.delete(topic);
+
+  const onOnlinePeerRecover = () => {
+    if (!disposed) schedulePeerReconnect();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', onOnlinePeerRecover);
+  }
 
   const dbChannel = safeFilterCallId
     ? client
@@ -3725,10 +4115,27 @@ export function subscribeCallPeerSignalsFromSupabase(
             }
           }
         )
-        .subscribe()
+        .subscribe((status) => {
+          if (disposed) return;
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            emitRealtimeReconnectHint('call-peer-db');
+            schedulePeerReconnect();
+          }
+        })
     : null;
 
   return () => {
+    disposed = true;
+    if (peerReconnectTimer) {
+      globalThis.clearTimeout(peerReconnectTimer);
+      peerReconnectTimer = null;
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('online', onOnlinePeerRecover);
+    }
+    if (liveSubscribedBroadcastChannels.get(topic) === channel) {
+      liveSubscribedBroadcastChannels.delete(topic);
+    }
     activeBroadcastChannels.delete(topic);
     try {
       void client.removeChannel(channel);
@@ -4018,55 +4425,218 @@ export async function upsertLiveLocationToSupabase(params: {
     )
   ).slice(0, 100);
 
-  try {
-    const client = getSupabaseClient();
-    const { error } = await client.from('live_locations').upsert(
-      {
-        id,
-        user_id: safeUserId,
-        user_name: String(params.userName || 'PK Chat User').trim().slice(0, 100),
-        chat_id: params.chatId ? String(params.chatId).trim().slice(0, 128) : null,
-        shared_with: sharedWith,
-        latitude: Number(params.latitude.toFixed(6)),
-        longitude: Number(params.longitude.toFixed(6)),
-        accuracy_meters:
-          typeof params.accuracyMeters === 'number' && Number.isFinite(params.accuracyMeters)
-            ? Math.max(0, Math.round(params.accuracyMeters))
-            : null,
-        heading:
-          typeof params.heading === 'number' && Number.isFinite(params.heading)
-            ? Math.round(((params.heading % 360) + 360) % 360)
-            : null,
-        label: params.label ? String(params.label).trim().slice(0, 200) : null,
-        is_active: true,
-        expires_at: new Date(expiresAtMs).toISOString(),
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-    return { saved: !error, id, expiresAtMs };
-  } catch {
-    return { saved: false, id, expiresAtMs };
-  }
+  const nowIso = new Date().toISOString();
+  const cleanChatId = params.chatId ? String(params.chatId).trim().slice(0, 128) : null;
+  const rowPayload: RawLiveLocationRow = {
+    id,
+    user_id: safeUserId,
+    user_name: String(params.userName || 'PK Chat User').trim().slice(0, 100),
+    chat_id: cleanChatId,
+    shared_with: sharedWith,
+    latitude: Number(params.latitude.toFixed(6)),
+    longitude: Number(params.longitude.toFixed(6)),
+    accuracy_meters:
+      typeof params.accuracyMeters === 'number' && Number.isFinite(params.accuracyMeters)
+        ? Math.max(0, Math.round(params.accuracyMeters))
+        : null,
+    heading:
+      typeof params.heading === 'number' && Number.isFinite(params.heading)
+        ? Math.round(((params.heading % 360) + 360) % 360)
+        : null,
+    label: params.label ? String(params.label).trim().slice(0, 200) : null,
+    is_active: true,
+    expires_at: new Date(expiresAtMs).toISOString(),
+    updated_at: nowIso,
+  };
+
+  const broadcastTask = (async (): Promise<boolean> => {
+    if (!cleanChatId) return false;
+    const safeChatKey = sanitizeSupabaseChannelKey(cleanChatId);
+    if (!safeChatKey) return false;
+    try {
+      const ch = await getOrJoinBroadcastChannel(`pkchat:liveloc:${safeChatKey}`);
+      if (!ch) return false;
+      const res = await ch.send({
+        type: 'broadcast',
+        event: 'live-location-update',
+        payload: rowPayload,
+      });
+      return res === 'ok' || res === undefined;
+    } catch {
+      return false;
+    }
+  })();
+
+  const dbTask = (async (): Promise<boolean> => {
+    try {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('live_locations')
+        .upsert(rowPayload, { onConflict: 'id' });
+      return !error;
+    } catch {
+      return false;
+    }
+  })();
+
+  const [broadcastRes, dbRes] = await Promise.allSettled([broadcastTask, dbTask]);
+  const saved =
+    (dbRes.status === 'fulfilled' && dbRes.value) ||
+    (broadcastRes.status === 'fulfilled' && broadcastRes.value);
+  return { saved, id, expiresAtMs };
 }
 
-export async function stopLiveLocationInSupabase(id: string): Promise<boolean> {
+export async function stopLiveLocationInSupabase(id: string, chatId?: string): Promise<boolean> {
   const safeId = String(id || '').trim().slice(0, 128);
   if (!safeId) return false;
-  try {
-    const client = getSupabaseClient();
-    const { error } = await client
-      .from('live_locations')
-      .update({
-        is_active: false,
-        expires_at: new Date().toISOString(),
-        updated_at: new Date().toISOString(),
-      })
-      .eq('id', safeId);
-    return !error;
-  } catch {
-    return false;
+  const nowIso = new Date().toISOString();
+
+  const broadcastTask = (async (): Promise<boolean> => {
+    const safeChatKey = chatId ? sanitizeSupabaseChannelKey(chatId) : '';
+    if (!safeChatKey) return false;
+    try {
+      const ch = await getOrJoinBroadcastChannel(`pkchat:liveloc:${safeChatKey}`);
+      if (!ch) return false;
+      const res = await ch.send({
+        type: 'broadcast',
+        event: 'live-location-stopped',
+        payload: { id: safeId, chat_id: chatId, stopped_at: nowIso },
+      });
+      return res === 'ok' || res === undefined;
+    } catch {
+      return false;
+    }
+  })();
+
+  const dbTask = (async (): Promise<boolean> => {
+    try {
+      const client = getSupabaseClient();
+      const { error } = await client
+        .from('live_locations')
+        .update({
+          is_active: false,
+          expires_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', safeId);
+      return !error;
+    } catch {
+      return false;
+    }
+  })();
+
+  const [broadcastRes, dbRes] = await Promise.allSettled([broadcastTask, dbTask]);
+  return (
+    (dbRes.status === 'fulfilled' && dbRes.value) ||
+    (broadcastRes.status === 'fulfilled' && broadcastRes.value)
+  );
+}
+
+export function subscribeLiveLocationsFromSupabase(
+  chatId: string,
+  handlers: {
+    onUpsert: (record: SupabaseLiveLocationRecord) => void;
+    onStop: (id: string) => void;
   }
+): () => void {
+  const cleanChatId = String(chatId || '').trim();
+  const safeChatKey = sanitizeSupabaseChannelKey(cleanChatId);
+  if (!cleanChatId || !safeChatKey) return () => {};
+
+  const client = getSupabaseClient();
+  const topic = `pkchat:liveloc:${safeChatKey}`;
+  const safeFilterChatId = cleanChatId.replace(/[^a-zA-Z0-9_:@.-]/g, '');
+  let disposed = false;
+
+  const handleRowPayload = (raw: RawLiveLocationRow) => {
+    if (!raw || !raw.id) return;
+    if (raw.chat_id && raw.chat_id !== cleanChatId) return;
+    if (raw.is_active === false) {
+      handlers.onStop(String(raw.id));
+      return;
+    }
+    const mapped = mapRawLiveLocationRow(raw);
+    if (mapped) {
+      handlers.onUpsert(mapped);
+    } else {
+      handlers.onStop(String(raw.id));
+    }
+  };
+
+  const broadcastCh = client
+    .channel(topic, {
+      config: { broadcast: { self: false } },
+    })
+    .on('broadcast', { event: 'live-location-update' }, (msg) => {
+      handleRowPayload((msg.payload || {}) as RawLiveLocationRow);
+    })
+    .on('broadcast', { event: 'live-location-stopped' }, (msg) => {
+      const payload = (msg.payload || {}) as { id?: string; chat_id?: string };
+      if (!payload?.id) return;
+      if (payload.chat_id && payload.chat_id !== cleanChatId) return;
+      handlers.onStop(String(payload.id));
+    });
+
+  broadcastCh.subscribe((status) => {
+    if (disposed) return;
+    if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+      if (liveSubscribedBroadcastChannels.get(topic) === broadcastCh) {
+        liveSubscribedBroadcastChannels.delete(topic);
+      }
+      activeBroadcastChannels.delete(topic);
+      emitRealtimeReconnectHint('liveloc-broadcast');
+    }
+  });
+  liveSubscribedBroadcastChannels.set(topic, broadcastCh);
+  activeBroadcastChannels.delete(topic);
+
+  const dbCh = safeFilterChatId
+    ? client
+        .channel(`${topic}:db_${Math.random().toString(36).slice(2, 7)}`)
+        .on(
+          'postgres_changes',
+          {
+            event: '*',
+            schema: 'public',
+            table: 'live_locations',
+            filter: `chat_id=eq.${safeFilterChatId}`,
+          },
+          (change) => {
+            if (change.eventType === 'DELETE') {
+              const oldId = String(((change.old || {}) as { id?: string }).id || '');
+              if (oldId) handlers.onStop(oldId);
+              return;
+            }
+            handleRowPayload((change.new || {}) as RawLiveLocationRow);
+          }
+        )
+        .subscribe((status) => {
+          if (disposed) return;
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            emitRealtimeReconnectHint('liveloc-db');
+          }
+        })
+    : null;
+
+  return () => {
+    disposed = true;
+    if (liveSubscribedBroadcastChannels.get(topic) === broadcastCh) {
+      liveSubscribedBroadcastChannels.delete(topic);
+    }
+    activeBroadcastChannels.delete(topic);
+    try {
+      void client.removeChannel(broadcastCh);
+    } catch {
+      // ignore cleanup errors
+    }
+    if (dbCh) {
+      try {
+        void client.removeChannel(dbCh);
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  };
 }
 
 export async function fetchActiveLiveLocationsFromSupabase(

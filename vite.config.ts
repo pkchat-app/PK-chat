@@ -2,8 +2,11 @@ import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import fs from 'fs';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
+
+const configDir = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig(() => {
   const isCapacitorBuild = process.env.CAPACITOR_BUILD === 'true';
@@ -37,9 +40,92 @@ export default defineConfig(() => {
         },
       }),
       {
+        name: 'pkchat-preview-ads-api-fallback',
+        configureServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (req.method !== 'GET' || (urlPath !== '/api/ads/config' && urlPath !== '/api/ads/public')) {
+              return next();
+            }
+            const fallbackConfig = {
+              billingLibraryVersion: '8.0.0',
+              smallAdPriceUsd: 5,
+              largeAdPriceUsd: 10,
+              unlimitedAdPriceUsd: 100,
+              unlimitedAdDurationDays: 60,
+              unlimitedAdSku: 'pk_ad_unlimited_2m_100usd',
+              annualProPriceUsd: 5,
+              freeTrialDays: 365,
+              smallAdSku: 'pk_ad_single_5usd',
+              largeAdSku: 'pk_ad_pack2_10usd',
+              annualProSku: 'pk_pro_annual_5usd',
+              updatedAt: new Date().toISOString(),
+            };
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            if (urlPath === '/api/ads/config') {
+              res.end(JSON.stringify(fallbackConfig));
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                ads: [],
+                page: 1,
+                pageSize: 10,
+                total: 0,
+                totalPages: 1,
+                hasMore: false,
+                config: fallbackConfig,
+              })
+            );
+          });
+        },
+        configurePreviewServer(server) {
+          server.middlewares.use((req, res, next) => {
+            const urlPath = (req.url || '').split('?')[0];
+            if (req.method !== 'GET' || (urlPath !== '/api/ads/config' && urlPath !== '/api/ads/public')) {
+              return next();
+            }
+            const fallbackConfig = {
+              billingLibraryVersion: '8.0.0',
+              smallAdPriceUsd: 5,
+              largeAdPriceUsd: 10,
+              unlimitedAdPriceUsd: 100,
+              unlimitedAdDurationDays: 60,
+              unlimitedAdSku: 'pk_ad_unlimited_2m_100usd',
+              annualProPriceUsd: 5,
+              freeTrialDays: 365,
+              smallAdSku: 'pk_ad_single_5usd',
+              largeAdSku: 'pk_ad_pack2_10usd',
+              annualProSku: 'pk_pro_annual_5usd',
+              updatedAt: new Date().toISOString(),
+            };
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-store');
+            if (urlPath === '/api/ads/config') {
+              res.end(JSON.stringify(fallbackConfig));
+              return;
+            }
+            res.end(
+              JSON.stringify({
+                ads: [],
+                page: 1,
+                pageSize: 10,
+                total: 0,
+                totalPages: 1,
+                hasMore: false,
+                config: fallbackConfig,
+              })
+            );
+          });
+        },
+      },
+      {
         name: 'pkchat-github-pages-404',
         closeBundle() {
-          const distDir = path.resolve(__dirname, 'dist');
+          const distDir = path.resolve(configDir, 'dist');
           const indexHtmlPath = path.join(distDir, 'index.html');
           const fallback404Path = path.join(distDir, '404.html');
           if (fs.existsSync(indexHtmlPath)) {
@@ -50,7 +136,7 @@ export default defineConfig(() => {
     ],
     resolve: {
       alias: {
-        '@': path.resolve(__dirname, '.'),
+        '@': path.resolve(configDir, '.'),
       },
     },
     server: {

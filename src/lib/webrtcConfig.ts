@@ -5,6 +5,8 @@
 
 import { getRemoteTurnConfig } from './remoteAppConfig';
 import { isStaticHostedWithoutApi, resolveApiUrl } from './api';
+import { SERVICE_ENDPOINT_PATHS } from './serviceEndpoints';
+import { getSupabaseClient } from './supabaseClient';
 
 export interface CallIceCandidateRecord {
   candidateId: string;
@@ -20,17 +22,10 @@ function readTurnEnv(
   if (overrideEnv) return overrideEnv;
   const metaEnv =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
-  const procEnv =
-    typeof process !== 'undefined' && process?.env
-      ? (process.env as Record<string, string | undefined>)
-      : {};
   const remoteTurn = getRemoteTurnConfig();
   return {
-    VITE_TURN_URL: metaEnv.VITE_TURN_URL || procEnv.VITE_TURN_URL || remoteTurn.turnUrl || undefined,
-    VITE_TURN_USERNAME:
-      metaEnv.VITE_TURN_USERNAME || procEnv.VITE_TURN_USERNAME || remoteTurn.turnUsername || undefined,
-    VITE_TURN_CREDENTIAL:
-      metaEnv.VITE_TURN_CREDENTIAL || procEnv.VITE_TURN_CREDENTIAL || remoteTurn.turnCredential || undefined,
+    VITE_TURN_URL: metaEnv.VITE_TURN_URL || remoteTurn.turnUrl || undefined,
+    VITE_TURN_USERNAME: metaEnv.VITE_TURN_USERNAME || remoteTurn.turnUsername || undefined,
   };
 }
 
@@ -74,20 +69,15 @@ export function buildRtcIceServers(
   const env = readTurnEnv(overrideEnv);
   const turnUrl = env.VITE_TURN_URL?.trim();
   const turnUsername = env.VITE_TURN_USERNAME?.trim();
-  const turnCredential = env.VITE_TURN_CREDENTIAL?.trim();
 
-  if (turnUrl) {
+  if (turnUrl && overrideEnv?.VITE_TURN_CREDENTIAL) {
     const urls = expandTurnTransportUrls(turnUrl.split(','));
     if (urls.length > 0) {
       const turnEntry: RTCIceServer = {
         urls: urls.length === 1 ? urls[0] : urls,
       };
-      if (turnUsername) {
-        turnEntry.username = turnUsername;
-      }
-      if (turnCredential) {
-        turnEntry.credential = turnCredential;
-      }
+      if (turnUsername) turnEntry.username = turnUsername;
+      turnEntry.credential = overrideEnv.VITE_TURN_CREDENTIAL;
       iceServers.push(turnEntry);
     }
   }
@@ -119,10 +109,14 @@ export function hasConfiguredTurnRelay(
 let cachedServerIceServers: { servers: RTCIceServer[]; fetchedAtMs: number } | null = null;
 const SERVER_ICE_CACHE_TTL_MS = 5 * 60_000;
 
+export function clearServerIceCache(): void {
+  cachedServerIceServers = null;
+}
+
 /**
  * Fetches server-provisioned WebRTC ICE/TURN configuration from `/api/webrtc/ice-servers`
- * (supporting UDP/TCP/TLS TURN credentials over mobile 4G/5G NAT) with retry backoff
- * and merges with built-in STUN/TURN configuration. Always falls back cleanly without blocking calls.
+ * (ephemeral TURN HMAC credentials generated strictly on the server over UDP/TCP/TLS)
+ * with retry backoff and merges with built-in STUN configuration.
  */
 export async function fetchServerRtcPeerConfiguration(
   overrideEnv?: Record<string, string | undefined>
@@ -140,13 +134,27 @@ export async function fetchServerRtcPeerConfiguration(
     };
   }
 
+  let authHeaders: Record<string, string> = { Accept: 'application/json' };
+  try {
+    const { data: sessionData } = await getSupabaseClient().auth.getSession();
+    const token = sessionData?.session?.access_token;
+    if (token) {
+      authHeaders = {
+        ...authHeaders,
+        Authorization: `Bearer ${token}`,
+      };
+    }
+  } catch {
+    // Non-fatal: ICE config request still works with STUN fallback
+  }
+
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const controller = new AbortController();
       const timer = globalThis.setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(resolveApiUrl('/api/webrtc/ice-servers'), {
+      const res = await fetch(resolveApiUrl(SERVICE_ENDPOINT_PATHS.webrtcIceServers), {
         method: 'GET',
-        headers: { Accept: 'application/json' },
+        headers: authHeaders,
         signal: controller.signal,
       });
       globalThis.clearTimeout(timer);

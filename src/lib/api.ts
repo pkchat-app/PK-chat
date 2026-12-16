@@ -1,13 +1,19 @@
 import {
   AdFulfillmentRequest,
   AdFulfillmentType,
+  AdInlineChatMessage,
+  AdPackageSelection,
   AdReportCategory,
+  AdReviewRecord,
   AdSafetyEvaluationResult,
+  AdTargetScope,
   AdViolationWarningNotice,
+  AdvertiserSafetyPenaltyStatus,
   AdvertiserUnlimitedPassStatus,
   AllowlistedRemediationAction,
   BusinessAdCardProfile,
   DisasterAlert,
+  FalseReportAccountLockStatus,
   GlobalSecurityState,
   GmailApprovalRequest,
   GuardianScanResult,
@@ -22,11 +28,34 @@ import {
 
 import { Capacitor } from '@capacitor/core';
 import { getRemoteApiBaseUrl } from './remoteAppConfig';
+import { getSupabaseClient } from './supabaseClient';
 
 /**
  * Returns configured external API base URL (build-time VITE_API_BASE_URL or remote
  * Firestore `app_config/android` apiBaseUrl) without a trailing slash, enabling Capacitor
  * Android/iOS APKs and GitHub Pages builds to reach a hosted Express backend dynamically.
+ */
+function isNativeOrStaticShell(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (Capacitor.isNativePlatform()) return true;
+  } catch {
+    // Ignore in non-browser/test runtimes
+  }
+  const host = (window.location?.hostname || '').toLowerCase();
+  const protocol = (window.location?.protocol || '').toLowerCase();
+  const port = window.location?.port || '';
+  const isCapacitorLocalhost =
+    protocol === 'capacitor:' ||
+    (protocol === 'https:' && host === 'localhost' && port === '');
+  return host.endsWith('.github.io') || protocol === 'file:' || isCapacitorLocalhost;
+}
+
+/**
+ * Returns configured external API base URL (build-time VITE_API_BASE_URL or, on native/static
+ * shells only, remote `app_config/android` apiBaseUrl) without a trailing slash.
+ * Web preview/full-stack hosts (.run.app, localhost:3000, etc.) stay on same-origin `/api/*`
+ * unless VITE_API_BASE_URL is explicitly configured at build time.
  */
 export function getApiBaseUrl(): string {
   const metaEnv =
@@ -35,6 +64,9 @@ export function getApiBaseUrl(): string {
       : {};
   const raw = (metaEnv.VITE_API_BASE_URL || '').trim();
   if (raw) return raw.replace(/\/+$/, '');
+  if (!isNativeOrStaticShell()) {
+    return '';
+  }
   const remoteBase = getRemoteApiBaseUrl();
   return remoteBase ? remoteBase.replace(/\/+$/, '') : '';
 }
@@ -57,19 +89,7 @@ export function resolveApiUrl(url: string): string {
  */
 export function isStaticHostedWithoutApi(): boolean {
   if (getApiBaseUrl()) return false;
-  if (typeof window === 'undefined') return false;
-  try {
-    if (Capacitor.isNativePlatform()) return true;
-  } catch {
-    // Ignore in non-browser/test runtimes
-  }
-  const host = (window.location?.hostname || '').toLowerCase();
-  const protocol = (window.location?.protocol || '').toLowerCase();
-  const port = window.location?.port || '';
-  const isCapacitorLocalhost =
-    protocol === 'capacitor:' ||
-    (protocol === 'https:' && host === 'localhost' && port === '');
-  return host.endsWith('.github.io') || protocol === 'file:' || isCapacitorLocalhost;
+  return isNativeOrStaticShell();
 }
 
 const DEFAULT_STATIC_AD_CONFIG: RemoteAdPricingConfig = {
@@ -77,13 +97,13 @@ const DEFAULT_STATIC_AD_CONFIG: RemoteAdPricingConfig = {
   smallAdPriceUsd: 5,
   largeAdPriceUsd: 10,
   unlimitedAdPriceUsd: 100,
-  unlimitedAdDurationDays: 365,
-  annualProPriceUsd: 10,
-  freeTrialDays: 90,
-  smallAdSku: 'pkchat_sponsored_small_5usd',
-  largeAdSku: 'pkchat_sponsored_large_10usd',
-  unlimitedAdSku: 'pkchat_unlimited_ads_annual_100usd',
-  annualProSku: 'pkchat_annual_pro_10usd',
+  unlimitedAdDurationDays: 60,
+  annualProPriceUsd: 5,
+  freeTrialDays: 365,
+  smallAdSku: 'pk_ad_single_5usd',
+  largeAdSku: 'pk_ad_pack2_10usd',
+  unlimitedAdSku: 'pk_ad_unlimited_2m_100usd',
+  annualProSku: 'pk_pro_annual_5usd',
   updatedAt: new Date(0).toISOString(),
 };
 
@@ -95,88 +115,182 @@ function sanitizeApiErrorMessage(raw: string, fallback: string): string {
   return clean;
 }
 
+function parseRetryAfterMs(headerValue: string | null): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  // Delta-seconds format (e.g. "3" or "15")
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (Number.isFinite(seconds) && seconds >= 0) {
+      return Math.max(200, Math.min(30_000, Math.round(seconds * 1000)));
+    }
+  }
+  // HTTP-date format (e.g. "Wed, 21 Oct 2026 07:28:00 GMT")
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = parsedDateMs - Date.now();
+    return Math.max(200, Math.min(30_000, deltaMs));
+  }
+  return null;
+}
+
+function computeTransientRetryDelayMs(res: Response, attempt: number): number {
+  const defaultBackoffMs = 300 * Math.pow(2, attempt) + Math.floor(Math.random() * 120);
+  if (res.status === 429) {
+    const retryAfterMs = parseRetryAfterMs(res.headers.get('Retry-After'));
+    if (retryAfterMs !== null) {
+      return retryAfterMs + Math.floor(Math.random() * 150);
+    }
+  }
+  return defaultBackoffMs;
+}
+
+const inFlightGetJson = new Map<string, Promise<unknown>>();
+
+async function getOptionalSupabaseAccessToken(): Promise<string | null> {
+  try {
+    const sessionPromise = getSupabaseClient().auth.getSession();
+    const result = await Promise.race([
+      sessionPromise,
+      new Promise<null>((resolve) => globalThis.setTimeout(() => resolve(null), 1500)),
+    ]);
+    const token = result?.data?.session?.access_token;
+    return typeof token === 'string' && token.trim() ? token.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 async function apiFetchJson<T>(
   url: string,
   init: RequestInit = {},
   timeoutMs = 18000,
-  fallbackError = 'Service temporarily unavailable. Please try again.'
+  fallbackError = 'Service temporarily unavailable. Please try again.',
+  options?: { skipAuth?: boolean }
 ): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('No internet connection. Please check your network and retry.');
   }
 
+  const resolvedUrl = resolveApiUrl(url);
+  const sameOriginFallbackPath =
+    !isNativeOrStaticShell() && !/^https?:\/\//i.test(url) && resolvedUrl !== url
+      ? url.startsWith('/')
+        ? url
+        : `/${url}`
+      : null;
   const method = String(init.method || 'GET').toUpperCase();
-  const maxAttempts = method === 'GET' || method === 'HEAD' ? 3 : 2;
-  let lastError: Error | null = null;
+  const hasCustomHeaders = Boolean(
+    init.headers && Object.keys(init.headers as Record<string, string>).length > 0
+  );
+  const canCoalesce = method === 'GET' && !init.signal && !hasCustomHeaders;
 
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const controller = new AbortController();
-    const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
-
-    try {
-      const res = await fetch(resolveApiUrl(url), {
-        ...init,
-        signal: controller.signal,
-      });
-
-      const rawText = await res.text();
-      let data: Record<string, unknown> = {};
-      if (rawText) {
-        try {
-          data = JSON.parse(rawText) as Record<string, unknown>;
-        } catch {
-          if (!res.ok) {
-            const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
-            if (isTransientStatus && attempt < maxAttempts - 1) {
-              const backoffMs = 300 * Math.pow(2, attempt) + Math.floor(Math.random() * 120);
-              await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-              continue;
-            }
-            throw new Error(fallbackError);
-          }
-          throw new Error('Received an unexpected server response. Please retry.');
-        }
-      }
-
-      if (!res.ok) {
-        const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
-        if (isTransientStatus && attempt < maxAttempts - 1) {
-          const backoffMs = 300 * Math.pow(2, attempt) + Math.floor(Math.random() * 120);
-          await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-          continue;
-        }
-        const serverErr =
-          typeof data.error === 'string' && data.error.trim()
-            ? sanitizeApiErrorMessage(data.error, fallbackError)
-            : fallbackError;
-        throw new Error(serverErr);
-      }
-
-      return data as T;
-    } catch (err) {
-      const isAbort = err instanceof DOMException && err.name === 'AbortError';
-      const isNet = err instanceof TypeError;
-      if ((isAbort || isNet) && attempt < maxAttempts - 1) {
-        const backoffMs = 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 140);
-        await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-        continue;
-      }
-      if (isAbort) {
-        lastError = new Error('Request timed out. Your connection seems slow — please try again.');
-      } else if (isNet) {
-        lastError = new Error('Unable to reach PK Chat server. Check your internet connection and retry.');
-      } else if (err instanceof Error) {
-        lastError = new Error(sanitizeApiErrorMessage(err.message, fallbackError));
-      } else {
-        lastError = new Error(fallbackError);
-      }
-      break;
-    } finally {
-      globalThis.clearTimeout(timeoutId);
+  if (canCoalesce) {
+    const existingFlight = inFlightGetJson.get(resolvedUrl);
+    if (existingFlight) {
+      return existingFlight as Promise<T>;
     }
   }
 
-  throw lastError || new Error(fallbackError);
+  const maxAttempts = method === 'GET' || method === 'HEAD' ? 3 : 2;
+  const execute = async (): Promise<T> => {
+    let lastError: Error | null = null;
+    const requestHeaders = new Headers(init.headers);
+    if (!options?.skipAuth && !requestHeaders.has('Authorization')) {
+      const token = await getOptionalSupabaseAccessToken();
+      if (token) {
+        requestHeaders.set('Authorization', `Bearer ${token}`);
+      }
+    }
+
+    let currentTargetUrl = resolvedUrl;
+
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const controller = new AbortController();
+      const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const res = await fetch(currentTargetUrl, {
+          ...init,
+          headers: requestHeaders,
+          signal: controller.signal,
+        });
+
+        const rawText = await res.text();
+        let data: Record<string, unknown> = {};
+        if (rawText) {
+          try {
+            data = JSON.parse(rawText) as Record<string, unknown>;
+          } catch {
+            if (!res.ok) {
+              const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
+              if (isTransientStatus && attempt < maxAttempts - 1) {
+                const backoffMs = computeTransientRetryDelayMs(res, attempt);
+                await new Promise((r) => globalThis.setTimeout(r, backoffMs));
+                continue;
+              }
+              throw new Error(fallbackError);
+            }
+            throw new Error('Received an unexpected server response. Please retry.');
+          }
+        }
+
+        if (!res.ok) {
+          const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
+          if (isTransientStatus && attempt < maxAttempts - 1) {
+            const backoffMs = computeTransientRetryDelayMs(res, attempt);
+            await new Promise((r) => globalThis.setTimeout(r, backoffMs));
+            continue;
+          }
+          const serverErr =
+            typeof data.error === 'string' && data.error.trim()
+              ? sanitizeApiErrorMessage(data.error, fallbackError)
+              : fallbackError;
+          throw new Error(serverErr);
+        }
+
+        return data as T;
+      } catch (err) {
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const isNet = err instanceof TypeError;
+        if (isNet && sameOriginFallbackPath && currentTargetUrl !== sameOriginFallbackPath) {
+          currentTargetUrl = sameOriginFallbackPath;
+        }
+        if ((isAbort || isNet) && attempt < maxAttempts - 1) {
+          const backoffMs = 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 140);
+          await new Promise((r) => globalThis.setTimeout(r, backoffMs));
+          continue;
+        }
+        if (isAbort) {
+          lastError = new Error('Request timed out. Your connection seems slow — please try again.');
+        } else if (isNet) {
+          lastError = new Error('Unable to reach PK Chat server. Check your internet connection and retry.');
+        } else if (err instanceof Error) {
+          lastError = new Error(sanitizeApiErrorMessage(err.message, fallbackError));
+        } else {
+          lastError = new Error(fallbackError);
+        }
+        break;
+      } finally {
+        globalThis.clearTimeout(timeoutId);
+      }
+    }
+
+    throw lastError || new Error(fallbackError);
+  };
+
+  if (!canCoalesce) {
+    return execute();
+  }
+
+  const flight = execute().finally(() => {
+    if (inFlightGetJson.get(resolvedUrl) === flight) {
+      inFlightGetJson.delete(resolvedUrl);
+    }
+  });
+  inFlightGetJson.set(resolvedUrl, flight);
+  return flight;
 }
 
 export interface TranslationResult {
@@ -310,6 +424,67 @@ export async function synthesizeTranslatedSpeech(params: {
   );
 }
 
+export interface CountryWeatherBriefingPayload {
+  country: string;
+  countryCode: string;
+  locationLabel: string;
+  temperatureC: number;
+  windKmh: number;
+  precipitationMm: number;
+  rainProbabilityPct: number;
+  weatherCode: number;
+  conditionLabel: string;
+  icon: string;
+  isSevere: boolean;
+  advisoryLevel: 'normal' | 'watch' | 'warning';
+  advisoryText: string;
+  officialPortalUrl: string;
+  officialAgencyName: string;
+  fetchedAt: string;
+}
+
+export async function fetchDetectedNetworkCountry(): Promise<{
+  ok: boolean;
+  countryCode?: string;
+  countryName?: string;
+  source?: string;
+} | null> {
+  if (isStaticHostedWithoutApi()) return null;
+  try {
+    return await apiFetchJson<{
+      ok: boolean;
+      countryCode?: string;
+      countryName?: string;
+      source?: string;
+    }>('/api/geo/country', {}, 6000, 'Unable to detect network country', { skipAuth: true });
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchWeatherForecast(params?: {
+  lat?: number;
+  lng?: number;
+  country?: string;
+}): Promise<{
+  temperatureC: number;
+  rainPct: number;
+  weatherCode: number;
+  icon: string;
+  conditionLabel: string;
+  locationLabel: string;
+  fetchedAt: string;
+}> {
+  const qs = new URLSearchParams();
+  if (typeof params?.lat === 'number' && typeof params?.lng === 'number') {
+    qs.set('lat', String(params.lat));
+    qs.set('lng', String(params.lng));
+  }
+  if (params?.country) qs.set('country', params.country);
+  const path = qs.toString() ? `/api/weather?${qs.toString()}` : '/api/weather';
+  return apiFetchJson(path, {}, 8000, 'Unable to fetch live weather forecast', { skipAuth: true });
+}
+
 export async function fetchOfficialDisasters(params?: {
   lat?: number;
   lng?: number;
@@ -325,6 +500,10 @@ export async function fetchOfficialDisasters(params?: {
   fetchedAt: string;
   verifiedGovOnly?: boolean;
   locationFiltered?: boolean;
+  resolvedCountry?: string;
+  resolvedCountryCode?: string;
+  countryDetectionSource?: string;
+  countryBriefing?: CountryWeatherBriefingPayload | null;
 }> {
   const qs = new URLSearchParams();
   if (typeof params?.lat === 'number' && typeof params?.lng === 'number') {
@@ -337,7 +516,7 @@ export async function fetchOfficialDisasters(params?: {
   if (params?.refresh) qs.set('refresh', '1');
   if (params?.global) qs.set('global', '1');
   const path = qs.toString() ? `/api/disasters/official?${qs.toString()}` : '/api/disasters/official';
-  return apiFetchJson(path, {}, 14000, 'Failed to fetch official disaster feeds');
+  return apiFetchJson(path, {}, 22000, 'Failed to fetch official disaster feeds', { skipAuth: true });
 }
 
 export async function fetchWorldLanguagesCatalog(params?: {
@@ -358,7 +537,9 @@ export async function fetchWorldLanguagesCatalog(params?: {
     qs.set('includeUnsupported', String(params.includeUnsupported));
   }
   const suffix = qs.toString() ? `?${qs.toString()}` : '';
-  return apiFetchJson(`/api/languages${suffix}`, {}, 10000, 'Unable to load dynamic language catalog');
+  return apiFetchJson(`/api/languages${suffix}`, {}, 10000, 'Unable to load dynamic language catalog', {
+    skipAuth: true,
+  });
 }
 
 export async function refreshWorldLanguagesCatalog(): Promise<{
@@ -398,13 +579,14 @@ export async function fetchCloudHealth(): Promise<{
   timestamp: string;
   recentErrors: Array<{ id: string; endpoint: string; status: number; message: string; timestamp: string }>;
 }> {
-  return apiFetchJson('/api/health', {}, 10000, 'Health check failed');
+  return apiFetchJson('/api/health', {}, 10000, 'Health check failed', { skipAuth: true });
 }
 
 export async function validateSubscriptionAction(params: {
   action: 'start_trial' | 'subscribe_monthly' | 'subscribe_annual' | 'cancel' | 'verify_vip_founder';
   provider: string;
   phoneNumber?: string;
+  playBillingPurchaseToken?: string;
 }) {
   return apiFetchJson<{
     valid: boolean;
@@ -1097,8 +1279,10 @@ export async function fetchAdvertiserUnlimitedPassStatus(
     return {
       active: false,
       vipFree: false,
-      sku: 'pkchat_unlimited_ads_annual_100usd',
+      sku: 'pk_ad_unlimited_2m_100usd',
       pricePaidUsd: 0,
+      durationDays: 60,
+      adCreditsRemaining: 0,
     };
   }
   const qs = phone ? `?phone=${encodeURIComponent(phone)}` : '';
@@ -1106,14 +1290,14 @@ export async function fetchAdvertiserUnlimitedPassStatus(
     `/api/ads/unlimited/status/${encodeURIComponent(uid)}${qs}`,
     {},
     10000,
-    'Unable to check Unlimited Ads & Videos pass status'
+    'Unable to check Unlimited Ad Status pass'
   );
 }
 
 export async function activateAdvertiserUnlimitedPass(params: {
   uid: string;
   sellerPhone?: string;
-  playBillingPurchaseToken?: string;
+  playBillingPurchaseToken: string;
 }): Promise<AdvertiserUnlimitedPassStatus> {
   return apiFetchJson(
     '/api/ads/unlimited/activate',
@@ -1123,7 +1307,7 @@ export async function activateAdvertiserUnlimitedPass(params: {
       body: JSON.stringify(params),
     },
     12000,
-    'Unable to activate $100/year Unlimited Ads & Videos pass'
+    'Unable to activate $100 (2 Months) Unlimited Ad Status pass'
   );
 }
 
@@ -1146,13 +1330,14 @@ export async function evaluateAdSafetyAndTier(params: {
       body: JSON.stringify(params),
     },
     18000,
-    'Pre-publish AI ad safety evaluation failed'
+    'Pre-publish ad safety evaluation failed'
   );
 }
 
 export async function publishSponsoredAd(params: {
   sellerUid: string;
   sellerPhone?: string;
+  sellerEmail?: string;
   businessName: string;
   category: string;
   title: string;
@@ -1161,16 +1346,23 @@ export async function publishSponsoredAd(params: {
   mediaUrl: string;
   mediaMimeType: string;
   durationSeconds?: number;
+  targetScope?: AdTargetScope;
   targetCountry: string;
   targetCountries?: string[];
+  targetDistricts?: string[];
   targetLanguage: string;
   enableDirectCall: boolean;
   enableLiveClass: boolean;
   city?: string;
+  packageSelection?: AdPackageSelection;
   playBillingPurchaseToken?: string;
   playBillingSku: string;
   amountUsd: number;
-}): Promise<{ ad: SponsoredPublicAd; billingVerified: boolean }> {
+}): Promise<{
+  ad: SponsoredPublicAd;
+  billingVerified: boolean;
+  adCreditsRemaining?: number;
+}> {
   return apiFetchJson(
     '/api/ads/publish',
     {
@@ -1179,12 +1371,13 @@ export async function publishSponsoredAd(params: {
       body: JSON.stringify(params),
     },
     20000,
-    'Unable to publish Sponsored Public Status ad'
+    'Unable to publish Paid Ad Status'
   );
 }
 
 export async function fetchPublicSponsoredAds(params?: {
   country?: string;
+  district?: string;
   language?: string;
   page?: number;
   pageSize?: number;
@@ -1213,6 +1406,7 @@ export async function fetchPublicSponsoredAds(params?: {
   }
   const qs = new URLSearchParams();
   if (params?.country) qs.set('country', params.country);
+  if (params?.district) qs.set('district', params.district);
   if (params?.language) qs.set('language', params.language);
   if (params?.page) qs.set('page', String(params.page));
   if (params?.pageSize) qs.set('pageSize', String(params.pageSize));
@@ -1229,6 +1423,140 @@ export async function fetchPublicSponsoredAds(params?: {
     {},
     12000,
     'Unable to fetch Sponsored Public Status feed'
+  );
+}
+
+export async function markSponsoredAdSeen(params: {
+  adId: string;
+  viewerUid: string;
+}): Promise<{ ad: SponsoredPublicAd }> {
+  return apiFetchJson(
+    `/api/ads/${encodeURIComponent(params.adId)}/seen`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ viewerUid: params.viewerUid }),
+    },
+    8000,
+    'Unable to record ad status view'
+  );
+}
+
+export async function toggleSponsoredAdEngagement(params: {
+  adId: string;
+  uid: string;
+  type: 'like' | 'star';
+}): Promise<{ ad: SponsoredPublicAd }> {
+  return apiFetchJson(
+    `/api/ads/${encodeURIComponent(params.adId)}/engage`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ uid: params.uid, type: params.type }),
+    },
+    10000,
+    'Unable to update like/star engagement'
+  );
+}
+
+export async function postSponsoredAdReview(params: {
+  adId: string;
+  authorUid: string;
+  authorName: string;
+  comment: string;
+}): Promise<{ ad: SponsoredPublicAd; review: AdReviewRecord }> {
+  return apiFetchJson(
+    `/api/ads/${encodeURIComponent(params.adId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    10000,
+    'Unable to post review'
+  );
+}
+
+export async function fetchSponsoredAdInlineChat(params: {
+  adId: string;
+  uid?: string;
+}): Promise<{ messages: AdInlineChatMessage[] }> {
+  if (isStaticHostedWithoutApi()) {
+    return { messages: [] };
+  }
+  const qs = params.uid ? `?uid=${encodeURIComponent(params.uid)}` : '';
+  return apiFetchJson(
+    `/api/ads/${encodeURIComponent(params.adId)}/chat${qs}`,
+    {},
+    10000,
+    'Unable to load inline chat'
+  );
+}
+
+export async function sendSponsoredAdInlineChat(params: {
+  adId: string;
+  senderUid: string;
+  senderName: string;
+  text: string;
+  locationPin?: { latitude: number; longitude: number; label?: string } | null;
+}): Promise<{ message: AdInlineChatMessage; messages: AdInlineChatMessage[] }> {
+  return apiFetchJson(
+    `/api/ads/${encodeURIComponent(params.adId)}/chat`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    10000,
+    'Unable to send inline chat message'
+  );
+}
+
+export async function fetchAdvertiserSafetyStatus(
+  uid: string
+): Promise<AdvertiserSafetyPenaltyStatus> {
+  if (isStaticHostedWithoutApi()) {
+    return { uid, sexualStrikeCount: 0, lockedUntil: null, permanentlyBanned: false };
+  }
+  return apiFetchJson(
+    `/api/ads/safety-status/${encodeURIComponent(uid)}`,
+    {},
+    8000,
+    'Unable to check advertiser safety status'
+  );
+}
+
+export async function fetchFalseReportAccountLock(
+  uid: string
+): Promise<FalseReportAccountLockStatus> {
+  if (isStaticHostedWithoutApi()) {
+    return {
+      uid,
+      locked: false,
+      acknowledgementRequiredPrompt: 'ஏன் இந்தப் பிழையைச் செய்தேன் / Why I made this mistake',
+    };
+  }
+  return apiFetchJson(
+    `/api/ads/account-lock/${encodeURIComponent(uid)}`,
+    {},
+    8000,
+    'Unable to check account lock status'
+  );
+}
+
+export async function reopenFalseReportAccountLock(params: {
+  uid: string;
+  acknowledgementText: string;
+}): Promise<FalseReportAccountLockStatus> {
+  return apiFetchJson(
+    '/api/ads/account-lock/reopen',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+    10000,
+    'Unable to reopen account lock'
   );
 }
 
@@ -1293,6 +1621,7 @@ export async function reportSponsoredAd(params: {
   adStatus: 'active' | 'under_review' | 'suspended';
   reportCount: number;
   autoBanPrevented: boolean;
+  instantSexualRemoval?: boolean;
   message: string;
 }> {
   return apiFetchJson(
@@ -1303,7 +1632,7 @@ export async function reportSponsoredAd(params: {
       body: JSON.stringify(params),
     },
     10000,
-    'Unable to submit UGC report'
+    'Unable to submit report'
   );
 }
 
@@ -1323,6 +1652,7 @@ export async function fetchAdsReviewQueueAdmin(idToken: string): Promise<{
 export async function verifyAdViolationAdmin(params: {
   adId: string;
   confirmedViolation: boolean;
+  auditOutcome?: 'confirmed_fake_advertiser' | 'confirmed_false_report';
   violationCategory?: AdReportCategory;
   evidenceSummary?: string;
   policyClause?: string;
@@ -1330,6 +1660,8 @@ export async function verifyAdViolationAdmin(params: {
 }): Promise<{
   ad: SponsoredPublicAd;
   warningNotice?: AdViolationWarningNotice | null;
+  permanentAdBanApplied?: boolean;
+  lockedFalseReporterUids?: string[];
 }> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (params.idToken) headers.Authorization = `Bearer ${params.idToken}`;
@@ -1341,7 +1673,7 @@ export async function verifyAdViolationAdmin(params: {
       body: JSON.stringify(params),
     },
     12000,
-    'Unable to verify ad violation status'
+    'Unable to complete quality audit decision'
   );
 }
 

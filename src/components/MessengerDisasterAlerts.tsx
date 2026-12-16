@@ -1,8 +1,9 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, PhoneCall } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { AlertTriangle, ExternalLink, Loader2, MapPin, PhoneCall, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { usePkChat } from '../context/PkChatContext';
 import { translateText } from '../lib/api';
 import { isAuthenticOfficialBulletin, isSafeOfficialGovHref } from '../lib/securityShield';
+import { TEMP_TEST_CHAT_ENABLED } from '../lib/tempTestChat';
 import { AlertLanguageDropdown } from './AlertLanguageDropdown';
 import { PkGlobalAlertOfficialAvatar } from './OfficialChannelAvatars';
 import {
@@ -55,12 +56,21 @@ export {
 };
 
 export interface MessengerDisasterAlertsProps {
-  userLocation?: PKFamilyCareLocation | null;
+  userLocation?: (PKFamilyCareLocation & {
+    countryCode?: string;
+    latitude?: number;
+    longitude?: number;
+  }) | null;
   alertsOverride?: MessengerDisasterAlertItem[];
+  allowTestDrillAlerts?: boolean;
   maxVisible?: number;
   variant?: 'chat_message' | 'card';
   showAllGlobal?: boolean;
   showEmptyState?: boolean;
+  isLoading?: boolean;
+  errorMessage?: string | null;
+  onRetry?: () => void;
+  emptyCountryLabel?: string;
   hazardFilter?: string;
   selectedLanguage?: DisasterAlertLanguageCode;
   onLanguageChange?: (lang: DisasterAlertLanguageCode) => void;
@@ -77,32 +87,54 @@ const TRANSLATING_LABEL: Record<'ta' | 'en' | 'si', string> = {
 export function MessengerDisasterAlerts({
   userLocation,
   alertsOverride,
+  allowTestDrillAlerts = false,
   maxVisible = 20,
-  showAllGlobal = false,
+  showAllGlobal,
+  showEmptyState = false,
+  isLoading = false,
+  errorMessage = null,
+  onRetry,
+  emptyCountryLabel,
   hazardFilter = 'all',
   selectedLanguage,
   onLanguageChange,
+  onOpenSos,
+  onShareLiveLocation,
 }: MessengerDisasterAlertsProps) {
   const {
     disasterAlerts,
     consentedLocation,
+    detectedNetworkCountry,
     userProfile,
     userAccount,
     supabaseUser,
     selectedCountry,
     isAdminUser,
+    appLanguage,
   } = usePkChat();
 
-  const [internalLang, setInternalLang] = useState<DisasterAlertLanguageCode>('en');
+  const preferredMyLanguage = (appLanguage || userProfile?.preferredLanguage || 'en').trim() || 'en';
+  const [internalLang, setInternalLang] = useState<DisasterAlertLanguageCode>(preferredMyLanguage);
+  const manualLangOverrideRef = useRef(false);
   const [supabaseAlerts, setSupabaseAlerts] = useState<MessengerDisasterAlertItem[]>([]);
   const [translationCache, setTranslationCache] = useState<
     Record<string, { title: string; description: string }>
   >({});
   const [translatingKeys, setTranslatingKeys] = useState<Record<string, boolean>>({});
+  const [translationUnreachable, setTranslationUnreachable] = useState(false);
+
+  // Keep internal alert language synced with "My Language" unless manually overridden via dropdown
+  useEffect(() => {
+    if (!manualLangOverrideRef.current) {
+      setInternalLang(preferredMyLanguage);
+    }
+  }, [preferredMyLanguage]);
 
   const alertLang = selectedLanguage ?? internalLang;
 
   const handleLanguageSelect = (nextLang: DisasterAlertLanguageCode) => {
+    manualLangOverrideRef.current = true;
+    setTranslationUnreachable(false);
     if (onLanguageChange) {
       onLanguageChange(nextLang);
     } else {
@@ -119,14 +151,16 @@ export function MessengerDisasterAlerts({
     return () => unsub();
   }, [alertsOverride]);
 
+  const hasExplicitScope = typeof showAllGlobal === 'boolean' || userLocation !== undefined;
   const isFounderGlobal = useMemo(
     () =>
-      Boolean(showAllGlobal) ||
-      isAppFounderGlobalAlertOwner({
-        phoneNumber: userAccount?.phoneNumber || supabaseUser?.phone || null,
-        isVipFounder: isAdminUser,
-      }),
-    [isAdminUser, showAllGlobal, supabaseUser?.phone, userAccount?.phoneNumber]
+      hasExplicitScope
+        ? Boolean(showAllGlobal)
+        : isAppFounderGlobalAlertOwner({
+            phoneNumber: userAccount?.phoneNumber || supabaseUser?.phone || null,
+            isVipFounder: isAdminUser,
+          }),
+    [hasExplicitScope, isAdminUser, showAllGlobal, supabaseUser?.phone, userAccount?.phoneNumber]
   );
 
   const resolvedLocation = useMemo(
@@ -144,16 +178,25 @@ export function MessengerDisasterAlerts({
       country:
         userLocation?.country ||
         consentedLocation?.country ||
+        detectedNetworkCountry?.countryName ||
         userProfile?.country ||
         selectedCountry?.name ||
         '',
       countryCode:
+        userLocation?.countryCode ||
         consentedLocation?.countryCode ||
+        detectedNetworkCountry?.countryCode ||
         userProfile?.countryCode ||
         selectedCountry?.code ||
         '',
-      latitude: consentedLocation?.latitude,
-      longitude: consentedLocation?.longitude,
+      latitude:
+        typeof userLocation?.latitude === 'number'
+          ? userLocation.latitude
+          : consentedLocation?.latitude,
+      longitude:
+        typeof userLocation?.longitude === 'number'
+          ? userLocation.longitude
+          : consentedLocation?.longitude,
       language: alertLang,
     }),
     [
@@ -165,10 +208,15 @@ export function MessengerDisasterAlerts({
       consentedLocation?.latitude,
       consentedLocation?.longitude,
       consentedLocation?.province,
+      detectedNetworkCountry?.countryCode,
+      detectedNetworkCountry?.countryName,
       selectedCountry?.code,
       selectedCountry?.name,
       userLocation?.city,
       userLocation?.country,
+      userLocation?.countryCode,
+      userLocation?.latitude,
+      userLocation?.longitude,
       userLocation?.region,
       userProfile?.country,
       userProfile?.countryCode,
@@ -177,9 +225,11 @@ export function MessengerDisasterAlerts({
 
   // Strict official verification + Founder Global / Traveler GPS location routing (created_at ascending)
   const relevantAlerts = useMemo(() => {
+    const canShowTestDrills = TEMP_TEST_CHAT_ENABLED && allowTestDrillAlerts;
     const baseList = alertsOverride
       ? alertsOverride.filter(
           (a) =>
+            (canShowTestDrills && a.isTestDrill === true) ||
             (a.fromVerifiedAlertsTable === true && a.isVerified === true) ||
             isAuthenticOfficialBulletin({
               title: a.title,
@@ -237,6 +287,7 @@ export function MessengerDisasterAlerts({
       : filteredByHazard;
   }, [
     alertsOverride,
+    allowTestDrillAlerts,
     disasterAlerts,
     hazardFilter,
     isFounderGlobal,
@@ -275,9 +326,13 @@ export function MessengerDisasterAlerts({
       return !translationCache[cacheKey];
     });
 
-    if (pending.length === 0) return;
+    if (pending.length === 0) {
+      setTranslationUnreachable(false);
+      return;
+    }
 
     const runTranslations = async () => {
+      let anyFailed = false;
       for (const alert of pending.slice(0, 12)) {
         if (cancelled) return;
         const cacheKey = `${alert.id}::${langKey}`;
@@ -288,23 +343,31 @@ export function MessengerDisasterAlerts({
               text: alert.title,
               targetLanguage: langKey,
               targetLanguageName: langName,
-            }).catch(() => null),
+            }).catch(() => {
+              anyFailed = true;
+              return null;
+            }),
             alert.description
               ? translateText({
                   text: alert.description,
                   targetLanguage: langKey,
                   targetLanguageName: langName,
-                }).catch(() => null)
+                }).catch(() => {
+                  anyFailed = true;
+                  return null;
+                })
               : Promise.resolve(null),
           ]);
           if (cancelled) return;
-          setTranslationCache((prev) => ({
-            ...prev,
-            [cacheKey]: {
-              title: tTitle?.translatedText?.trim() || alert.title,
-              description: tDesc?.translatedText?.trim() || alert.description,
-            },
-          }));
+          if (tTitle?.translatedText?.trim() || tDesc?.translatedText?.trim()) {
+            setTranslationCache((prev) => ({
+              ...prev,
+              [cacheKey]: {
+                title: tTitle?.translatedText?.trim() || alert.title,
+                description: tDesc?.translatedText?.trim() || alert.description,
+              },
+            }));
+          }
         } finally {
           if (!cancelled) {
             setTranslatingKeys((prev) => {
@@ -315,6 +378,9 @@ export function MessengerDisasterAlerts({
           }
         }
       }
+      if (!cancelled) {
+        setTranslationUnreachable(anyFailed);
+      }
     };
 
     void runTranslations();
@@ -324,9 +390,123 @@ export function MessengerDisasterAlerts({
     };
   }, [alertLang, relevantAlerts, translationCache]);
 
-  // Strict Zero-Dummy Rule: if no active official bulletin exists, render NOTHING.
+  // Strict Zero-Dummy Rule: keep inline timelines empty unless caller explicitly requests Alert Office empty/loading/error cards
   if (relevantAlerts.length === 0) {
-    return null;
+    if (!showEmptyState) {
+      return null;
+    }
+
+    const areaDisplay =
+      emptyCountryLabel ||
+      (isFounderGlobal ? 'All Countries Worldwide' : resolvedLocation.country || 'your region');
+
+    if (isLoading) {
+      return (
+        <div
+          role="status"
+          className="w-full rounded-2xl bg-[#e3f3ff]/80 dark:bg-white/[0.04] border border-[#7dd3fc]/75 dark:border-[#00c6ff]/25 p-5 space-y-3 backdrop-blur-xl"
+        >
+          <div className="flex items-center gap-3 text-sm font-bold text-[#0369a1] dark:text-[#38bdf8]">
+            <Loader2 className="w-5 h-5 animate-spin shrink-0" />
+            <span>Checking official disaster &amp; meteorological agencies for {areaDisplay}...</span>
+          </div>
+          <p className="text-xs text-slate-600 dark:text-slate-400">
+            Verifying live feeds from national meteorological bureaus, GDACS, USGS, NOAA, NASA, UN ReliefWeb, and WHO.
+          </p>
+        </div>
+      );
+    }
+
+    if (errorMessage) {
+      return (
+        <div
+          role="alert"
+          className="w-full rounded-2xl bg-rose-50/90 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 p-5 space-y-3"
+        >
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="text-sm font-bold text-rose-800 dark:text-rose-200">
+                Unable to load live official alerts for {areaDisplay}
+              </p>
+              <p className="text-xs text-rose-700 dark:text-rose-300">{errorMessage}</p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            {onRetry && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="px-3.5 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>Retry Official Feeds</span>
+              </button>
+            )}
+            {onOpenSos && (
+              <button
+                type="button"
+                onClick={onOpenSos}
+                className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                <span>Open Personal SOS</span>
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div className="w-full rounded-2xl bg-[#e3f3ff]/80 dark:bg-white/[0.04] border border-[#7dd3fc]/75 dark:border-[#00c6ff]/25 p-5 space-y-3 backdrop-blur-xl">
+        <div className="flex items-start gap-3">
+          <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <div className="space-y-1">
+            <p className="text-sm font-bold text-slate-900 dark:text-white">
+              No active severe government hazard alerts for {areaDisplay}
+            </p>
+            <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+              {hazardFilter && hazardFilter !== 'all'
+                ? `No verified "${hazardFilter.replace(/_/g, ' ')}" bulletins match right now. Switch to "All Alerts" or choose another country above to view wider official bulletins.`
+                : 'Verified government, WMO weather, seismic, UN ReliefWeb, and health agencies were checked with no active severe hazard warnings right now.'}
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2 pt-1">
+          {onRetry && (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="px-3.5 py-2 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Re-check Live Feeds</span>
+            </button>
+          )}
+          {onShareLiveLocation && (
+            <button
+              type="button"
+              onClick={onShareLiveLocation}
+              className="px-3.5 py-2 rounded-xl bg-white/90 dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-700 text-[#0369a1] dark:text-sky-200 text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              <span>Live Safety Map</span>
+            </button>
+          )}
+          {onOpenSos && (
+            <button
+              type="button"
+              onClick={onOpenSos}
+              className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              <span>Personal SOS</span>
+            </button>
+          )}
+        </div>
+      </div>
+    );
   }
 
   const primaryLangKey: 'ta' | 'en' | 'si' =
@@ -338,6 +518,14 @@ export function MessengerDisasterAlerts({
       aria-label={`${PK_GLOBAL_ALERT_OFFICIAL_NAME} verified official alerts`}
       data-verified-official="true"
     >
+      {translationUnreachable && alertLang !== 'en' && (
+        <div
+          role="status"
+          className="w-full max-w-[92%] sm:max-w-[78%] rounded-xl px-3 py-1.5 bg-amber-50/90 dark:bg-amber-950/50 border border-amber-300/70 dark:border-amber-700/60 text-[11px] text-amber-900 dark:text-amber-200 leading-snug"
+        >
+          Live translation endpoint is currently unreachable for {getDisasterAlertLanguageMeta(alertLang).name}; showing original official text.
+        </div>
+      )}
       {relevantAlerts.map((alert, idx) => {
         const dayKey = getMessengerAlertDayKey(alert.createdAt, alert.issuedAt);
         const prevDayKey =
@@ -414,6 +602,11 @@ export function MessengerDisasterAlerts({
                 <span className={`font-extrabold ${severityTagClass}`}>
                   · {categoryMeta.emoji}
                 </span>
+                {TEMP_TEST_CHAT_ENABLED && alert.isTestDrill && (
+                  <span className="text-[10px] font-extrabold uppercase tracking-wide text-amber-700 dark:text-amber-300 shrink-0">
+                    [TEST DRILL]
+                  </span>
+                )}
               </p>
 
               <AlertLanguageDropdown

@@ -551,6 +551,7 @@ export interface StatusUpdate {
   fontStyle?: 'sans' | 'serif' | 'mono';
   caption?: string;
   mediaUrl?: string;
+  thumbnailUrl?: string;
   mediaMimeType?: string;
   storagePath?: string;
   privacyMode: StatusPrivacyMode;
@@ -658,6 +659,13 @@ export interface EmergencyReportRecord {
 
 export type PkChatUserMode = 'general' | 'business';
 export type AdScaleTier = 'small' | 'large';
+export type AdPackageSelection = 'single_5usd' | 'pack2_10usd' | 'unlimited_2m_100usd';
+export type AdTargetScope =
+  | 'public'
+  | 'all_country'
+  | 'selected_countries'
+  | 'sri_lanka'
+  | 'selected_districts';
 export type SponsoredAdStatus = 'active' | 'under_review' | 'suspended';
 export type AdFulfillmentType = 'deliver_to_location' | 'direct_pickup' | 'scheduled_delivery';
 export type AdRequestStatus = 'requested' | 'confirmed' | 'received';
@@ -689,8 +697,52 @@ export interface AdvertiserUnlimitedPassStatus {
   vipFree: boolean;
   sku: string;
   pricePaidUsd: number;
+  durationDays?: number;
+  adCreditsRemaining?: number;
   activatedAt?: string;
   expiresAt?: string;
+}
+
+export interface AdvertiserSafetyPenaltyStatus {
+  uid: string;
+  sexualStrikeCount: number;
+  lockedUntil?: string | null;
+  permanentlyBanned: boolean;
+  banReason?: string;
+  updatedAt?: string;
+}
+
+export interface FalseReportAccountLockStatus {
+  uid: string;
+  locked: boolean;
+  reason?: string;
+  adId?: string;
+  lockedAt?: string;
+  reopenedAt?: string;
+  acknowledgementRequiredPrompt: string;
+}
+
+export interface AdReviewRecord {
+  reviewId: string;
+  adId: string;
+  authorUid: string;
+  authorName: string;
+  comment: string;
+  createdAt: string;
+}
+
+export interface AdInlineChatMessage {
+  messageId: string;
+  adId: string;
+  senderUid: string;
+  senderName: string;
+  text: string;
+  locationPin?: {
+    latitude: number;
+    longitude: number;
+    label?: string;
+  } | null;
+  createdAt: string;
 }
 
 export interface BusinessAdCardProfile {
@@ -703,6 +755,8 @@ export interface BusinessAdCardProfile {
   country: string;
   countryCode: string;
   primaryLanguage: string;
+  contactPhoneVerified?: boolean;
+  contactEmailVerified?: boolean;
   enableDirectCall: boolean;
   enableLiveClass: boolean;
   selfieVerified: boolean;
@@ -714,7 +768,9 @@ export interface BusinessAdCardProfile {
 export interface AdSafetyEvaluationResult {
   safe: boolean;
   blockedReason?: string;
+  sexualViolationDetected?: boolean;
   adScale: AdScaleTier;
+  requiredUnits?: 1 | 2;
   priceUsd: number;
   skuId: string;
   tierLabel: string;
@@ -734,14 +790,18 @@ export interface SponsoredPublicAd {
   mediaUrl: string;
   mediaMimeType: string;
   durationSeconds?: number;
+  adUnitsUsed?: 1 | 2;
+  targetScope?: AdTargetScope;
   targetCountry: string;
   targetCountries?: string[];
+  targetDistricts?: string[];
   targetLanguage: string;
   adScale: AdScaleTier;
   pricePaidUsd: number;
   playBillingSku: string;
   billingTokenMasked?: string;
   selfieVerified: boolean;
+  contactVerified?: boolean;
   enableDirectCall: boolean;
   enableLiveClass: boolean;
   city?: string;
@@ -749,6 +809,14 @@ export interface SponsoredPublicAd {
   reportCount: number;
   underReviewThreshold: number;
   aiModerationSummary: string;
+  seenByUids?: string[];
+  seenCount?: number;
+  likedByUids?: string[];
+  starredByUids?: string[];
+  likeCount?: number;
+  starCount?: number;
+  combinedEngagementCount?: number;
+  reviews?: AdReviewRecord[];
   createdAt: string;
   updatedAt: string;
 }
@@ -786,9 +854,10 @@ export interface AdViolationWarningNotice {
   evidenceSummary: string;
   reporterCount: number;
   policyClause: string;
-  actionTaken: 'suspended' | 'formal_warning';
+  actionTaken: 'suspended' | 'formal_warning' | 'permanent_ad_ban' | 'locked_24h';
   issuedBy: string;
   issuedAt: string;
   read: boolean;
 }
+
 

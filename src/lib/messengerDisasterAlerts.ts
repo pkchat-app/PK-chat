@@ -199,6 +199,7 @@ export interface MessengerDisasterAlertItem {
   wideScale?: boolean;
   isVerified?: boolean;
   isActive?: boolean;
+  isTestDrill?: boolean;
   fromVerifiedAlertsTable?: boolean;
   customHelplines?: OfficialEmergencyHelpline[];
   distanceKm?: number;
@@ -910,6 +911,9 @@ export function subscribeSupabaseVerifiedAlerts(
 ): () => void {
   let active = true;
   const byId = new Map<string, MessengerDisasterAlertItem>();
+  const client = getSupabaseClient();
+  let channel: ReturnType<typeof client.channel> | null = null;
+  let subscribedUserId: string | null = null;
 
   const emitSortedAscending = () => {
     if (!active) return;
@@ -926,42 +930,92 @@ export function subscribeSupabaseVerifiedAlerts(
     onUpdate(list);
   };
 
-  void fetchSupabaseVerifiedAlerts().then((initial) => {
-    if (!active) return;
-    initial.forEach((item) => byId.set(item.id, item));
-    emitSortedAscending();
-  });
+  const detachChannel = () => {
+    if (!channel) return;
+    const current = channel;
+    channel = null;
+    subscribedUserId = null;
+    try {
+      void client.removeChannel(current);
+    } catch {
+      // ignore cleanup error
+    }
+  };
 
-  const client = getSupabaseClient();
-  const channelName = `pkchat_verified_alerts_${Math.random().toString(36).slice(2, 8)}`;
-  const channel = client
-    .channel(channelName)
-    .on(
-      'postgres_changes',
-      { event: '*', schema: 'public', table: 'verified_alerts' },
-      (payload) => {
-        if (!active) return;
-        if (payload.eventType === 'DELETE') {
-          const oldRec = (payload.old || {}) as SupabaseVerifiedAlertRow;
-          const oldKey = oldRec.id ?? oldRec.alert_id;
-          if (oldKey !== undefined && oldKey !== null) {
-            byId.delete(`va_${String(oldKey).trim()}`);
-            emitSortedAscending();
+  const attachForAuthenticatedUser = (userId: string) => {
+    if (!active || !userId) return;
+
+    // Immediately re-fetch verified alerts whenever an authenticated session is ready or restored
+    void fetchSupabaseVerifiedAlerts().then((initial) => {
+      if (!active) return;
+      byId.clear();
+      initial.forEach((item) => byId.set(item.id, item));
+      emitSortedAscending();
+    });
+
+    if (channel && subscribedUserId === userId) return;
+    detachChannel();
+    subscribedUserId = userId;
+
+    const channelName = `pkchat_verified_alerts_${Math.random().toString(36).slice(2, 8)}`;
+    channel = client
+      .channel(channelName)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'verified_alerts' },
+        (payload) => {
+          if (!active) return;
+          if (payload.eventType === 'DELETE') {
+            const oldRec = (payload.old || {}) as SupabaseVerifiedAlertRow;
+            const oldKey = oldRec.id ?? oldRec.alert_id;
+            if (oldKey !== undefined && oldKey !== null) {
+              byId.delete(`va_${String(oldKey).trim()}`);
+              emitSortedAscending();
+            }
+            return;
           }
-          return;
+          const newRec = (payload.new || {}) as SupabaseVerifiedAlertRow;
+          const rawKey = newRec.id ?? newRec.alert_id;
+          const mapped = mapSupabaseVerifiedAlertRow(newRec);
+          if (mapped) {
+            byId.set(mapped.id, mapped);
+          } else if (rawKey !== undefined && rawKey !== null) {
+            byId.delete(`va_${String(rawKey).trim()}`);
+          }
+          emitSortedAscending();
         }
-        const newRec = (payload.new || {}) as SupabaseVerifiedAlertRow;
-        const rawKey = newRec.id ?? newRec.alert_id;
-        const mapped = mapSupabaseVerifiedAlertRow(newRec);
-        if (mapped) {
-          byId.set(mapped.id, mapped);
-        } else if (rawKey !== undefined && rawKey !== null) {
-          byId.delete(`va_${String(rawKey).trim()}`);
-        }
-        emitSortedAscending();
+      )
+      .subscribe();
+  };
+
+  // Check current session first (avoids unauthenticated REST/Realtime noise before sign-in)
+  void client.auth
+    .getSession()
+    .then(({ data }) => {
+      if (!active) return;
+      const uid = data?.session?.user?.id;
+      if (uid) {
+        attachForAuthenticatedUser(uid);
+      } else {
+        onUpdate([]);
       }
-    )
-    .subscribe();
+    })
+    .catch(() => {
+      // Ignore auth bootstrap error
+    });
+
+  // Automatically re-fetch and subscribe right after login via onAuthStateChange
+  const { data: authSub } = client.auth.onAuthStateChange((event, session) => {
+    if (!active) return;
+    const uid = session?.user?.id;
+    if (uid && (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION')) {
+      attachForAuthenticatedUser(uid);
+    } else if (event === 'SIGNED_OUT' || !uid) {
+      byId.clear();
+      detachChannel();
+      emitSortedAscending();
+    }
+  });
 
   const sweepTimer =
     typeof window !== 'undefined'
@@ -976,10 +1030,11 @@ export function subscribeSupabaseVerifiedAlerts(
       window.clearInterval(sweepTimer);
     }
     try {
-      void client.removeChannel(channel);
+      authSub?.subscription?.unsubscribe();
     } catch {
       // ignore cleanup error
     }
+    detachChannel();
   };
 }
 

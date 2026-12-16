@@ -200,8 +200,8 @@ export async function exportLocalBackupBundle(options?: {
   liveCalls?: CallRecord[];
 }): Promise<PkChatBackupBundle> {
   const [vaultMessages, vaultCalls] = await Promise.all([
-    loadLocalFirstMessages(),
-    loadLocalFirstCalls(),
+    loadLocalFirstMessages(undefined, options?.ownerUid),
+    loadLocalFirstCalls(options?.ownerUid),
   ]);
 
   const msgMap = new Map<string, ChatMessage>();
@@ -345,6 +345,7 @@ export function parseBackupJsonText(jsonText: string): {
 export async function restoreFromBackupBundle(
   backupInput: string | Partial<PkChatBackupBundle> | Record<string, unknown>,
   options?: {
+    ownerUid?: string;
     liveMessages?: ChatMessage[];
     liveCalls?: CallRecord[];
   }
@@ -369,8 +370,8 @@ export async function restoreFromBackupBundle(
   }
 
   const [existingVaultMessages, existingVaultCalls] = await Promise.all([
-    loadLocalFirstMessages(),
-    loadLocalFirstCalls(),
+    loadLocalFirstMessages(undefined, options?.ownerUid),
+    loadLocalFirstCalls(options?.ownerUid),
   ]);
 
   const deletedForMeSet = readDeletedForMeIdSet();

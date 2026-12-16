@@ -12,7 +12,6 @@ export interface AndroidRemoteConfig {
   apiBaseUrl?: string;
   turnUrl?: string;
   turnUsername?: string;
-  turnCredential?: string;
   featureFlags: Record<string, boolean>;
   maintenanceMode?: boolean;
   maintenanceMessage?: string;
@@ -42,7 +41,6 @@ const DEFAULT_REMOTE_CONFIG: AndroidRemoteConfig = {
   apiBaseUrl: '',
   turnUrl: '',
   turnUsername: '',
-  turnCredential: '',
   featureFlags: {
     webrtcCallsEnabled: true,
     scheduledWishesEnabled: true,
@@ -164,8 +162,6 @@ function normalizeRemoteConfig(raw: unknown): AndroidRemoteConfig {
     turnUrl: sanitizeRemoteTurnUrl(typeof data.turnUrl === 'string' ? data.turnUrl : ''),
     turnUsername:
       typeof data.turnUsername === 'string' ? data.turnUsername.trim().slice(0, 128) : '',
-    turnCredential:
-      typeof data.turnCredential === 'string' ? data.turnCredential.trim().slice(0, 256) : '',
     featureFlags: sanitizedFlags,
     maintenanceMode: Boolean(data.maintenanceMode),
     maintenanceMessage:
@@ -181,7 +177,17 @@ function loadInitialCachedConfig(): AndroidRemoteConfig {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_REMOTE_CONFIG };
-    return normalizeRemoteConfig(JSON.parse(raw));
+    const normalized = normalizeRemoteConfig(JSON.parse(raw));
+    // Scrub any legacy stored credentials immediately
+    try {
+      const parsedRaw = JSON.parse(raw) as Record<string, unknown>;
+      if (parsedRaw && typeof parsedRaw === 'object' && 'turnCredential' in parsedRaw) {
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(normalized));
+      }
+    } catch {
+      // Ignore cleanup failure
+    }
+    return normalized;
   } catch {
     return { ...DEFAULT_REMOTE_CONFIG };
   }
@@ -229,12 +235,10 @@ export function getRemoteApiBaseUrl(): string {
 export function getRemoteTurnConfig(): {
   turnUrl: string;
   turnUsername: string;
-  turnCredential: string;
 } {
   return {
     turnUrl: cachedConfig.turnUrl || '',
     turnUsername: cachedConfig.turnUsername || '',
-    turnCredential: cachedConfig.turnCredential || '',
   };
 }
 

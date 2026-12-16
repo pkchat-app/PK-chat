@@ -290,7 +290,7 @@ export function SettingsFeatureModal({
     setBackupRestoreNotice(null);
     try {
       const text = await file.text();
-      const summary = await restoreFromBackupBundle(text);
+      const summary = await restoreFromBackupBundle(text, { ownerUid: uid });
       if (!summary.ok) {
         setBackupRestoreError('Please choose a valid PK Chat backup (.json) file.');
       } else {

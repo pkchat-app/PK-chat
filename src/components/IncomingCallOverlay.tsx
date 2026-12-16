@@ -12,7 +12,10 @@ import {
   stopRingingLoop,
 } from '../lib/audioTones';
 import { isFreshIncomingCall, resolveOrderedCallParticipants } from '../lib/callSignaling';
-import { ensureFeaturePermissions } from '../lib/androidPermissions';
+import {
+  checkCallMediaPermissions,
+  ensureFeaturePermissions,
+} from '../lib/androidPermissions';
 
 interface SimulatedIncomingCall {
   callId: string;
@@ -79,6 +82,7 @@ export function IncomingCallOverlay() {
   const [missedCallBanner, setMissedCallBanner] = useState<MissedCallAlert | null>(null);
 
   const handledCallIdsRef = useRef<Set<string>>(new Set());
+  const actionInFlightCallIdRef = useRef<string | null>(null);
   const lastRingingRef = useRef<{
     callId: string;
     callerId?: string;
@@ -420,13 +424,16 @@ export function IncomingCallOverlay() {
   }
 
   const handleAnswer = () => {
+    if (actionInFlightCallIdRef.current === activeIncoming.callId) return;
+    actionInFlightCallIdRef.current = activeIncoming.callId;
     handledCallIdsRef.current.add(activeIncoming.callId);
     setMissedCallBanner(null);
     setNativePushCall(null);
     stopRingingLoop();
     stopOutgoingRingbackLoop();
-    // Kick off Android mic/camera permission prompt immediately on user gesture so calls connect smoothly
+    // Kick off Android mic/camera permission prompt & browser permission check immediately on user gesture
     void ensureFeaturePermissions(activeIncoming.callType === 'video' ? 'call_video' : 'call_audio').catch(() => {});
+    void checkCallMediaPermissions(activeIncoming.callType === 'video').catch(() => {});
 
     const orderedParticipants = resolveOrderedCallParticipants({
       recordParticipants: activeIncoming.participantIds,
@@ -475,6 +482,8 @@ export function IncomingCallOverlay() {
   };
 
   const handleDecline = async () => {
+    if (actionInFlightCallIdRef.current === activeIncoming.callId) return;
+    actionInFlightCallIdRef.current = activeIncoming.callId;
     handledCallIdsRef.current.add(activeIncoming.callId);
     setNativePushCall(null);
     stopRingingLoop();

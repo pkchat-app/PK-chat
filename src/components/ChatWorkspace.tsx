@@ -45,6 +45,7 @@ import {
   Plus,
   QrCode,
   Radio,
+  RefreshCw,
   Reply,
   Search,
   Send,
@@ -73,8 +74,10 @@ import {
   STICKERS,
 } from '../data/constants';
 import { usePkChat } from '../context/PkChatContext';
+import { getDialpadContactsStorageKey } from '../lib/pkLocalProfile';
 import { ChatMessage, DirectChat, PhoneDirectoryEntry, UserProfile } from '../types/pkchat';
 import {
+  fetchOfficialDisasters,
   generateCelebrationGreeting,
   synthesizeTranslatedSpeech,
   transcribeAndTranslateAudio,
@@ -96,16 +99,24 @@ import {
   getUniversalBroadcastPresets,
 } from '../data/festivals';
 import { getFastAccurateGps } from '../lib/connectivityAndDnd';
-import { isTempTestChatId } from '../lib/tempTestChat';
+import {
+  TEMP_ALERT_TEST_COUNTRIES,
+  TEMP_TEST_CHAT_ENABLED,
+  TempAlertCountryPreset,
+  buildTempAlertTestDrillItems,
+  isTempTestChatId,
+} from '../lib/tempTestChat';
 import { SafeRenderBoundary } from './ErrorBoundary';
 import { FestivalCanvasOverlay } from './FestivalCanvasOverlay';
 import { TajMahalTributeModal } from './TajMahalTributeModal';
 import { PkLiveLocationModal } from './PkLiveLocationModal';
 import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
 import {
+  PKCHAT_REALTIME_RECONNECT_EVENT,
   SupabaseLiveLocationRecord,
   fetchActiveLiveLocationsFromSupabase,
   stopLiveLocationInSupabase,
+  subscribeLiveLocationsFromSupabase,
   upsertLiveLocationToSupabase,
 } from '../lib/supabaseRealtime';
 import { formatCountdownMs, isExpiresAtExpired } from '../hooks/useCompassAndSos';
@@ -124,7 +135,6 @@ import {
   formatMessengerAlertTimeLabel,
   getEmergencyAlertCategoryLabel,
   getReadEmergencyAlertIds,
-  isAppFounderGlobalAlertOwner,
   markEmergencyAlertIdsRead,
   mergeGlobalEmergencyAlerts,
   subscribeSupabaseVerifiedAlerts,
@@ -252,10 +262,10 @@ import {
 } from '../lib/sosEmergencyEngine';
 import {
   HeartShowerParticle,
-  PkzBlueGlassHeart,
-  PkzHeartShowerOverlay,
+  PkChatBlueGlassHeart,
+  PkChatHeartShowerOverlay,
   createBlueGlassHeartShower,
-} from './PkzBlueGlassHeart';
+} from './PkChatBlueGlassHeart';
 import {
   DetectedOccasion,
   detectKeyOccasion,
@@ -1337,6 +1347,15 @@ export function ChatWorkspace() {
     wallpapers,
     languagePref,
     disasterAlerts,
+    disasterFeedErrors,
+    disasterAlertsLastCheckedAt,
+    disasterAlertsRefreshing,
+    disasterApiUnreachable,
+    detectedNetworkCountry,
+    alertCountrySelection,
+    setAlertCountrySelection,
+    activeAlertScope,
+    refreshDisasterAlerts,
     consentedLocation,
     sosAlerts,
     emergencyContacts,
@@ -1952,8 +1971,83 @@ export function ChatWorkspace() {
     []
   );
   const [emergencyAlertInboxOpen, setEmergencyAlertInboxOpen] = useState(false);
-  // Default strictly to English; user switches language via scrollable 130+ language dropdown
-  const [emergencyAlertLang, setEmergencyAlertLang] = useState<DisasterAlertLanguageCode>('en');
+  // Auto-sync alert language with user's "My Language" (unless manually overridden via AlertLanguageDropdown)
+  const preferredAlertLangCode: DisasterAlertLanguageCode =
+    (appLanguage || userProfile?.preferredLanguage || 'en').trim() || 'en';
+  const [emergencyAlertLang, setEmergencyAlertLang] = useState<DisasterAlertLanguageCode>(
+    preferredAlertLangCode
+  );
+  const manualAlertLangOverrideRef = useRef(false);
+  useEffect(() => {
+    if (!manualAlertLangOverrideRef.current) {
+      setEmergencyAlertLang(preferredAlertLangCode);
+    }
+  }, [preferredAlertLangCode]);
+
+  const handleEmergencyAlertLangChange = useCallback((nextLang: DisasterAlertLanguageCode) => {
+    manualAlertLangOverrideRef.current = true;
+    setEmergencyAlertLang(nextLang);
+  }, []);
+
+  // Temporary pre-release alert preview state (strictly gated behind TEMP_TEST_CHAT_ENABLED)
+  const [tempAlertCountryPreset, setTempAlertCountryPreset] =
+    useState<TempAlertCountryPreset | null>(null);
+  const [tempCountryLiveAlerts, setTempCountryLiveAlerts] = useState<MessengerDisasterAlertItem[]>([]);
+  const [tempPreviewLoading, setTempPreviewLoading] = useState(false);
+  const [tempPreviewError, setTempPreviewError] = useState<string | null>(null);
+  const [tempDrillAlerts, setTempDrillAlerts] = useState<MessengerDisasterAlertItem[]>([]);
+
+  const loadTempCountryPreviewAlerts = useCallback(
+    async (preset: TempAlertCountryPreset | null, forceRefresh = false) => {
+      if (!TEMP_TEST_CHAT_ENABLED) return;
+      if (!preset) {
+        setTempCountryLiveAlerts([]);
+        setTempPreviewError(null);
+        return;
+      }
+      setTempPreviewLoading(true);
+      setTempPreviewError(null);
+      try {
+        const res = await fetchOfficialDisasters({
+          lat: preset.latitude,
+          lng: preset.longitude,
+          country: preset.country,
+          countryCode: preset.code,
+          district: preset.city,
+          refresh: forceRefresh,
+          global: false,
+        });
+        const mapped = mergeGlobalEmergencyAlerts([], res.alerts || [], 'chat_chronological');
+        setTempCountryLiveAlerts(mapped);
+      } catch (err) {
+        setTempCountryLiveAlerts([]);
+        setTempPreviewError(
+          err instanceof Error ? err.message : 'Official alert server unreachable for test preview'
+        );
+      } finally {
+        setTempPreviewLoading(false);
+      }
+    },
+    []
+  );
+
+  const handleSelectTempAlertCountry = useCallback(
+    (preset: TempAlertCountryPreset | null) => {
+      if (!TEMP_TEST_CHAT_ENABLED) return;
+      setTempAlertCountryPreset(preset);
+      void loadTempCountryPreviewAlerts(preset, false);
+    },
+    [loadTempCountryPreviewAlerts]
+  );
+
+  const handleToggleTempDrillAlerts = useCallback(() => {
+    if (!TEMP_TEST_CHAT_ENABLED) return;
+    setTempDrillAlerts((prev) => {
+      if (prev.length > 0) return [];
+      return buildTempAlertTestDrillItems();
+    });
+  }, []);
+
   const [supabaseDisasterAlerts, setSupabaseDisasterAlerts] = useState<MessengerDisasterAlertItem[]>([]);
   const [emergencyReadVersion, setEmergencyReadVersion] = useState<number>(0);
   const pendingConsentPresetRef = useRef(false);
@@ -2159,45 +2253,160 @@ export function ChatWorkspace() {
     };
   }, []);
 
-  const isFounderGlobalAlerts = useMemo(
-    () =>
-      isAppFounderGlobalAlertOwner({
-        phoneNumber: userAccount?.phoneNumber || supabaseUser?.phone || null,
-        isVipFounder: isAdminUser,
-      }),
-    [isAdminUser, supabaseUser?.phone, userAccount?.phoneNumber]
-  );
+  const isGlobalAlertModeActive =
+    !(TEMP_TEST_CHAT_ENABLED && tempAlertCountryPreset) && activeAlertScope.isGlobalMode;
 
-  const globalEmergencyAlerts = useMemo(() => {
-    const merged = mergeGlobalEmergencyAlerts(supabaseDisasterAlerts, disasterAlerts, 'chat_chronological');
-    return filterVerifiedBulletinsForUserLocation(
-      merged,
-      {
-        country: consentedLocation?.country || userProfile?.country || selectedCountry.name,
-        countryCode: consentedLocation?.countryCode || userProfile?.countryCode || selectedCountry.code,
-        city: consentedLocation?.city || consentedLocation?.district || '',
-        region: consentedLocation?.province || consentedLocation?.district || '',
-        latitude: consentedLocation?.latitude,
-        longitude: consentedLocation?.longitude,
-      },
-      { isFounderGlobal: isFounderGlobalAlerts, sortOrder: 'asc' }
-    );
+  const activeAlertMonitoringContext = useMemo(() => {
+    if (TEMP_TEST_CHAT_ENABLED && tempAlertCountryPreset) {
+      return {
+        country: tempAlertCountryPreset.country,
+        countryCode: tempAlertCountryPreset.code,
+        city: tempAlertCountryPreset.city,
+        region: tempAlertCountryPreset.region,
+        latitude: tempAlertCountryPreset.latitude,
+        longitude: tempAlertCountryPreset.longitude,
+        sourceLabel: 'Test Preview',
+      };
+    }
+    if (activeAlertScope.isGlobalMode) {
+      return {
+        country: 'Worldwide (All Countries)',
+        countryCode: 'GLOBAL',
+        city: '',
+        region: '',
+        latitude: undefined,
+        longitude: undefined,
+        sourceLabel: 'All Countries',
+      };
+    }
+    const isAutoMode = alertCountrySelection === 'AUTO';
+    return {
+      country: activeAlertScope.countryName || selectedCountry.name,
+      countryCode: activeAlertScope.countryCode || selectedCountry.code,
+      city: isAutoMode ? consentedLocation?.city || consentedLocation?.district || '' : '',
+      region: isAutoMode ? consentedLocation?.province || consentedLocation?.district || '' : '',
+      latitude: isAutoMode ? consentedLocation?.latitude : undefined,
+      longitude: isAutoMode ? consentedLocation?.longitude : undefined,
+      sourceLabel: activeAlertScope.sourceLabel,
+    };
   }, [
+    activeAlertScope.countryCode,
+    activeAlertScope.countryName,
+    activeAlertScope.isGlobalMode,
+    activeAlertScope.sourceLabel,
+    alertCountrySelection,
     consentedLocation?.city,
-    consentedLocation?.country,
-    consentedLocation?.countryCode,
     consentedLocation?.district,
     consentedLocation?.latitude,
     consentedLocation?.longitude,
     consentedLocation?.province,
-    disasterAlerts,
-    isFounderGlobalAlerts,
     selectedCountry.code,
     selectedCountry.name,
-    supabaseDisasterAlerts,
-    userProfile?.country,
-    userProfile?.countryCode,
+    tempAlertCountryPreset,
   ]);
+
+  const effectiveAlertsOverride = useMemo<MessengerDisasterAlertItem[] | undefined>(() => {
+    if (!TEMP_TEST_CHAT_ENABLED) return undefined;
+    const usingPreviewCountry = Boolean(tempAlertCountryPreset);
+    const hasDrills = tempDrillAlerts.length > 0;
+    if (!usingPreviewCountry && !hasDrills) return undefined;
+    const base = usingPreviewCountry
+      ? tempCountryLiveAlerts
+      : mergeGlobalEmergencyAlerts(supabaseDisasterAlerts, disasterAlerts, 'chat_chronological');
+    return hasDrills ? [...base, ...tempDrillAlerts] : base;
+  }, [
+    disasterAlerts,
+    supabaseDisasterAlerts,
+    tempAlertCountryPreset,
+    tempCountryLiveAlerts,
+    tempDrillAlerts,
+  ]);
+
+  const globalEmergencyAlerts = useMemo(() => {
+    const merged =
+      effectiveAlertsOverride ??
+      mergeGlobalEmergencyAlerts(supabaseDisasterAlerts, disasterAlerts, 'chat_chronological');
+    return filterVerifiedBulletinsForUserLocation(
+      merged,
+      {
+        country: activeAlertMonitoringContext.country,
+        countryCode: activeAlertMonitoringContext.countryCode,
+        city: activeAlertMonitoringContext.city,
+        region: activeAlertMonitoringContext.region,
+        latitude: activeAlertMonitoringContext.latitude,
+        longitude: activeAlertMonitoringContext.longitude,
+      },
+      {
+        isFounderGlobal: isGlobalAlertModeActive,
+        sortOrder: 'asc',
+      }
+    );
+  }, [
+    activeAlertMonitoringContext.city,
+    activeAlertMonitoringContext.country,
+    activeAlertMonitoringContext.countryCode,
+    activeAlertMonitoringContext.latitude,
+    activeAlertMonitoringContext.longitude,
+    activeAlertMonitoringContext.region,
+    disasterAlerts,
+    effectiveAlertsOverride,
+    isGlobalAlertModeActive,
+    supabaseDisasterAlerts,
+  ]);
+
+  const disasterLastCheckedLabel = useMemo(() => {
+    if (!disasterAlertsLastCheckedAt) return '';
+    const ms = Date.parse(disasterAlertsLastCheckedAt);
+    if (!Number.isFinite(ms)) return '';
+    try {
+      return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  }, [disasterAlertsLastCheckedAt]);
+
+  const handleManualRefreshGlobalAlerts = useCallback(() => {
+    if (TEMP_TEST_CHAT_ENABLED && tempAlertCountryPreset) {
+      void loadTempCountryPreviewAlerts(tempAlertCountryPreset, true);
+    }
+    if (alertCountrySelection === 'GLOBAL') {
+      void refreshDisasterAlerts(true, { global: true });
+    } else if (alertCountrySelection === 'AUTO') {
+      void refreshDisasterAlerts(true, null);
+    } else {
+      const picked = COUNTRIES.find((c) => c.code === alertCountrySelection.toUpperCase());
+      void refreshDisasterAlerts(true, {
+        country: picked?.name || activeAlertMonitoringContext.country,
+        countryCode: picked?.code || alertCountrySelection.toUpperCase(),
+        global: false,
+      });
+    }
+  }, [
+    activeAlertMonitoringContext.country,
+    alertCountrySelection,
+    loadTempCountryPreviewAlerts,
+    refreshDisasterAlerts,
+    tempAlertCountryPreset,
+  ]);
+
+  const handleChatAlertCountryChange = useCallback(
+    (nextSelection: string) => {
+      setAlertCountrySelection(nextSelection);
+      if (nextSelection === 'GLOBAL') {
+        void refreshDisasterAlerts(false, { global: true });
+      } else if (nextSelection === 'AUTO') {
+        void refreshDisasterAlerts(false, null);
+      } else {
+        const picked = COUNTRIES.find((c) => c.code === nextSelection.toUpperCase());
+        void refreshDisasterAlerts(false, {
+          country: picked?.name || nextSelection,
+          countryCode: picked?.code || nextSelection.toUpperCase(),
+          global: false,
+        });
+      }
+    },
+    [refreshDisasterAlerts, setAlertCountrySelection]
+  );
 
   const unreadEmergencyAlertCount = useMemo(() => {
     void emergencyReadVersion;
@@ -2398,12 +2607,43 @@ export function ChatWorkspace() {
       }
     };
     void loadActive();
+
+    const unsubLive = subscribeLiveLocationsFromSupabase(currentChatId, {
+      onUpsert: (rec) => {
+        if (cancelled || isExpiresAtExpired(rec.expiresAtMs)) return;
+        setActiveChatLiveLocations((prev) => {
+          const rest = prev.filter((item) => item.id !== rec.id);
+          return [rec, ...rest];
+        });
+      },
+      onStop: (stoppedId) => {
+        if (cancelled) return;
+        setActiveChatLiveLocations((prev) => prev.filter((item) => item.id !== stoppedId));
+      },
+    });
+
+    const handleResync = () => {
+      if (document.visibilityState === 'hidden') return;
+      void loadActive();
+    };
+    window.addEventListener('online', handleResync);
+    window.addEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, handleResync);
+    document.addEventListener('visibilitychange', handleResync);
+
     const poll = window.setInterval(() => {
       void loadActive();
     }, 30_000);
     return () => {
       cancelled = true;
       window.clearInterval(poll);
+      window.removeEventListener('online', handleResync);
+      window.removeEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, handleResync);
+      document.removeEventListener('visibilitychange', handleResync);
+      try {
+        unsubLive();
+      } catch {
+        // ignore cleanup error
+      }
     };
   }, [currentChatId]);
 
@@ -2504,7 +2744,8 @@ export function ChatWorkspace() {
     const cleanName = rawName.includes('@') ? 'PK Chat Contact' : rawName;
     let resolvedPhone: string | undefined;
     try {
-      const savedRaw = localStorage.getItem('pk_dialpad_saved_contacts');
+      const dialStorageKey = getDialpadContactsStorageKey(userProfile?.uid);
+      const savedRaw = dialStorageKey ? localStorage.getItem(dialStorageKey) : null;
       if (savedRaw) {
         const savedList = JSON.parse(savedRaw) as Array<{ name?: string; phone?: string }>;
         const matchedSaved = Array.isArray(savedList)
@@ -3199,7 +3440,7 @@ export function ChatWorkspace() {
     const baseText =
       pkMomentSendMode === 'normal' ? moment.normalText : moment.animatedText;
     const localizedText =
-      moment.id === 'take_care_pk' || moment.id === 'pkz_i_love_you' || moment.id === 'plane_flight'
+      moment.id === 'take_care_pk' || moment.id === 'pk_chat_i_love_you' || moment.id === 'plane_flight'
         ? baseText
         : composerEmojiLang !== 'en'
           ? localizeGreetingEmojiMessage(baseText, composerEmojiLang)
@@ -3456,7 +3697,7 @@ export function ChatWorkspace() {
         );
         void upsertLiveLocationToSupabase({
           userId: userProfile?.uid || 'pkchat_user',
-          userName: userProfile?.fullName || 'PK Chat User',
+          userName: userProfile?.fullName || userAccount?.phoneNumber || 'Friend',
           chatId: targetChatId,
           sharedWith: sharedWithUids,
           latitude: coords.lat,
@@ -3860,15 +4101,30 @@ export function ChatWorkspace() {
         } catch {
           audioPreviewUrl = undefined;
         }
+        if (!audioPreviewUrl) {
+          try {
+            const directVoice = await uploadVoiceMessageToSupabase({
+              uid: userProfile.uid,
+              chatId: currentChatId,
+              blob,
+              mimeType: blob.type || 'audio/webm',
+            });
+            if (directVoice?.publicUrl) {
+              audioPreviewUrl = directVoice.publicUrl;
+            }
+          } catch {
+            // Fall through to compact inline audio fallback
+          }
+        }
       }
 
-      if (!audioPreviewUrl && dataUrl.length <= RTDB_MAX_DATA_URL_CHARS) {
+      if (!audioPreviewUrl && dataUrl.length <= Math.max(RTDB_MAX_DATA_URL_CHARS, 260_000)) {
         audioPreviewUrl = dataUrl;
       }
 
       if (!audioPreviewUrl) {
         setChatActionError(
-          'Unable to upload voice note right now. Check your internet connection or keep offline notes under ~50 seconds.'
+          'Unable to upload voice note right now. Check your internet connection or keep offline notes under ~55 seconds.'
         );
         return;
       }
@@ -3909,7 +4165,8 @@ export function ChatWorkspace() {
   };
 
   const handleCancelActiveRecording = () => {
-    if (!recording || !mediaRecorderRef.current) return;
+    const rec = mediaRecorderRef.current;
+    if (!recording || !rec) return;
     recordCancelledRef.current = true;
     recordAutoSendRef.current = false;
     micHoldActiveRef.current = false;
@@ -3920,11 +4177,22 @@ export function ChatWorkspace() {
     setRecordLocked(false);
     setRecordingPaused(false);
     setRecording(false);
-    mediaRecorderRef.current.stop();
+    try {
+      if (rec.state !== 'inactive') {
+        rec.stop();
+      } else {
+        micStreamRef.current?.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
+    } catch {
+      micStreamRef.current?.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
   };
 
   const handleSendActiveRecordingNow = () => {
-    if (!recording || !mediaRecorderRef.current) return;
+    const rec = mediaRecorderRef.current;
+    if (!recording || !rec) return;
     recordCancelledRef.current = false;
     recordAutoSendRef.current = true;
     micHoldActiveRef.current = false;
@@ -3935,7 +4203,13 @@ export function ChatWorkspace() {
     setRecordLocked(false);
     setRecordingPaused(false);
     setRecording(false);
-    mediaRecorderRef.current.stop();
+    try {
+      if (rec.state !== 'inactive') {
+        rec.stop();
+      }
+    } catch {
+      // ignore if already stopped
+    }
   };
 
   const handleTogglePauseRecording = () => {
@@ -4038,9 +4312,44 @@ export function ChatWorkspace() {
       recorder.start(250);
       setRecording(true);
     } catch (err) {
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
       setChatActionError(formatMediaPermissionError(err, 'microphone'));
     }
   };
+
+  // Release any active mic stream or pending voice preview blob URL cleanly on unmount
+  useEffect(() => {
+    return () => {
+      try {
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+          recordCancelledRef.current = true;
+          mediaRecorderRef.current.stop();
+        }
+      } catch {
+        // ignore stop errors during unmount
+      }
+      if (micStreamRef.current) {
+        micStreamRef.current.getTracks().forEach((t) => t.stop());
+        micStreamRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const url = pendingVoiceNote?.url;
+    return () => {
+      if (url && url.startsWith('blob:')) {
+        try {
+          URL.revokeObjectURL(url);
+        } catch {
+          // ignore revoke error
+        }
+      }
+    };
+  }, [pendingVoiceNote?.url]);
 
   const handleToggleVoiceRecord = async () => {
     if (!currentChatId) return;
@@ -4478,7 +4787,7 @@ export function ChatWorkspace() {
                 PK CHAT · Active • Zero-Trust Secured
               </p>
               <h1 className="text-xl lg:text-2xl font-bold truncate">
-                {userProfile?.fullName || 'PK Member'}
+                {userProfile?.fullName || userAccount?.phoneNumber || 'Friend'}
               </h1>
               {userAccount?.phoneNumber && (
                 <p className="text-xs font-mono font-semibold text-[#bae6fd] dark:text-[#38bdf8] flex items-center gap-1.5 mt-0.5">
@@ -4638,9 +4947,9 @@ export function ChatWorkspace() {
                 <>
                   <p className="text-xs text-slate-500 dark:text-slate-400">Subscription Plan</p>
                   <p className="mt-2 text-lg font-bold text-slate-900 dark:text-white capitalize">
-                    {entitlement.isVipFounder
-                      ? 'VIP Founder Free'
-                      : subscription?.status || 'Trialing'}
+                    {subscription?.status === 'active'
+                      ? 'Active · $5/yr'
+                      : '1-Year Free Usage'}
                   </p>
                   <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
                     {entitlement.badgeLabel}
@@ -5586,19 +5895,49 @@ export function ChatWorkspace() {
                     </h2>
                     <p className="text-[11.5px] text-sky-100/95 truncate leading-tight mt-0.5">
                       {isGlobalAlertChannel
-                        ? isFounderGlobalAlerts
-                          ? `Worldwide Founder Feed · ${globalEmergencyAlerts.length} Verified Alert${globalEmergencyAlerts.length === 1 ? '' : 's'}`
-                          : `GPS Area (${activeCountryName}) · Official Disaster, Health & Weather Warnings`
+                        ? isGlobalAlertModeActive
+                          ? `Worldwide Feed · ${globalEmergencyAlerts.length} Alert${globalEmergencyAlerts.length === 1 ? '' : 's'}${disasterLastCheckedLabel ? ` · Checked ${disasterLastCheckedLabel}` : ''}`
+                          : `Monitoring: ${activeAlertMonitoringContext.country || activeCountryName} (${activeAlertMonitoringContext.sourceLabel}) · ${globalEmergencyAlerts.length} Alert${globalEmergencyAlerts.length === 1 ? '' : 's'}${disasterLastCheckedLabel ? ` · Checked ${disasterLastCheckedLabel}` : ''}`
                         : 'App Greetings, Birthday & Festival Wishes · PRASANTH KERANSIYA'}
                     </p>
                   </div>
                 </div>
 
                 {isGlobalAlertChannel && (
-                  <div className="shrink-0">
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <select
+                      aria-label="Filter alert feed by country or worldwide"
+                      value={alertCountrySelection}
+                      onChange={(e) => handleChatAlertCountryChange(e.target.value)}
+                      className="max-w-[118px] sm:max-w-[155px] h-[34px] px-2 rounded-lg bg-white/15 hover:bg-white/25 text-white text-[11px] font-semibold border border-white/25 focus:outline-none truncate"
+                    >
+                      <option value="AUTO" className="text-slate-900 bg-white">
+                        Auto: {consentedLocation?.countryCode || detectedNetworkCountry?.countryCode || userProfile?.countryCode || selectedCountry.code}
+                      </option>
+                      <option value="GLOBAL" className="text-slate-900 bg-white">
+                        Worldwide
+                      </option>
+                      {COUNTRIES.map((c) => (
+                        <option key={c.code} value={c.code} className="text-slate-900 bg-white">
+                          {c.name} ({c.code})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={handleManualRefreshGlobalAlerts}
+                      disabled={disasterAlertsRefreshing || tempPreviewLoading}
+                      className="w-[34px] h-[34px] min-w-[34px] min-h-[34px] flex items-center justify-center rounded-full bg-white/15 hover:bg-white/25 text-white transition-colors disabled:opacity-60"
+                      aria-label="Refresh official global alerts"
+                      title="Refresh official global alerts"
+                    >
+                      <RefreshCw
+                        className={`w-[16px] h-[16px] ${disasterAlertsRefreshing || tempPreviewLoading ? 'animate-spin' : ''}`}
+                      />
+                    </button>
                     <AlertLanguageDropdown
                       selectedCode={emergencyAlertLang}
-                      onSelect={setEmergencyAlertLang}
+                      onSelect={handleEmergencyAlertLangChange}
                       variant="header"
                       ariaLabel="Switch global alert language"
                     />
@@ -5607,21 +5946,137 @@ export function ChatWorkspace() {
               </div>
             </header>
 
+            {/* Temporary Pre-Release Country & Test Drill Toolbar (Strictly Gated Behind TEMP_TEST_CHAT_ENABLED) */}
+            {isGlobalAlertChannel && TEMP_TEST_CHAT_ENABLED && (
+              <div className="px-3 py-2 bg-sky-50/95 dark:bg-[#17232c]/95 border-b border-sky-200/80 dark:border-slate-700/80 shrink-0 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-bold text-[#0369a1] dark:text-[#38bdf8]">
+                    Pre-Release Alert Test · Country & Drill Preview (Local Only)
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {tempAlertCountryPreset && (
+                      <button
+                        type="button"
+                        onClick={() => handleEmergencyAlertLangChange(tempAlertCountryPreset.suggestedLanguage)}
+                        className="px-2 py-0.5 rounded-md text-[10.5px] font-semibold bg-white dark:bg-slate-800 border border-sky-300 dark:border-slate-600 text-[#0369a1] dark:text-[#38bdf8] hover:bg-sky-100/70 transition-colors"
+                      >
+                        Test Lang ({tempAlertCountryPreset.suggestedLanguage.toUpperCase()})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleToggleTempDrillAlerts}
+                      className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border transition-colors ${
+                        tempDrillAlerts.length > 0
+                          ? 'bg-amber-500 text-white border-amber-600 hover:bg-amber-600'
+                          : 'bg-white dark:bg-slate-800 text-amber-800 dark:text-amber-300 border-amber-300 dark:border-amber-700 hover:bg-amber-50'
+                      }`}
+                    >
+                      {tempDrillAlerts.length > 0 ? 'Clear [TEST DRILL]' : 'Inject [TEST DRILL]'}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleSelectTempAlertCountry(null)}
+                    className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border transition-colors ${
+                      !tempAlertCountryPreset
+                        ? 'bg-[#0284c7] text-white border-[#0284c7]'
+                        : 'bg-white/90 dark:bg-slate-800 text-[#000000] dark:text-slate-200 border-sky-200 dark:border-slate-700 hover:bg-sky-100/60'
+                    }`}
+                  >
+                    Live ({consentedLocation?.countryCode || userProfile?.countryCode || selectedCountry.code})
+                  </button>
+                  {TEMP_ALERT_TEST_COUNTRIES.map((preset) => {
+                    const isSelected = tempAlertCountryPreset?.code === preset.code;
+                    return (
+                      <button
+                        key={preset.code}
+                        type="button"
+                        onClick={() => handleSelectTempAlertCountry(preset)}
+                        className={`px-2 py-0.5 rounded-md text-[10.5px] font-semibold border transition-colors ${
+                          isSelected
+                            ? 'bg-[#0284c7] text-white border-[#0284c7]'
+                            : 'bg-white/90 dark:bg-slate-800 text-[#000000] dark:text-slate-200 border-sky-200 dark:border-slate-700 hover:bg-sky-100/60'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             {/* Clean Frosted-Glass Chat Message Canvas */}
             <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden pk-chat-canvas">
               {isGlobalAlertChannel ? (
                 <div className="relative z-10 p-3.5 sm:p-5 overflow-y-auto flex-1 space-y-2.5">
+                  {(disasterApiUnreachable || tempPreviewError) && (
+                    <div
+                      role="status"
+                      className="w-full max-w-[92%] sm:max-w-[78%] rounded-xl px-3 py-2 bg-amber-50/95 dark:bg-amber-950/60 border border-amber-300/80 dark:border-amber-700/70 text-[11.5px] text-amber-950 dark:text-amber-100 flex items-center justify-between gap-2"
+                    >
+                      <span className="leading-snug">
+                        {tempPreviewError
+                          ? `Alert server unreachable: ${tempPreviewError}`
+                          : 'Unable to reach the live official alert server right now. Check your connection or API host configuration and tap Retry.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleManualRefreshGlobalAlerts}
+                        className="px-2.5 py-1 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-semibold shrink-0"
+                      >
+                        Retry
+                      </button>
+                    </div>
+                  )}
+
                   {globalEmergencyAlerts.length > 0 ? (
                     <MessengerDisasterAlerts
                       variant="chat_message"
                       maxVisible={30}
-                      showAllGlobal={isFounderGlobalAlerts}
+                      showAllGlobal={isGlobalAlertModeActive}
+                      userLocation={
+                        isGlobalAlertModeActive
+                          ? null
+                          : {
+                              country: activeAlertMonitoringContext.country,
+                              countryCode: activeAlertMonitoringContext.countryCode,
+                              city: activeAlertMonitoringContext.city,
+                              region: activeAlertMonitoringContext.region,
+                              latitude: activeAlertMonitoringContext.latitude,
+                              longitude: activeAlertMonitoringContext.longitude,
+                              language: emergencyAlertLang,
+                            }
+                      }
+                      alertsOverride={effectiveAlertsOverride}
+                      allowTestDrillAlerts={TEMP_TEST_CHAT_ENABLED && tempDrillAlerts.length > 0}
                       selectedLanguage={emergencyAlertLang}
-                      onLanguageChange={setEmergencyAlertLang}
+                      onLanguageChange={handleEmergencyAlertLangChange}
                     />
                   ) : (
-                    <div className="w-fit max-w-[82%] rounded-[14px] rounded-tl-[4px] px-3 py-2 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef] text-[12.5px] leading-snug">
-                      No active verified government disaster, health, or space-weather alerts for your area right now.
+                    <div className="w-fit max-w-[88%] rounded-[14px] rounded-tl-[4px] px-3.5 py-2.5 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef] text-[12.5px] leading-snug space-y-1">
+                      <p className="font-medium">
+                        {isGlobalAlertModeActive ? (
+                          'No active verified government disaster, health, or space-weather alerts worldwide right now.'
+                        ) : (
+                          <>
+                            No active verified government disaster, health, or space-weather alerts for{' '}
+                            <span className="font-bold">{activeAlertMonitoringContext.country || activeCountryName}</span>{' '}
+                            right now.
+                          </>
+                        )}
+                      </p>
+                      <p className="text-[11px] text-[#000000]/75 dark:text-[#aebac1]">
+                        Monitoring: {activeAlertMonitoringContext.country || activeCountryName} (
+                        {activeAlertMonitoringContext.sourceLabel})
+                        {disasterLastCheckedLabel ? ` · Last checked ${disasterLastCheckedLabel}` : ''}
+                        {disasterFeedErrors.length > 0 && !disasterApiUnreachable
+                          ? ` · ${disasterFeedErrors.length} regional feed${disasterFeedErrors.length === 1 ? '' : 's'} retrying`
+                          : ''}
+                      </p>
                     </div>
                   )}
                 </div>
@@ -7521,7 +7976,7 @@ export function ChatWorkspace() {
                       ))}
                     </>
                   ) : activeEffectOverlay.type === 'hearts' ? (
-                    <PkzHeartShowerOverlay
+                    <PkChatHeartShowerOverlay
                       particles={createBlueGlassHeartShower(20, activeEffectOverlay.id)}
                       className="z-10"
                     />
@@ -7715,7 +8170,7 @@ export function ChatWorkspace() {
                       <button
                         type="button"
                         onClick={async () => {
-                          await stopLiveLocationInSupabase(loc.id);
+                          await stopLiveLocationInSupabase(loc.id, currentChatId || undefined);
                           setActiveChatLiveLocations((prev) => prev.filter((item) => item.id !== loc.id));
                         }}
                         className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold"
@@ -8701,7 +9156,7 @@ export function ChatWorkspace() {
                         // Signature Glossy Cyan-Blue 3D Glass Heart (Strictly "PK I love you" only — no Z, no Chat)
                         if (
                           displayedText.toLowerCase().includes('pk i love you') ||
-                          displayedText.toLowerCase().includes('pkz i love you') ||
+                          displayedText.toLowerCase().includes('pk chat i love you') ||
                           displayedText.trim() === '🩵'
                         ) {
                           return (
@@ -8711,7 +9166,7 @@ export function ChatWorkspace() {
                               className="flex flex-col items-center justify-center gap-1 py-1 px-2 rounded-2xl transition-transform active:scale-95"
                               title="Tap to replay glossy cyan-blue 3D glass heart shower"
                             >
-                              <PkzBlueGlassHeart size={52} filled glow />
+                              <PkChatBlueGlassHeart size={52} filled glow />
                               <span className="text-xs font-extrabold tracking-wide text-[#0369a1] dark:text-cyan-200">
                                 PK I love you
                               </span>
@@ -10128,7 +10583,7 @@ export function ChatWorkspace() {
                           title={eligible ? `${item.label} · Hold for skin tones` : `Send ${item.label}`}
                         >
                           {item.emoji === '🩵' ? (
-                            <PkzBlueGlassHeart size={24} filled glow />
+                            <PkChatBlueGlassHeart size={24} filled glow />
                           ) : (
                             <span className="pk-emoji-glyph text-2xl">{displayEmoji}</span>
                           )}
@@ -10204,7 +10659,7 @@ export function ChatWorkspace() {
                         className="px-3 py-1.5 rounded-2xl bg-gradient-to-br from-cyan-50 via-sky-100 to-blue-100 dark:from-cyan-950/60 dark:to-sky-900/60 border border-cyan-300/80 dark:border-cyan-600/50 flex flex-col items-center justify-center gap-0.5 hover:scale-[1.03] active:scale-95 transition-transform shadow-xs"
                         aria-label="Send PK I love you glossy cyan-blue 3D glass heart"
                       >
-                        <PkzBlueGlassHeart size={30} filled glow />
+                        <PkChatBlueGlassHeart size={30} filled glow />
                         <span className="text-[10px] font-extrabold text-[#0369a1] dark:text-cyan-200 leading-tight">
                           PK I love you
                         </span>
@@ -10472,7 +10927,7 @@ export function ChatWorkspace() {
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 max-h-56 overflow-y-auto pr-1">
                     {VIBER_STYLE_STICKERS.map((st) => {
                       const localizedMsg =
-                        st.key === 'pkz_love' ||
+                        st.key === 'pk_chat_love' ||
                         st.key === 'take_care' ||
                         st.key === 'thanks' ||
                         st.key === 'congrats' ||
@@ -10496,7 +10951,7 @@ export function ChatWorkspace() {
                           className={`p-2.5 rounded-2xl bg-gradient-to-br ${st.gradient} border ${st.border} flex flex-col items-center justify-center gap-1 text-center hover:scale-[1.03] active:scale-95 transition-transform shadow-xs`}
                         >
                           {st.isBlueHeart ? (
-                            <PkzBlueGlassHeart size={34} filled glow />
+                            <PkChatBlueGlassHeart size={34} filled glow />
                           ) : (
                             <span className="pk-emoji-glyph text-3xl leading-none">{st.emoji}</span>
                           )}

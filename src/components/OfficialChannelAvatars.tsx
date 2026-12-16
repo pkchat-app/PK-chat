@@ -30,7 +30,7 @@ export function PkChatOfficialAvatar({
   return (
     <div className={`relative inline-flex shrink-0 ${className}`}>
       <div
-        className={`${cfg.box} rounded-full overflow-hidden bg-white border-2 border-[#38bdf8] shadow-xs flex items-center justify-center`}
+        className={`${cfg.box} aspect-square rounded-xl overflow-hidden bg-black shadow-xs flex items-center justify-center`}
         aria-label="PK Chat Official brand logo"
       >
         {!imgFailed ? (
@@ -38,7 +38,7 @@ export function PkChatOfficialAvatar({
             src={BRAND_LOGO_URL}
             alt="PK Chat Official Logo"
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover"
+            className="w-full h-full object-contain"
           />
         ) : (
           <PkUnityEmblemSvg size={cfg.px} className="w-full h-full" />

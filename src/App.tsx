@@ -66,11 +66,11 @@ function PkChatRouter() {
         className="min-h-[100dvh] w-full flex flex-col items-center justify-center bg-[#0A192F] text-white px-6 select-none"
       >
         <div className="flex flex-col items-center gap-5">
-          <div className="w-24 h-24 rounded-3xl overflow-hidden shadow-2xl ring-2 ring-sky-400/40 bg-[#0A192F]">
+          <div className="w-24 h-24 aspect-square rounded-2xl overflow-hidden shadow-2xl bg-black">
             <img
               src={BRAND_LOGO_URL}
               alt="PK Chat"
-              className="w-full h-full object-cover"
+              className="w-full h-full object-contain"
             />
           </div>
           <div className="text-center space-y-1">
@@ -125,10 +125,6 @@ function PkChatRouter() {
               void startTrialWithLanguage({
                 languageCode: appLanguage || 'en',
                 languageName: appLanguageName || 'English',
-                fullName:
-                  (typeof supabaseUser?.user_metadata?.full_name === 'string'
-                    ? supabaseUser.user_metadata.full_name
-                    : undefined) || undefined,
               })
             }
             className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold transition-colors"

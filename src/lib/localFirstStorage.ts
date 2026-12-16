@@ -6,16 +6,66 @@ const STORE_MESSAGES = 'messages';
 const STORE_CALLS = 'calls';
 const STORE_ACKS = 'delivery_acks';
 
-const LS_MESSAGES_KEY = 'pkchat_local_first_messages_v1';
-const LS_CALLS_KEY = 'pkchat_local_first_calls_v1';
-const LS_ACKS_KEY = 'pkchat_local_delivery_acks_v1';
+const LS_MESSAGES_KEY_PREFIX = 'pkchat_local_first_messages_v1';
+const LS_CALLS_KEY_PREFIX = 'pkchat_local_first_calls_v1';
+const LS_ACKS_KEY_PREFIX = 'pkchat_local_delivery_acks_v1';
 
 const MAX_LOCAL_MESSAGES = 1500;
 const MAX_LOCAL_CALLS = 300;
 const MAX_ACK_RECORDS = 2000;
 
+let activeVaultOwnerUid: string | null = null;
+
+function sanitizeVaultOwner(uid?: string | null): string {
+  const trimmed = String(uid || '').trim();
+  if (!trimmed || trimmed === 'pkchat_local_user') return 'anon';
+  return trimmed.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || 'anon';
+}
+
+function getScopedMessagesKey(ownerUid?: string | null): string {
+  return `${LS_MESSAGES_KEY_PREFIX}:${sanitizeVaultOwner(ownerUid ?? activeVaultOwnerUid)}`;
+}
+
+function getScopedCallsKey(ownerUid?: string | null): string {
+  return `${LS_CALLS_KEY_PREFIX}:${sanitizeVaultOwner(ownerUid ?? activeVaultOwnerUid)}`;
+}
+
+function getScopedAcksKey(ownerUid?: string | null): string {
+  return `${LS_ACKS_KEY_PREFIX}:${sanitizeVaultOwner(ownerUid ?? activeVaultOwnerUid)}`;
+}
+
+export function setLocalVaultOwnerUid(uid: string | null): void {
+  const clean = typeof uid === 'string' && uid.trim() && uid !== 'pkchat_local_user' ? uid.trim() : null;
+  activeVaultOwnerUid = clean;
+}
+
+export function getLocalVaultOwnerUid(): string | null {
+  return activeVaultOwnerUid;
+}
+
+function recordBelongsToOwner(
+  record: {
+    ownerUid?: string;
+    senderId?: string;
+    callerId?: string;
+    participantIds?: string[];
+  },
+  ownerUid: string | null
+): boolean {
+  if (!ownerUid || ownerUid === 'pkchat_local_user') {
+    return !record.ownerUid || record.ownerUid === 'anon';
+  }
+  if (record.ownerUid && record.ownerUid !== 'anon') {
+    return record.ownerUid === ownerUid;
+  }
+  if (record.senderId === ownerUid || record.callerId === ownerUid) return true;
+  if (Array.isArray(record.participantIds) && record.participantIds.includes(ownerUid)) return true;
+  return false;
+}
+
 export interface DeliveryAckRecord {
   recordId: string;
+  ownerUid?: string;
   kind: 'message' | 'call';
   savedLocallyAtMs: number;
   ackEmittedAtMs: number;
@@ -163,50 +213,76 @@ export function mergeMessageListsSafely(
   return Array.from(byId.values());
 }
 
-function writeMessageToLocalStorage(msg: ChatMessage): boolean {
-  const existing = readLsArray<ChatMessage>(LS_MESSAGES_KEY);
+type ScopedChatMessage = ChatMessage & { ownerUid?: string };
+type ScopedCallRecord = CallRecord & { ownerUid?: string };
+
+function writeMessageToLocalStorage(msg: ChatMessage, ownerUid?: string | null): boolean {
+  const resolvedOwner = ownerUid ?? activeVaultOwnerUid;
+  const key = getScopedMessagesKey(resolvedOwner);
+  const existing = readLsArray<ScopedChatMessage>(key);
   const idx = existing.findIndex((m) => m.messageId === msg.messageId);
   const next = [...existing];
+  const tagged: ScopedChatMessage = {
+    ...msg,
+    ownerUid: resolvedOwner || 'anon',
+  };
   if (idx >= 0) {
-    next[idx] = mergeMessageRecord(next[idx], msg);
+    next[idx] = { ...mergeMessageRecord(next[idx], tagged), ownerUid: tagged.ownerUid };
   } else {
-    next.push(msg);
+    next.push(tagged);
   }
   const trimmed = next.slice(-MAX_LOCAL_MESSAGES);
-  return writeLsArray(LS_MESSAGES_KEY, trimmed);
+  return writeLsArray(key, trimmed);
 }
 
-function writeCallToLocalStorage(call: CallRecord): boolean {
-  const existing = readLsArray<CallRecord>(LS_CALLS_KEY);
+function writeCallToLocalStorage(call: CallRecord, ownerUid?: string | null): boolean {
+  const resolvedOwner = ownerUid ?? activeVaultOwnerUid;
+  const key = getScopedCallsKey(resolvedOwner);
+  const existing = readLsArray<ScopedCallRecord>(key);
   const idx = existing.findIndex((c) => c.callId === call.callId);
   const next = [...existing];
+  const tagged: ScopedCallRecord = {
+    ...call,
+    ownerUid: resolvedOwner || 'anon',
+  };
   if (idx >= 0) {
-    next[idx] = { ...next[idx], ...call };
+    next[idx] = { ...next[idx], ...tagged };
   } else {
-    next.unshift(call);
+    next.unshift(tagged);
   }
   const trimmed = next.slice(0, MAX_LOCAL_CALLS);
-  return writeLsArray(LS_CALLS_KEY, trimmed);
+  return writeLsArray(key, trimmed);
 }
 
 function writeAckToLocalStorage(ack: DeliveryAckRecord): void {
-  const existing = readLsArray<DeliveryAckRecord>(LS_ACKS_KEY);
+  const resolvedOwner = ack.ownerUid || activeVaultOwnerUid;
+  const key = getScopedAcksKey(resolvedOwner);
+  const existing = readLsArray<DeliveryAckRecord>(key);
   const idx = existing.findIndex((a) => a.recordId === ack.recordId);
   const next = [...existing];
+  const tagged = { ...ack, ownerUid: resolvedOwner || 'anon' };
   if (idx >= 0) {
-    next[idx] = { ...next[idx], ...ack };
+    next[idx] = { ...next[idx], ...tagged };
   } else {
-    next.push(ack);
+    next.push(tagged);
   }
-  writeLsArray(LS_ACKS_KEY, next.slice(-MAX_ACK_RECORDS));
+  writeLsArray(key, next.slice(-MAX_ACK_RECORDS));
 }
 
 /**
  * Step 3A: Save incoming or outgoing message locally on the device FIRST (IndexedDB + localStorage mirror).
  * Returns true strictly when local device persistence succeeded.
  */
-export async function saveLocalFirstMessage(msg: ChatMessage): Promise<boolean> {
+export async function saveLocalFirstMessage(
+  msg: ChatMessage,
+  ownerUid?: string | null
+): Promise<boolean> {
   if (!msg || !msg.messageId || !msg.chatId) return false;
+  const resolvedOwner = ownerUid ?? activeVaultOwnerUid;
+  const taggedMsg: ScopedChatMessage = {
+    ...msg,
+    ownerUid: resolvedOwner || 'anon',
+  };
 
   let idbSaved = false;
   try {
@@ -218,7 +294,11 @@ export async function saveLocalFirstMessage(msg: ChatMessage): Promise<boolean> 
           const store = tx.objectStore(STORE_MESSAGES);
           const getReq = store.get(msg.messageId);
           getReq.onsuccess = () => {
-            const merged = mergeMessageRecord(getReq.result as ChatMessage | undefined, msg);
+            const existing = getReq.result as ScopedChatMessage | undefined;
+            const merged: ScopedChatMessage = {
+              ...mergeMessageRecord(existing, taggedMsg),
+              ownerUid: existing?.ownerUid || taggedMsg.ownerUid,
+            };
             store.put(merged);
           };
           tx.oncomplete = () => resolve(true);
@@ -233,44 +313,55 @@ export async function saveLocalFirstMessage(msg: ChatMessage): Promise<boolean> 
     idbSaved = false;
   }
 
-  const lsSaved = writeMessageToLocalStorage(msg);
+  const lsSaved = writeMessageToLocalStorage(msg, resolvedOwner);
   return idbSaved || lsSaved;
 }
 
-export async function saveLocalFirstMessagesBatch(msgs: ChatMessage[]): Promise<number> {
+export async function saveLocalFirstMessagesBatch(
+  msgs: ChatMessage[],
+  ownerUid?: string | null
+): Promise<number> {
   if (!Array.isArray(msgs) || msgs.length === 0) return 0;
   let saved = 0;
   for (const m of msgs) {
     if (m?.messageId && m?.chatId) {
-      const ok = await saveLocalFirstMessage(m);
+      const ok = await saveLocalFirstMessage(m, ownerUid);
       if (ok) saved += 1;
     }
   }
   return saved;
 }
 
-export async function loadLocalFirstMessages(chatId?: string): Promise<ChatMessage[]> {
+export async function loadLocalFirstMessages(
+  chatId?: string,
+  ownerUid?: string | null
+): Promise<ChatMessage[]> {
+  const targetOwner = ownerUid !== undefined ? ownerUid : activeVaultOwnerUid;
+  if (!targetOwner || targetOwner === 'pkchat_local_user') {
+    return [];
+  }
   const byId = new Map<string, ChatMessage>();
 
-  // 1. Seed from localStorage mirror first
-  for (const m of readLsArray<ChatMessage>(LS_MESSAGES_KEY)) {
+  // 1. Seed strictly from the requested user's scoped localStorage mirror
+  for (const m of readLsArray<ScopedChatMessage>(getScopedMessagesKey(targetOwner))) {
     if (!m?.messageId) continue;
     if (chatId && m.chatId !== chatId) continue;
+    if (!recordBelongsToOwner(m, targetOwner)) continue;
     byId.set(m.messageId, m);
   }
 
-  // 2. Merge IndexedDB records (higher capacity & full fidelity)
+  // 2. Merge IndexedDB records filtered strictly to this authenticated user
   try {
     const db = await openLocalVaultDb();
     if (db) {
-      const idbItems = await new Promise<ChatMessage[]>((resolve) => {
+      const idbItems = await new Promise<ScopedChatMessage[]>((resolve) => {
         try {
           const tx = db.transaction(STORE_MESSAGES, 'readonly');
           const store = tx.objectStore(STORE_MESSAGES);
           const req = chatId
             ? store.index('chatId').getAll(chatId)
             : store.getAll();
-          req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ChatMessage[]) : []);
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ScopedChatMessage[]) : []);
           req.onerror = () => resolve([]);
         } catch {
           resolve([]);
@@ -278,6 +369,7 @@ export async function loadLocalFirstMessages(chatId?: string): Promise<ChatMessa
       });
       for (const m of idbItems) {
         if (!m?.messageId) continue;
+        if (!recordBelongsToOwner(m, targetOwner)) continue;
         byId.set(m.messageId, mergeMessageRecord(byId.get(m.messageId), m));
       }
     }
@@ -296,8 +388,16 @@ export async function loadLocalFirstMessages(chatId?: string): Promise<ChatMessa
  * Step 3B: Save incoming or outgoing call log locally on the device FIRST.
  * Returns true strictly when local device persistence succeeded.
  */
-export async function saveLocalFirstCall(call: CallRecord): Promise<boolean> {
+export async function saveLocalFirstCall(
+  call: CallRecord,
+  ownerUid?: string | null
+): Promise<boolean> {
   if (!call || !call.callId) return false;
+  const resolvedOwner = ownerUid ?? activeVaultOwnerUid;
+  const taggedCall: ScopedCallRecord = {
+    ...call,
+    ownerUid: resolvedOwner || 'anon',
+  };
 
   let idbSaved = false;
   try {
@@ -309,8 +409,12 @@ export async function saveLocalFirstCall(call: CallRecord): Promise<boolean> {
           const store = tx.objectStore(STORE_CALLS);
           const getReq = store.get(call.callId);
           getReq.onsuccess = () => {
-            const existing = getReq.result as CallRecord | undefined;
-            store.put(existing ? { ...existing, ...call } : call);
+            const existing = getReq.result as ScopedCallRecord | undefined;
+            store.put(
+              existing
+                ? { ...existing, ...taggedCall, ownerUid: existing.ownerUid || taggedCall.ownerUid }
+                : taggedCall
+            );
           };
           tx.oncomplete = () => resolve(true);
           tx.onerror = () => resolve(false);
@@ -324,36 +428,60 @@ export async function saveLocalFirstCall(call: CallRecord): Promise<boolean> {
     idbSaved = false;
   }
 
-  const lsSaved = writeCallToLocalStorage(call);
+  const lsSaved = writeCallToLocalStorage(call, resolvedOwner);
   return idbSaved || lsSaved;
 }
 
-export async function loadLocalFirstCalls(): Promise<CallRecord[]> {
+export async function loadLocalFirstCalls(ownerUid?: string | null): Promise<CallRecord[]> {
+  const targetOwner = ownerUid !== undefined ? ownerUid : activeVaultOwnerUid;
+  if (!targetOwner || targetOwner === 'pkchat_local_user') {
+    return [];
+  }
   const byId = new Map<string, CallRecord>();
-  for (const c of readLsArray<CallRecord>(LS_CALLS_KEY)) {
-    if (c?.callId) byId.set(c.callId, c);
+  for (const c of readLsArray<ScopedCallRecord>(getScopedCallsKey(targetOwner))) {
+    if (c?.callId && recordBelongsToOwner(c, targetOwner)) {
+      byId.set(c.callId, c);
+    }
   }
   try {
     const db = await openLocalVaultDb();
     if (db) {
-      const idbCalls = await new Promise<CallRecord[]>((resolve) => {
+      const idbCalls = await new Promise<ScopedCallRecord[]>((resolve) => {
         try {
           const tx = db.transaction(STORE_CALLS, 'readonly');
           const req = tx.objectStore(STORE_CALLS).getAll();
-          req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as CallRecord[]) : []);
+          req.onsuccess = () => resolve(Array.isArray(req.result) ? (req.result as ScopedCallRecord[]) : []);
           req.onerror = () => resolve([]);
         } catch {
           resolve([]);
         }
       });
       for (const c of idbCalls) {
-        if (c?.callId) byId.set(c.callId, { ...(byId.get(c.callId) || {}), ...c });
+        if (c?.callId && recordBelongsToOwner(c, targetOwner)) {
+          byId.set(c.callId, { ...(byId.get(c.callId) || {}), ...c });
+        }
       }
     }
   } catch {
     // Non-fatal
   }
   return Array.from(byId.values()).slice(0, MAX_LOCAL_CALLS);
+}
+
+/**
+ * Clears active in-memory owner binding and removes legacy un-scoped local vault keys
+ * on sign-out so a subsequent account on the same device never inherits another user's messages or calls.
+ */
+export function clearLocalVaultSessionOnSignOut(): void {
+  activeVaultOwnerUid = null;
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(LS_MESSAGES_KEY_PREFIX);
+    window.localStorage.removeItem(LS_CALLS_KEY_PREFIX);
+    window.localStorage.removeItem(LS_ACKS_KEY_PREFIX);
+  } catch {
+    // Non-fatal
+  }
 }
 
 async function recordDeliveryAckLocally(ack: DeliveryAckRecord): Promise<void> {

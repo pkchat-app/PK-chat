@@ -110,8 +110,8 @@ export function AppLockOverlay() {
             rp: { name: 'PK Chat App Lock' },
             user: {
               id: new TextEncoder().encode(userProfile?.uid || 'pk_user'),
-              name: userProfile?.fullName || 'PK Chat User',
-              displayName: userProfile?.fullName || 'PK Chat User',
+              name: userProfile?.fullName || 'Friend',
+              displayName: userProfile?.fullName || 'Friend',
             },
             pubKeyCredParams: [{ alg: -7, type: 'public-key' }],
             authenticatorSelection: {
@@ -142,11 +142,11 @@ export function AppLockOverlay() {
   return (
     <div className="fixed inset-0 z-50 bg-[radial-gradient(circle_at_top,rgba(2,132,199,0.42),rgba(7,22,42,0.94)_65%)] backdrop-blur-xl flex items-center justify-center p-4">
       <div className="max-w-sm w-full rounded-[32px] pk-glass-marble p-6 sm:p-7 text-center shadow-2xl">
-        <div className="relative w-16 h-16 rounded-2xl mx-auto mb-3 bg-[#01123A] p-0.5 ring-2 ring-[#38bdf8]/80 shadow-[0_0_24px_rgba(56,189,248,0.4)]">
+        <div className="relative w-16 h-16 aspect-square rounded-2xl mx-auto mb-3 bg-black shadow-[0_0_24px_rgba(56,189,248,0.4)]">
           <img
             src={BRAND_LOGO_URL}
             alt="PK Chat"
-            className="w-full h-full rounded-[14px] object-cover"
+            className="w-full h-full rounded-2xl object-contain"
             referrerPolicy="no-referrer"
           />
           <span className="absolute -bottom-1.5 -right-1.5 w-6 h-6 rounded-full bg-[#0284c7] text-white border-2 border-white dark:border-slate-900 flex items-center justify-center shadow">
