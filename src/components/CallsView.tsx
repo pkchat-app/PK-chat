@@ -6,15 +6,19 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   ArrowUpRight,
+  Ban,
   BellPlus,
+  Calendar,
   Captions,
   CheckCircle2,
   Delete,
   Disc,
+  Edit3,
   Eye,
   EyeOff,
   Globe,
   Grid,
+  Info,
   Link2,
   MapPin,
   MessageSquare,
@@ -34,6 +38,7 @@ import {
   Square,
   Sun,
   Trash2,
+  UserPlus,
   Video,
   VideoOff,
   Volume2,
@@ -49,6 +54,7 @@ import {
   subscribeCallPeerSignalsFromRtdb,
 } from '../lib/realtimeDb';
 import { fetchProfileFromSupabase } from '../lib/supabaseRealtime';
+import { COUNTRIES, LANGUAGES } from '../data/constants';
 import { WORLD_LANGUAGES_CATALOG, findWorldLanguage } from '../data/worldLanguages';
 import { usePkChat } from '../context/PkChatContext';
 import { useAppI18n } from '../lib/i18n';
@@ -101,8 +107,13 @@ import {
   stopAndReleaseMediaStream,
 } from '../lib/mediaCallEngine';
 import { resolveOrderedCallParticipants } from '../lib/callSignaling';
-import { isValidVerifiedPhone } from '../lib/phoneAuth';
-import { getDialpadContactsStorageKey } from '../lib/pkLocalProfile';
+import { isValidVerifiedPhone, normalizePhoneToE164 } from '../lib/phoneAuth';
+import {
+  extractNormalizedPhoneDigits,
+  findMatchingSavedContact,
+  getContactPhoneE164,
+  getDialpadContactsStorageKey,
+} from '../lib/pkLocalProfile';
 import { isTempTestContactUid } from '../lib/tempTestChat';
 import { LiveCallTurnEntry, SpeakingSpeedOption } from '../types/pkchat';
 
@@ -151,7 +162,10 @@ export function CallsView() {
     startCall,
     updateCallStatus,
     contacts,
+    saveOrUpdateContact,
+    toggleBlockContact,
     directoryProfiles,
+    selectedCountry,
     lookupUserByPhone,
     startDirectChat,
     setActiveChat,
@@ -174,17 +188,56 @@ export function CallsView() {
   const [cameraFacing, setCameraFacing] = useState<'front' | 'back'>('front');
   const [switchingCamera, setSwitchingCamera] = useState(false);
   const [dialNumber, setDialNumber] = useState('');
-  const [showDialPad, setShowDialPad] = useState(!isVideo);
+  const [showDialPad, setShowDialPad] = useState(false);
+  const [selectedCallInfoTarget, setSelectedCallInfoTarget] = useState<{
+    peerUid?: string;
+    name: string;
+    phone: string;
+    avatar?: string;
+    about?: string;
+    country?: string;
+    matchedContactId?: string;
+  } | null>(null);
+  const [callInfoShowDetails, setCallInfoShowDetails] = useState(false);
+  const [showCallContactSheet, setShowCallContactSheet] = useState(false);
+  const [callContactId, setCallContactId] = useState<string | null>(null);
+  const [callContactUid, setCallContactUid] = useState<string | null>(null);
+  const [callContactName, setCallContactName] = useState('');
+  const [callContactCountry, setCallContactCountry] = useState(selectedCountry.name || COUNTRIES[0].name);
+  const [callContactDialCode, setCallContactDialCode] = useState(selectedCountry.dialCode || '+94');
+  const [callContactPhone, setCallContactPhone] = useState('');
+  const [callContactLang, setCallContactLang] = useState('en');
+  const [callContactError, setCallContactError] = useState<string | null>(null);
+  const [callContactBusy, setCallContactBusy] = useState(false);
 
   useEffect(() => {
     if (callState !== 'idle') return;
     if (activeScreen === 'audio_call') {
-      setShowDialPad(true);
       setCameraOff(true);
     } else if (activeScreen === 'video_call') {
       setCameraOff(false);
     }
   }, [activeScreen, callState]);
+
+  useEffect(() => {
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key !== 'Escape') return;
+      if (showCallContactSheet && !callContactBusy) {
+        setShowCallContactSheet(false);
+        return;
+      }
+      if (selectedCallInfoTarget) {
+        setSelectedCallInfoTarget(null);
+        setCallInfoShowDetails(false);
+        return;
+      }
+      if (showDialPad) {
+        setShowDialPad(false);
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [callContactBusy, selectedCallInfoTarget, showCallContactSheet, showDialPad]);
 
   useEffect(() => {
     const onCallsMode = (ev: Event) => {
@@ -228,38 +281,43 @@ export function CallsView() {
   >([]);
 
   useEffect(() => {
-    try {
-      const storageKey = getDialpadContactsStorageKey(userProfile?.uid);
-      if (!storageKey) {
+    const loadDialCache = () => {
+      try {
+        const storageKey = getDialpadContactsStorageKey(userProfile?.uid);
+        if (!storageKey) {
+          setSavedDialContacts([]);
+          return;
+        }
+        const raw = localStorage.getItem(storageKey);
+        if (!raw) {
+          setSavedDialContacts([]);
+          return;
+        }
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) {
+          setSavedDialContacts([]);
+          return;
+        }
+        setSavedDialContacts(
+          parsed
+            .filter((item): item is { id?: string; name?: string; phone?: string } => Boolean(item && typeof item === 'object'))
+            .map((item, idx) => ({
+              id:
+                typeof item.id === 'string' && item.id.trim()
+                  ? item.id.trim()
+                  : `dc_local_${idx}_${String(item.phone || item.name || idx).replace(/\W+/g, '')}`,
+              name: String(item.name || 'Saved Contact').trim(),
+              phone: String(item.phone || '').trim(),
+            }))
+            .filter((item) => Boolean(item.phone || item.name))
+        );
+      } catch {
         setSavedDialContacts([]);
-        return;
       }
-      const raw = localStorage.getItem(storageKey);
-      if (!raw) {
-        setSavedDialContacts([]);
-        return;
-      }
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        setSavedDialContacts([]);
-        return;
-      }
-      setSavedDialContacts(
-        parsed
-          .filter((item): item is { id?: string; name?: string; phone?: string } => Boolean(item && typeof item === 'object'))
-          .map((item, idx) => ({
-            id:
-              typeof item.id === 'string' && item.id.trim()
-                ? item.id.trim()
-                : `dc_local_${idx}_${String(item.phone || item.name || idx).replace(/\W+/g, '')}`,
-            name: String(item.name || 'Saved Contact').trim(),
-            phone: String(item.phone || '').trim(),
-          }))
-          .filter((item) => Boolean(item.phone || item.name))
-      );
-    } catch {
-      setSavedDialContacts([]);
-    }
+    };
+    loadDialCache();
+    window.addEventListener('pkchat-contacts-updated', loadDialCache);
+    return () => window.removeEventListener('pkchat-contacts-updated', loadDialCache);
   }, [userProfile?.uid]);
   const [dialSearchQuery, setDialSearchQuery] = useState('');
   const [dialerPickerTab, setDialerPickerTab] = useState<'keypad' | 'contacts'>('keypad');
@@ -789,6 +847,10 @@ export function CallsView() {
           audio: true,
           video: captureVideo,
         });
+        if (isUnmountedRef.current || callPhaseRef.current === 'idle') {
+          recordStream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
         recorderOwnStreamRef.current = recordStream;
         createdOwnStream = true;
       }
@@ -4465,11 +4527,22 @@ export function CallsView() {
                     (rec.status === 'ended' && (rec.durationSeconds || 0) === 0));
                 const peerUid = rec.participantIds.find((id) => id !== userProfile?.uid);
                 const peerProf = peerUid ? directoryProfiles.find((p) => p.uid === peerUid) : undefined;
-                const peerPhone = sanitizeCallPhone(isOutgoing ? rec.targetPhone : rec.callerPhone);
+                const rawPeerPhone = sanitizeCallPhone(isOutgoing ? rec.targetPhone : rec.callerPhone);
+                const matchedSaved = findMatchingSavedContact(contacts, {
+                  uid: peerUid,
+                  phone: rawPeerPhone,
+                });
+                const savedE164 = getContactPhoneE164(matchedSaved);
+                const peerPhone =
+                  savedE164 ||
+                  (rawPeerPhone
+                    ? normalizePhoneToE164(rawPeerPhone, selectedCountry.dialCode || '+94')
+                    : '');
                 const displayName = sanitizeCallLabel(
-                  isOutgoing
-                    ? rec.targetName || peerProf?.fullName || peerPhone || 'PK Chat Contact'
-                    : rec.callerName || peerProf?.fullName || peerPhone || 'PK Chat Caller'
+                  matchedSaved?.displayName ||
+                    (isOutgoing
+                      ? rec.targetName || peerProf?.fullName || peerPhone || 'PK Chat Contact'
+                      : rec.callerName || peerProf?.fullName || peerPhone || 'PK Chat Caller')
                 );
                 const timeLabel = rec.createdAt
                   ? new Date(
@@ -4487,7 +4560,37 @@ export function CallsView() {
                 return (
                   <div
                     key={`call_rec_${rec.callId || idx}_${idx}`}
-                    className="min-h-[68px] h-[68px] px-4 py-2 flex items-center justify-between gap-3 hover:bg-slate-50 dark:hover:bg-[#202C33]/70 transition-colors"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setCallInfoShowDetails(false);
+                      setSelectedCallInfoTarget({
+                        peerUid,
+                        name: displayName,
+                        phone: peerPhone,
+                        avatar: peerProf?.avatarUrl,
+                        about: peerProf?.about,
+                        country: matchedSaved?.country || peerProf?.country,
+                        matchedContactId: matchedSaved?.id,
+                      });
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setCallInfoShowDetails(false);
+                        setSelectedCallInfoTarget({
+                          peerUid,
+                          name: displayName,
+                          phone: peerPhone,
+                          avatar: peerProf?.avatarUrl,
+                          about: peerProf?.about,
+                          country: matchedSaved?.country || peerProf?.country,
+                          matchedContactId: matchedSaved?.id,
+                        });
+                      }
+                    }}
+                    aria-label={`View call info for ${displayName}`}
+                    className="min-h-[68px] h-[68px] px-4 py-2 flex items-center justify-between gap-3 cursor-pointer hover:bg-slate-50 dark:hover:bg-[#202C33]/70 transition-colors"
                   >
                     <div className="flex items-center gap-3.5 min-w-0 flex-1">
                       <UserAvatar src={peerProf?.avatarUrl} name={displayName} size="md" className="!w-[48px] !h-[48px]" />
@@ -4528,7 +4631,8 @@ export function CallsView() {
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setActiveScreen('audio_call');
                           void handleStartLiveCall(
                             {
@@ -4547,7 +4651,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setActiveScreen('video_call');
                           void handleStartLiveCall(
                             {
@@ -4698,11 +4803,19 @@ export function CallsView() {
         </div>
       )}
 
-      {/* Clean & Minimal Mobile Dial Pad (0-9 keys, clear/backspace, voice & video call) + Contacts Switcher */}
+      {/* WhatsApp-style Dial Pad Modal / Bottom Sheet */}
       {showDialPad && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Dial pad and contacts"
+          onClick={() => setShowDialPad(false)}
+          className="fixed inset-0 z-[72] bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+        <div
           id="pk-dialer-section"
-          className="relative overflow-hidden p-4 sm:p-5 rounded-[28px] pk-glass-marble dark:bg-[#111B21]/92 dark:border-[#222E35] w-full max-w-[360px] mx-auto space-y-3"
+          onClick={(e) => e.stopPropagation()}
+          className="relative overflow-hidden p-4 sm:p-5 rounded-t-[28px] sm:rounded-[28px] pk-glass-marble dark:bg-[#111B21]/96 dark:border-[#222E35] w-full max-w-[380px] max-h-[90vh] overflow-y-auto space-y-3 shadow-2xl"
         >
           <div className="relative z-10 space-y-3">
           {/* Clean Header: Dial Pad / Contacts Switcher + Clear & Close */}
@@ -4755,8 +4868,8 @@ export function CallsView() {
             </div>
           </div>
 
-          {/* Clean Number Display with Backspace */}
-          <div className="max-w-[296px] mx-auto space-y-2">
+          {/* Clean Number Display with Backspace + Quick Save Contact */}
+          <div className="max-w-[306px] mx-auto space-y-2">
             <div className="flex items-center gap-1 px-2.5 py-1.5 rounded-2xl bg-sky-50/85 dark:bg-[#202C33] border border-sky-200/80 dark:border-[#2A3942]">
               <input
                 id="dial-input"
@@ -4778,6 +4891,45 @@ export function CallsView() {
               )}
             </div>
 
+            {dialNumber.replace(/\D/g, '').length >= 6 && (() => {
+              const normalizedDial = normalizePhoneToE164(
+                dialNumber,
+                selectedCountry.dialCode || '+94'
+              );
+              const existingMatch = findMatchingSavedContact(contacts, { phone: normalizedDial });
+              return (
+                <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
+                  <span className="font-mono text-[#0369a1] dark:text-[#7dd3fc] truncate">
+                    {existingMatch ? `${existingMatch.displayName} · ` : ''}
+                    {normalizedDial}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const matchedCountry =
+                        COUNTRIES.find(
+                          (c) =>
+                            c.name.toLowerCase() === (existingMatch?.country || '').toLowerCase()
+                        ) || selectedCountry;
+                      setCallContactId(existingMatch?.id || null);
+                      setCallContactUid(existingMatch?.contactUid || null);
+                      setCallContactName(existingMatch?.displayName || '');
+                      setCallContactCountry(matchedCountry.name);
+                      setCallContactDialCode(matchedCountry.dialCode || '+94');
+                      setCallContactPhone(normalizedDial);
+                      setCallContactLang(existingMatch?.preferredLanguage || 'en');
+                      setCallContactError(null);
+                      setShowCallContactSheet(true);
+                    }}
+                    className="inline-flex items-center gap-1 font-bold text-[#0284C7] dark:text-[#38BDF8] hover:underline shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>{existingMatch ? 'Edit contact' : 'Add to contacts'}</span>
+                  </button>
+                </div>
+              );
+            })()}
+
             {dialerPickerTab === 'contacts' && (
               <div className="relative">
                 <Search className="w-3.5 h-3.5 text-[#54656F] dark:text-[#8696A0] absolute left-3 top-2.5 pointer-events-none" />
@@ -4794,7 +4946,7 @@ export function CallsView() {
           </div>
 
           {saveContactNotice && (
-            <div className="max-w-[296px] mx-auto px-3 py-1.5 rounded-xl bg-sky-100/85 dark:bg-sky-950/70 border border-[#38BDF8]/50 flex items-center justify-between gap-2 text-[11px] text-[#0C4A6E] dark:text-[#E0F2FE] font-semibold">
+            <div className="max-w-[306px] mx-auto px-3 py-1.5 rounded-xl bg-sky-100/85 dark:bg-sky-950/70 border border-[#38BDF8]/50 flex items-center justify-between gap-2 text-[11px] text-[#0C4A6E] dark:text-[#E0F2FE] font-semibold">
               <span className="truncate">{saveContactNotice}</span>
               <button
                 type="button"
@@ -4931,7 +5083,10 @@ export function CallsView() {
                   >
                     <button
                       type="button"
-                      onClick={() => setDialNumber(contact.phone)}
+                      onClick={() => {
+                        setDialNumber(contact.phone);
+                        setDialerPickerTab('keypad');
+                      }}
                       className="min-w-0 text-left flex-1"
                       title="Load number into dial pad"
                     >
@@ -4945,7 +5100,8 @@ export function CallsView() {
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setDialNumber(contact.phone);
                           setActiveScreen('audio_call');
                           setShowDialPad(false);
@@ -4959,7 +5115,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setDialNumber(contact.phone);
                           setActiveScreen('video_call');
                           setShowDialPad(false);
@@ -4973,7 +5130,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
+                        onClick={async (e) => {
+                          e.stopPropagation();
                           setDialNumber(contact.phone);
                           try {
                             const found = await lookupUserByPhone(contact.phone);
@@ -5012,7 +5170,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           const next = savedDialContacts.filter((c) => c.id !== contact.id);
                           setSavedDialContacts(next);
                           try {
@@ -5038,29 +5197,38 @@ export function CallsView() {
                     (contact) =>
                       !q ||
                       contact.displayName.toLowerCase().includes(q) ||
-                      (contact.phoneMasked || '').toLowerCase().includes(q) ||
+                      (getContactPhoneE164(contact) || contact.phoneMasked || '').toLowerCase().includes(q) ||
                       contact.country.toLowerCase().includes(q)
                   )
                   .map((contact, idx) => {
                   const prof = directoryProfiles.find((p) => p.uid === contact.contactUid);
                   const isContactOnline = prof?.onlineStatus === 'online';
+                  const contactPhone = getContactPhoneE164(contact);
                   return (
                   <div
                     key={`contact_${contact.id || contact.contactUid || idx}_${idx}`}
-                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/55 dark:bg-slate-950/45 backdrop-blur-md border border-white/75 dark:border-slate-800 text-xs"
+                    onClick={() => {
+                      if (contactPhone) {
+                        setDialNumber(contactPhone);
+                        setDialerPickerTab('keypad');
+                      }
+                    }}
+                    className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-white/55 dark:bg-slate-950/45 backdrop-blur-md border border-white/75 dark:border-slate-800 text-xs cursor-pointer hover:bg-sky-50/80 dark:hover:bg-[#202C33]"
                   >
                     <div className="min-w-0 flex-1">
                       <p className="font-semibold text-slate-900 dark:text-white truncate">
                         {contact.displayName}
                       </p>
                       <p className="text-[11px] text-[#0284c7] dark:text-[#38bdf8] truncate">
+                        {contactPhone ? `${contactPhone} · ` : ''}
                         {contact.country} · {isContactOnline ? 'Online' : 'last seen today'}
                       </p>
                     </div>
                     <div className="flex items-center gap-1 shrink-0">
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setShowDialPad(false);
                           const savedMatch = savedDialContacts.find(
                             (item) =>
@@ -5072,6 +5240,7 @@ export function CallsView() {
                             {
                               label: sanitizeCallLabel(contact.displayName),
                               number: sanitizeCallPhone(
+                                contactPhone ||
                                 savedMatch?.phone ||
                                 contact.phoneMasked ||
                                 dialNumber.trim()
@@ -5090,7 +5259,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={() => {
+                        onClick={(e) => {
+                          e.stopPropagation();
                           setShowDialPad(false);
                           const savedMatch = savedDialContacts.find(
                             (item) =>
@@ -5102,6 +5272,7 @@ export function CallsView() {
                             {
                               label: sanitizeCallLabel(contact.displayName),
                               number: sanitizeCallPhone(
+                                contactPhone ||
                                 savedMatch?.phone ||
                                 contact.phoneMasked ||
                                 dialNumber.trim()
@@ -5120,7 +5291,8 @@ export function CallsView() {
                       </button>
                       <button
                         type="button"
-                        onClick={async () => {
+                        onClick={async (e) => {
+                          e.stopPropagation();
                           const profile = prof || {
                             uid: contact.contactUid,
                             fullName: contact.displayName,
@@ -5153,6 +5325,499 @@ export function CallsView() {
             </div>
             );
           })()}
+          </div>
+        </div>
+        </div>
+      )}
+
+      {/* WhatsApp-style Call Info Modal / Sheet */}
+      {selectedCallInfoTarget && (() => {
+        const liveSaved = findMatchingSavedContact(contacts, {
+          uid: selectedCallInfoTarget.peerUid,
+          phone: selectedCallInfoTarget.phone,
+        });
+        const liveProf = selectedCallInfoTarget.peerUid
+          ? directoryProfiles.find((p) => p.uid === selectedCallInfoTarget.peerUid)
+          : undefined;
+        const resolvedName = sanitizeCallLabel(
+          liveSaved?.displayName || liveProf?.fullName || selectedCallInfoTarget.name
+        );
+        const resolvedPhone =
+          getContactPhoneE164(liveSaved) || selectedCallInfoTarget.phone || '';
+        const targetDigits = extractNormalizedPhoneDigits(resolvedPhone);
+        const datedHistory = callRecords.filter((rec) => {
+          const isOut = rec.callerId === userProfile?.uid;
+          const pUid = rec.participantIds.find((id) => id !== userProfile?.uid);
+          if (selectedCallInfoTarget.peerUid && pUid === selectedCallInfoTarget.peerUid) {
+            return true;
+          }
+          if (targetDigits.length >= 7) {
+            const recDigits = extractNormalizedPhoneDigits(
+              isOut ? rec.targetPhone : rec.callerPhone
+            );
+            if (
+              recDigits &&
+              (recDigits === targetDigits ||
+                (recDigits.length >= 9 &&
+                  targetDigits.length >= 9 &&
+                  recDigits.slice(-9) === targetDigits.slice(-9)))
+            ) {
+              return true;
+            }
+          }
+          return false;
+        });
+
+        const openCallTargetChat = async () => {
+          let resolvedUid = selectedCallInfoTarget.peerUid || '';
+          let foundRemote: Awaited<ReturnType<typeof lookupUserByPhone>> | null = null;
+          if ((!resolvedUid || resolvedUid.startsWith('phone_') || resolvedUid.startsWith('ext_')) && resolvedPhone) {
+            try {
+              foundRemote = await lookupUserByPhone(resolvedPhone);
+              if (foundRemote?.userId) resolvedUid = foundRemote.userId;
+            } catch {
+              // Fallback cleanly to deterministic UID when offline
+            }
+          }
+          if (!resolvedUid && targetDigits) {
+            resolvedUid = `phone_${targetDigits}`;
+          }
+          const targetCountryObj =
+            COUNTRIES.find(
+              (c) => c.name.toLowerCase() === (liveSaved?.country || selectedCallInfoTarget.country || '').toLowerCase()
+            ) || selectedCountry;
+          const targetProfile = liveProf
+            ? { ...liveProf, fullName: resolvedName }
+            : {
+                uid: resolvedUid || `ext_${Date.now()}`,
+                fullName: resolvedName,
+                about: selectedCallInfoTarget.about || 'Hey there! I am using PK Chat.',
+                avatarUrl: selectedCallInfoTarget.avatar || '',
+                country: liveSaved?.country || foundRemote?.country || targetCountryObj.name,
+                countryCode: targetCountryObj.code || 'LK',
+                preferredLanguage: liveSaved?.preferredLanguage || foundRemote?.preferredLanguage || 'en',
+                preferredLanguageName:
+                  liveSaved?.preferredLanguageName || foundRemote?.preferredLanguageName || 'English',
+                e2eePublicKey: '',
+                onlineStatus: 'offline' as const,
+              };
+          const chatId = await startDirectChat(targetProfile);
+          setActiveChat(chatId, 'direct');
+          setSelectedCallInfoTarget(null);
+          setCallInfoShowDetails(false);
+          setActiveScreen('individual_chat');
+        };
+
+        return (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Call info for ${resolvedName}`}
+            onClick={() => {
+              setSelectedCallInfoTarget(null);
+              setCallInfoShowDetails(false);
+            }}
+            className="fixed inset-0 z-[74] bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-md max-h-[88vh] flex flex-col rounded-t-3xl sm:rounded-3xl bg-[#eef8ff]/96 dark:bg-[#111B21]/96 backdrop-blur-2xl border border-[#7dd3fc] dark:border-sky-800/60 shadow-2xl overflow-hidden"
+            >
+              <div className="px-5 py-4 pk-sky-glass-header text-white flex items-center justify-between shrink-0">
+                <div className="flex items-center gap-2">
+                  <Info className="w-5 h-5" />
+                  <h3 className="text-base font-bold">Call info</h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCallInfoTarget(null);
+                    setCallInfoShowDetails(false);
+                  }}
+                  aria-label="Close call info"
+                  className="p-1.5 rounded-full hover:bg-white/20"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              <div className="p-5 space-y-4 overflow-y-auto">
+                {/* Identity Summary */}
+                <div className="flex flex-col items-center text-center gap-1.5">
+                  <UserAvatar
+                    src={selectedCallInfoTarget.avatar || liveProf?.avatarUrl}
+                    name={resolvedName}
+                    blocked={liveSaved?.blocked}
+                    size="lg"
+                  />
+                  <p className="text-lg font-bold text-[#111B21] dark:text-[#E9EDEF] mt-1">
+                    {resolvedName}
+                  </p>
+                  <p className="text-[13px] font-mono font-semibold text-[#0284C7] dark:text-[#38BDF8]">
+                    {resolvedPhone || 'Phone number not set'}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const matchedCountry =
+                        COUNTRIES.find(
+                          (c) =>
+                            c.name.toLowerCase() ===
+                            (liveSaved?.country || selectedCallInfoTarget.country || '').toLowerCase()
+                        ) || selectedCountry;
+                      setCallContactId(liveSaved?.id || null);
+                      setCallContactUid(selectedCallInfoTarget.peerUid || liveSaved?.contactUid || null);
+                      setCallContactName(liveSaved?.displayName || (resolvedName !== resolvedPhone ? resolvedName : ''));
+                      setCallContactCountry(matchedCountry.name);
+                      setCallContactDialCode(matchedCountry.dialCode || '+94');
+                      setCallContactPhone(resolvedPhone);
+                      setCallContactLang(liveSaved?.preferredLanguage || 'en');
+                      setCallContactError(null);
+                      setShowCallContactSheet(true);
+                    }}
+                    className="mt-1 inline-flex items-center gap-1.5 text-xs font-semibold text-[#0284C7] dark:text-[#38BDF8] hover:underline"
+                  >
+                    {liveSaved ? <Edit3 className="w-3.5 h-3.5" /> : <UserPlus className="w-3.5 h-3.5" />}
+                    <span>{liveSaved ? 'Edit contact' : 'Save contact'}</span>
+                  </button>
+                </div>
+
+                {/* Action Row: Message · Voice · Video · Info */}
+                <div className="grid grid-cols-4 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void openCallTargetChat()}
+                    className="flex flex-col items-center justify-center gap-1 py-2.5 px-1.5 rounded-2xl bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-[#0284c7]/20 dark:hover:bg-[#0284c7]/35 border border-[#7dd3fc]/70 dark:border-[#38bdf8]/40 text-[#0369a1] dark:text-[#38bdf8] text-xs font-semibold transition-colors"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>Message</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCallInfoTarget(null);
+                      setCallInfoShowDetails(false);
+                      setActiveScreen('audio_call');
+                      void handleStartLiveCall(
+                        {
+                          label: resolvedName,
+                          number: resolvedPhone,
+                          targetUid: selectedCallInfoTarget.peerUid,
+                        },
+                        'audio'
+                      );
+                    }}
+                    className="flex flex-col items-center justify-center gap-1 py-2.5 px-1.5 rounded-2xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-semibold transition-colors"
+                  >
+                    <Phone className="w-4 h-4" />
+                    <span>Voice</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedCallInfoTarget(null);
+                      setCallInfoShowDetails(false);
+                      setActiveScreen('video_call');
+                      void handleStartLiveCall(
+                        {
+                          label: resolvedName,
+                          number: resolvedPhone,
+                          targetUid: selectedCallInfoTarget.peerUid,
+                        },
+                        'video'
+                      );
+                    }}
+                    className="flex flex-col items-center justify-center gap-1 py-2.5 px-1.5 rounded-2xl bg-[#0369a1] hover:bg-[#075985] text-white text-xs font-semibold transition-colors"
+                  >
+                    <Video className="w-4 h-4" />
+                    <span>Video</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCallInfoShowDetails((v) => !v)}
+                    className={`flex flex-col items-center justify-center gap-1 py-2.5 px-1.5 rounded-2xl border text-xs font-semibold transition-colors ${
+                      callInfoShowDetails
+                        ? 'pk-sky-glass-btn border-transparent'
+                        : 'bg-white/85 hover:bg-sky-50 dark:bg-[#202C33] dark:hover:bg-[#2A3942] border-sky-200 dark:border-slate-700 text-[#0369a1] dark:text-[#38bdf8]'
+                    }`}
+                  >
+                    <Info className="w-4 h-4" />
+                    <span>Info</span>
+                  </button>
+                </div>
+
+                {/* Expandable Contact Info Panel (toggled by Info button) */}
+                {callInfoShowDetails && (
+                  <div className="p-3.5 rounded-2xl bg-white/85 dark:bg-[#202C33] border border-sky-200/80 dark:border-slate-700 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#667781] dark:text-[#8696A0]">Country</span>
+                      <span className="font-semibold text-[#111B21] dark:text-[#E9EDEF]">
+                        {liveSaved?.country || liveProf?.country || selectedCallInfoTarget.country || 'Sri Lanka'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#667781] dark:text-[#8696A0]">Language</span>
+                      <span className="font-semibold text-[#111B21] dark:text-[#E9EDEF]">
+                        {liveSaved?.preferredLanguageName || liveProf?.preferredLanguageName || 'English'}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <span className="text-[#667781] dark:text-[#8696A0]">Security</span>
+                      <span className="font-semibold text-[#0284C7] dark:text-[#38BDF8] flex items-center gap-1">
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        <span>End-to-end encrypted</span>
+                      </span>
+                    </div>
+                    {(liveProf?.about || selectedCallInfoTarget.about) && (
+                      <p className="pt-1 border-t border-slate-200/70 dark:border-slate-700 text-[#54656F] dark:text-[#AEBAC1]">
+                        {liveProf?.about || selectedCallInfoTarget.about}
+                      </p>
+                    )}
+                    {liveSaved && (
+                      <button
+                        type="button"
+                        onClick={() => void toggleBlockContact(liveSaved.id, !liveSaved.blocked)}
+                        className="w-full mt-1 py-2 rounded-xl border border-rose-200 dark:border-rose-800 text-rose-600 dark:text-rose-400 font-semibold flex items-center justify-center gap-1.5 hover:bg-rose-50 dark:hover:bg-rose-950/40"
+                      >
+                        <Ban className="w-3.5 h-3.5" />
+                        <span>{liveSaved.blocked ? 'Unblock contact' : 'Block contact'}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {/* Dated Call History */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-[11px] font-bold text-[#0369a1] dark:text-[#8696A0]">
+                    <span className="flex items-center gap-1.5">
+                      <Calendar className="w-3.5 h-3.5" />
+                      <span>Call history</span>
+                    </span>
+                    <span>{datedHistory.length}</span>
+                  </div>
+                  <div className="divide-y divide-slate-200/70 dark:divide-[#222E35] rounded-2xl bg-white/80 dark:bg-[#202C33]/80 border border-sky-200/70 dark:border-slate-700 max-h-52 overflow-y-auto">
+                    {datedHistory.length === 0 ? (
+                      <p className="p-3.5 text-center text-xs text-[#667781] dark:text-[#8696A0]">
+                        No dated call history recorded yet.
+                      </p>
+                    ) : (
+                      datedHistory.map((item, hIdx) => {
+                        const isOut = item.callerId === userProfile?.uid;
+                        const itemMissed =
+                          !isOut &&
+                          (item.status === 'missed' ||
+                            (item.status === 'ended' && (item.durationSeconds || 0) === 0));
+                        const itemDate = new Date(
+                          typeof item.createdAt === 'string'
+                            ? item.createdAt
+                            : (item.createdAt as { toDate?: () => Date })?.toDate?.() || Date.now()
+                        );
+                        const dateStr = itemDate.toLocaleDateString([], {
+                          weekday: 'short',
+                          month: 'short',
+                          day: 'numeric',
+                          year: 'numeric',
+                        });
+                        const timeStr = itemDate.toLocaleTimeString([], {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        });
+                        return (
+                          <div
+                            key={`hist_${item.callId || hIdx}_${hIdx}`}
+                            className="px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                          >
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {isOut ? (
+                                <ArrowUpRight className="w-4 h-4 text-[#0EA5E9] shrink-0" />
+                              ) : (
+                                <ArrowDownLeft
+                                  className={`w-4 h-4 shrink-0 ${
+                                    itemMissed ? 'text-[#EA0038]' : 'text-[#0EA5E9]'
+                                  }`}
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <p
+                                  className={`font-semibold truncate ${
+                                    itemMissed
+                                      ? 'text-[#EA0038]'
+                                      : 'text-[#111B21] dark:text-[#E9EDEF]'
+                                  }`}
+                                >
+                                  {itemMissed ? 'Missed' : isOut ? 'Outgoing' : 'Incoming'} ·{' '}
+                                  {item.callType === 'video' ? 'Video' : 'Voice'}
+                                </p>
+                                <p className="text-[11px] text-[#667781] dark:text-[#8696A0] truncate">
+                                  {dateStr} · {timeStr}
+                                </p>
+                              </div>
+                            </div>
+                            <span className="text-[11px] font-mono font-semibold text-[#54656F] dark:text-[#AEBAC1] shrink-0">
+                              {item.durationSeconds > 0
+                                ? `${Math.floor(item.durationSeconds / 60)}:${String(item.durationSeconds % 60).padStart(2, '0')}`
+                                : item.status}
+                            </span>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* E.164 Add / Edit Contact Sheet from Calls / Dialer / Call Info */}
+      {showCallContactSheet && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label={callContactId ? 'Edit contact' : 'Save contact'}
+          onClick={() => {
+            if (!callContactBusy) setShowCallContactSheet(false);
+          }}
+          className="fixed inset-0 z-[82] bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-md w-full rounded-t-3xl sm:rounded-3xl bg-[#eef8ff]/96 dark:bg-slate-900/96 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-lg font-bold text-[#0C2D48] dark:text-white">
+                  {callContactId ? 'Edit Contact' : 'Save Contact'}
+                </h3>
+                <p className="text-[11px] text-[#0369A1]/80 dark:text-slate-400">
+                  Normalized to E.164 and synced across Contacts, Chats &amp; Calls
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCallContactSheet(false)}
+                aria-label="Close save contact sheet"
+                className="p-2 rounded-full hover:bg-sky-100 dark:hover:bg-slate-800"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <input
+                type="text"
+                value={callContactName}
+                onChange={(e) => {
+                  setCallContactName(e.target.value);
+                  setCallContactError(null);
+                }}
+                placeholder="Contact name"
+                className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+              />
+              <select
+                value={callContactCountry}
+                onChange={(e) => {
+                  const chosen = COUNTRIES.find((c) => c.name === e.target.value);
+                  setCallContactCountry(e.target.value);
+                  if (chosen?.dialCode) setCallContactDialCode(chosen.dialCode);
+                }}
+                className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+              >
+                {COUNTRIES.map((c) => (
+                  <option key={c.code} value={c.name}>
+                    {c.flag} {c.name} ({c.dialCode})
+                  </option>
+                ))}
+              </select>
+              <div className="flex items-center gap-2">
+                <span className="px-3 py-2.5 rounded-xl bg-sky-100/80 dark:bg-slate-800 border border-[#7dd3fc]/75 dark:border-slate-700 text-xs font-mono font-bold text-[#0369a1] dark:text-[#38bdf8] shrink-0">
+                  {callContactDialCode}
+                </span>
+                <input
+                  type="tel"
+                  inputMode="tel"
+                  value={callContactPhone}
+                  onChange={(e) => {
+                    setCallContactPhone(e.target.value);
+                    setCallContactError(null);
+                  }}
+                  placeholder="+94717860693"
+                  className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm font-mono text-slate-900 dark:text-white"
+                />
+              </div>
+              {callContactPhone.trim() && (
+                <p className="text-[11px] font-mono text-[#0284c7] dark:text-[#38bdf8]">
+                  E.164: {normalizePhoneToE164(callContactPhone, callContactDialCode)}
+                </p>
+              )}
+              <select
+                value={callContactLang}
+                onChange={(e) => setCallContactLang(e.target.value)}
+                className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+              >
+                {LANGUAGES.filter((l) => l.supported).map((l) => (
+                  <option key={l.code} value={l.code}>
+                    {l.name} ({l.nativeName})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {callContactError && (
+              <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+                {callContactError}
+              </p>
+            )}
+
+            <button
+              type="button"
+              disabled={callContactBusy}
+              onClick={async () => {
+                if (!callContactName.trim()) {
+                  setCallContactError('Enter a contact name.');
+                  return;
+                }
+                setCallContactBusy(true);
+                setCallContactError(null);
+                try {
+                  const lang = LANGUAGES.find((l) => l.code === callContactLang) || LANGUAGES[0];
+                  const saved = await saveOrUpdateContact({
+                    id: callContactId || undefined,
+                    contactUid: callContactUid || undefined,
+                    displayName: callContactName.trim(),
+                    phoneNumber: callContactPhone.trim(),
+                    dialCode: callContactDialCode,
+                    country: callContactCountry,
+                    preferredLanguage: lang.code,
+                    preferredLanguageName: lang.name,
+                  });
+                  setSelectedCallInfoTarget((prev) =>
+                    prev
+                      ? {
+                          ...prev,
+                          name: saved.displayName,
+                          phone: getContactPhoneE164(saved) || prev.phone,
+                          country: saved.country || prev.country,
+                          matchedContactId: saved.id,
+                          peerUid: prev.peerUid || saved.contactUid,
+                        }
+                      : prev
+                  );
+                  setSaveContactNotice(`Saved "${saved.displayName}" (${getContactPhoneE164(saved) || callContactPhone})`);
+                  setShowCallContactSheet(false);
+                } catch (err) {
+                  setCallContactError(
+                    err instanceof Error ? err.message : 'Unable to save contact.'
+                  );
+                } finally {
+                  setCallContactBusy(false);
+                }
+              }}
+              className="w-full py-3 rounded-xl pk-sky-glass-btn disabled:opacity-60 text-sm font-semibold"
+            >
+              {callContactBusy ? 'Saving...' : callContactId ? 'Update Contact' : 'Save Contact'}
+            </button>
           </div>
         </div>
       )}

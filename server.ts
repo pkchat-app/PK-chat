@@ -8678,7 +8678,15 @@ Rules:
       'Zero tolerance for explicit or illegal content with instant reporting and blocking',
       'Personal SOS contacts are user-configured (up to 3 contacts); no third-party data selling',
     ],
-    accountDeletionPath: 'Open PK Chat -> Settings -> Delete Account (or visit /delete-account)',
+    publicPrivacyUrl: 'https://pkset.app/privacy',
+    publicDeleteAccountUrl: 'https://pkset.app/delete-account',
+    dataSafety: {
+      encryptedInTransit: true,
+      dataDeletionAvailable: true,
+      soldToThirdParties: false,
+      appAccessAuthMethod: 'Email OTP verification + Live camera eye verification + phone number',
+    },
+    accountDeletionPath: 'Open PK Chat -> Settings -> Delete Account (or visit https://pkset.app/delete-account)',
   };
 
   const DELETE_ACCOUNT_SUMMARY = {
@@ -8697,12 +8705,13 @@ Rules:
     supportEmail: 'support@pkset.app',
   };
 
-  const renderLegalHtmlPage = (title: string, subtitle: string, bodyHtml: string) => `<!doctype html>
+  const renderLegalHtmlPage = (title: string, subtitle: string, bodyHtml: string, canonicalPath = '/privacy') => `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>${title} — PK Chat</title>
+  <link rel="canonical" href="https://pkset.app${canonicalPath}" />
+  <title>${title} — PK CHAT</title>
   <style>
     body { margin: 0; font-family: system-ui, -apple-system, sans-serif; background: linear-gradient(135deg, #dcebff, #eef6ff); color: #0f172a; min-height: 100vh; padding: 24px 16px; }
     .card { max-width: 720px; margin: 0 auto; background: rgba(255,255,255,0.88); border: 1px solid #93c5fd; border-radius: 24px; padding: 28px; box-shadow: 0 18px 40px rgba(11,87,208,0.12); }
@@ -8746,23 +8755,25 @@ Rules:
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.send(
       renderLegalHtmlPage(
-        'PK Chat Privacy Policy',
-        'How PK Chat (com.pkset.app) collects, protects, and deletes your personal data.',
+        'PK CHAT Privacy Policy',
+        'How PK CHAT (com.pkset.app) collects, protects, and deletes your personal data.',
         `<h2>Data We Collect</h2>
          <ul>
-           <li>Account identity: email address, phone number, display name, and live verified account photo.</li>
-           <li>Communications: messages, voice notes, shared media, and status updates sent to your chosen contacts.</li>
+           <li>Account identity &amp; App Access: email address (Email OTP), phone number, custom display name, and live eye-verified account photo.</li>
+           <li>Communications: messages, voice notes, shared media, calls, and status updates sent to your chosen contacts.</li>
+           <li>Camera &amp; Microphone: used strictly while verifying your live photo, scanning QR codes, recording media, or participating in calls; hardware tracks stop immediately when closed.</li>
            <li>Location (Optional): GPS coordinates are accessed only when you actively share Live Location or send an Emergency SOS to your up to 3 personal SOS contacts.</li>
            <li>Device notifications: push token solely for delivering incoming call and message alerts.</li>
          </ul>
          <h2>Security &amp; Data Protection</h2>
          <ul>
-           <li>All traffic uses HTTPS/WSS encryption and strict database row-level security (RLS).</li>
+           <li>All traffic uses HTTPS/WSS encryption and strict Supabase database row-level security (RLS).</li>
            <li>We never sell personal data or phone numbers to third parties.</li>
            <li>Zero tolerance for explicit or abusive content, with instant in-app reporting and blocking.</li>
          </ul>
          <h2>Account &amp; Data Deletion</h2>
-         <p>You can permanently delete your account and associated data anytime inside <strong>PK Chat &rarr; Settings &rarr; Delete Account</strong>, or see full steps on our <a href="/delete-account">Account Deletion page</a>.</p>`
+         <p>You can permanently delete your account and associated data anytime inside <strong>PK CHAT &rarr; Settings &rarr; Delete Account</strong>, or see full steps on our <a href="/delete-account">Account Deletion page</a>.</p>`,
+        '/privacy'
       )
     );
   });
@@ -8790,7 +8801,8 @@ Rules:
            <li>Your status updates, active live location shares, SOS alert history, scheduled messages, and push tokens.</li>
            <li>All local PK Chat session data stored on your device.</li>
          </ul>
-         <p>If you cannot access the app, email <strong>support@pkset.app</strong> from your registered email address with the subject <em>Delete PK Chat Account</em>.</p>`
+         <p>If you cannot access the app, email <strong>support@pkset.app</strong> from your registered email address with the subject <em>Delete PK Chat Account</em>.</p>`,
+        '/delete-account'
       )
     );
   });

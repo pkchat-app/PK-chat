@@ -15,6 +15,7 @@ import {
   CreditCard,
   Database,
   Download,
+  ExternalLink,
   Fingerprint,
   Globe,
   HelpCircle,
@@ -154,6 +155,8 @@ import {
   markReminderDone,
   snoozeReminder,
 } from '../lib/rememberReminders';
+import { getPublicDeleteAccountUrl, getPublicPrivacyPolicyUrl } from '../lib/appVersion';
+import { OFFLINE_OUTBOX_STORAGE_KEY } from '../lib/offlineOutbox';
 
 const AVATAR_MONOGRAM_THEMES = [
   { id: 'sky_crystal', label: 'Sky Crystal', bgStart: '#0284c7', bgEnd: '#38bdf8', accent: '#ffffff' },
@@ -868,34 +871,54 @@ export function SettingsAndBillingView() {
             </div>
             <div className="p-6 overflow-y-auto space-y-4 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
               <section className="space-y-1">
-                <h4 className="font-bold text-slate-900 dark:text-white">1. Account &amp; Authentication Data</h4>
+                <h4 className="font-bold text-slate-900 dark:text-white">1. Account, App Access &amp; Authentication Data</h4>
                 <p>
-                  PK Chat uses your email address (verified via one-time Email OTP), display name, and optional profile photo to create and secure your account. On returning sign-ins, on-device photo matching assists quick lookup and verifies your authenticated cloud session before accessing synced chats.
+                  PK Chat uses your email address (verified via one-time Email OTP), phone number, custom display name, and live camera eye-verified photo strictly to create, verify, and secure your account. Returning sign-ins also support verified Email OTP and optional registered-photo lookup before accessing synced chats.
                 </p>
               </section>
               <section className="space-y-1">
                 <h4 className="font-bold text-slate-900 dark:text-white">2. Messages, Voice Notes, Statuses &amp; Calls</h4>
                 <p>
-                  Private chat messages, media attachments, voice notes, 24-hour status updates, and WebRTC voice/video call signaling are transmitted over encrypted connections and restricted by per-user access controls so only intended conversation participants can read them.
+                  Private chat messages, media attachments, voice notes, 24-hour status updates, and WebRTC audio/video calls are transmitted over encrypted HTTPS/WSS channels and protected by Supabase row-level security (RLS) so only authorized conversation participants can access them.
                 </p>
               </section>
               <section className="space-y-1">
-                <h4 className="font-bold text-slate-900 dark:text-white">3. Camera, Microphone &amp; Location Permissions</h4>
+                <h4 className="font-bold text-slate-900 dark:text-white">3. Camera, Microphone, Notifications &amp; Optional Location</h4>
                 <p>
-                  Camera and microphone access are used strictly when you capture a profile/verification photo, record a voice note or status, or join an audio/video call, and all hardware tracks are released immediately when closed. Location access is requested only when you share live location or trigger a personal Emergency SOS alert to your chosen contacts.
+                  Camera and microphone access are used strictly when you verify your live photo, record a voice note or status, scan QR codes, or join an audio/video call, and all tracks stop immediately when closed. Device push tokens deliver call and message alerts. GPS location is accessed only when you share Live Location or trigger your personal 3-contact Emergency SOS.
                 </p>
               </section>
               <section className="space-y-1">
-                <h4 className="font-bold text-slate-900 dark:text-white">4. Translation &amp; Safety Alerts</h4>
+                <h4 className="font-bold text-slate-900 dark:text-white">4. Translation, Moderation &amp; Zero Data Sale</h4>
                 <p>
-                  When you enable real-time 130+ language translation, message text is translated on demand without selling or sharing personal data with third-party data brokers. Official disaster, hospital, and health safety alerts are read-only public feeds.
+                  Real-time 130+ language translation processes message text on demand without selling or sharing personal data, contacts, or phone numbers with third-party data brokers. Official disaster alerts are read-only public feeds, and explicit/abusive content is blocked with instant report &amp; block controls.
                 </p>
               </section>
               <section className="space-y-1">
-                <h4 className="font-bold text-slate-900 dark:text-white">5. Account &amp; Data Deletion</h4>
+                <h4 className="font-bold text-slate-900 dark:text-white">5. Public HTTPS Legal Links &amp; Account Deletion</h4>
                 <p>
-                  You can permanently delete your PK Chat account and associated profile, status, live location, SOS, and local device data at any time directly from Settings &rarr; Delete Account.
+                  You can permanently delete your PK Chat account and associated profile, status, live location, SOS, and local device data anytime inside Settings &rarr; Delete Account or via our public account deletion page.
                 </p>
+                <div className="pt-1 flex flex-wrap items-center gap-2">
+                  <a
+                    href={getPublicPrivacyPolicyUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-xl bg-[#eef8ff] border border-[#7dd3fc] text-[#0284c7] font-bold inline-flex items-center gap-1 hover:bg-sky-100"
+                  >
+                    <span>Open Public Privacy Policy (HTTPS)</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                  <a
+                    href={getPublicDeleteAccountUrl()}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="px-3 py-1.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold inline-flex items-center gap-1 hover:bg-rose-100"
+                  >
+                    <span>Public Account Deletion URL</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                </div>
               </section>
             </div>
           </div>
@@ -4108,6 +4131,7 @@ export function SettingsAndBillingView() {
               type="button"
               onClick={() => {
                 try {
+                  window.localStorage.removeItem(OFFLINE_OUTBOX_STORAGE_KEY);
                   window.localStorage.removeItem('pk_offline_outbox_v1');
                   setStorageStatsTick((v) => v + 1);
                   setStorageClearMessage('Cleared cached offline outbox queue & temporary drafts safely.');
@@ -4125,7 +4149,7 @@ export function SettingsAndBillingView() {
 
         <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-xs text-blue-900 dark:text-blue-200 space-y-1.5">
           <p>
-            <strong>Encrypted Cloud Routing &amp; Cyber Shield:</strong> PK CHAT operates over direct HTTPS / TLS 1.3 channels with automatic Anti-Malware payload sanitization, executable attachment quarantine, strict attribute-based Firestore rules, rate limiting, and Web Crypto ECDH/AES-GCM encryption.
+            <strong>Encrypted Cloud Routing &amp; Cyber Shield:</strong> PK CHAT operates over direct HTTPS / TLS 1.3 channels with automatic Anti-Malware payload sanitization, executable attachment quarantine, strict Supabase database row-level security (RLS), rate limiting, and Web Crypto ECDH/AES-GCM encryption.
           </p>
           <p className="opacity-85">
             No internet system is 100% immune to cyberattacks—keep your device locked and review trusted devices regularly.
@@ -4713,6 +4737,24 @@ export function SettingsAndBillingView() {
             <ShieldCheck className="w-4 h-4" />
             <span>Read Privacy Policy</span>
           </button>
+          <a
+            href={getPublicPrivacyPolicyUrl()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2 rounded-xl border border-[#0284c7]/40 bg-white/85 hover:bg-sky-50 text-[#0284c7] text-xs font-semibold flex items-center gap-1.5"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span>Public Policy (HTTPS)</span>
+          </a>
+          <a
+            href={getPublicDeleteAccountUrl()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="px-4 py-2 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold flex items-center gap-1.5"
+          >
+            <ExternalLink className="w-3.5 h-3.5" />
+            <span>Deletion Page</span>
+          </a>
           <button
             type="button"
             onClick={() => {

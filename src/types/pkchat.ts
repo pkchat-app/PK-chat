@@ -123,6 +123,7 @@ export interface ContactRecord {
   ownerId: string;
   contactUid: string;
   displayName: string;
+  phoneE164?: string;
   phoneMasked?: string;
   country: string;
   preferredLanguage: string;
@@ -193,6 +194,9 @@ export interface ChatMessage {
   deliveredTo?: string[];
   readBy?: string[];
   pendingOfflineSync?: boolean;
+  deliveryStatus?: 'sending' | 'sent' | 'delivered' | 'failed' | 'queued';
+  deliveryErrorCode?: string;
+  deliveryError?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
 }

@@ -167,6 +167,23 @@ async function getOptionalSupabaseAccessToken(): Promise<string | null> {
   }
 }
 
+function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      globalThis.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve(false);
+    };
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(typeof navigator === 'undefined' || navigator.onLine !== false);
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 async function apiFetchJson<T>(
   url: string,
   init: RequestInit = {},
@@ -176,6 +193,11 @@ async function apiFetchJson<T>(
 ): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
     throw new Error('No internet connection. Please check your network and retry.');
+  }
+
+  const externalSignal = init.signal ?? null;
+  if (externalSignal?.aborted) {
+    throw new DOMException('Request was cancelled.', 'AbortError');
   }
 
   const resolvedUrl = resolveApiUrl(url);
@@ -189,7 +211,7 @@ async function apiFetchJson<T>(
   const hasCustomHeaders = Boolean(
     init.headers && Object.keys(init.headers as Record<string, string>).length > 0
   );
-  const canCoalesce = method === 'GET' && !init.signal && !hasCustomHeaders;
+  const canCoalesce = method === 'GET' && !externalSignal && !hasCustomHeaders;
 
   if (canCoalesce) {
     const existingFlight = inFlightGetJson.get(resolvedUrl);
@@ -212,7 +234,16 @@ async function apiFetchJson<T>(
     let currentTargetUrl = resolvedUrl;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (externalSignal?.aborted) {
+        throw new DOMException('Request was cancelled.', 'AbortError');
+      }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        throw new Error('No internet connection. Please check your network and retry.');
+      }
+
       const controller = new AbortController();
+      const onExternalAbort = () => controller.abort();
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
       const timeoutId = globalThis.setTimeout(() => controller.abort(), timeoutMs);
 
       try {
@@ -232,8 +263,7 @@ async function apiFetchJson<T>(
               const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
               if (isTransientStatus && attempt < maxAttempts - 1) {
                 const backoffMs = computeTransientRetryDelayMs(res, attempt);
-                await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-                continue;
+                if (await sleepWithAbort(backoffMs, externalSignal)) continue;
               }
               throw new Error(fallbackError);
             }
@@ -245,8 +275,7 @@ async function apiFetchJson<T>(
           const isTransientStatus = res.status === 408 || res.status === 429 || res.status >= 500;
           if (isTransientStatus && attempt < maxAttempts - 1) {
             const backoffMs = computeTransientRetryDelayMs(res, attempt);
-            await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-            continue;
+            if (await sleepWithAbort(backoffMs, externalSignal)) continue;
           }
           const serverErr =
             typeof data.error === 'string' && data.error.trim()
@@ -257,6 +286,9 @@ async function apiFetchJson<T>(
 
         return data as T;
       } catch (err) {
+        if (externalSignal?.aborted) {
+          throw new DOMException('Request was cancelled.', 'AbortError');
+        }
         const isAbort = err instanceof DOMException && err.name === 'AbortError';
         const isNet = err instanceof TypeError;
         if (isNet && sameOriginFallbackPath && currentTargetUrl !== sameOriginFallbackPath) {
@@ -264,8 +296,7 @@ async function apiFetchJson<T>(
         }
         if ((isAbort || isNet) && attempt < maxAttempts - 1) {
           const backoffMs = 350 * Math.pow(2, attempt) + Math.floor(Math.random() * 140);
-          await new Promise((r) => globalThis.setTimeout(r, backoffMs));
-          continue;
+          if (await sleepWithAbort(backoffMs, externalSignal)) continue;
         }
         if (isAbort) {
           lastError = new Error('Request timed out. Your connection seems slow — please try again.');
@@ -279,6 +310,7 @@ async function apiFetchJson<T>(
         break;
       } finally {
         globalThis.clearTimeout(timeoutId);
+        externalSignal?.removeEventListener('abort', onExternalAbort);
       }
     }
 

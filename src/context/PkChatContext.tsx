@@ -20,9 +20,11 @@ import {
   fetchStatusLikesFromSupabase,
   lookupPhoneProfileInSupabase,
   PKCHAT_REALTIME_RECONNECT_EVENT,
+  buildCanonicalDirectChatId,
   markMessageDeliveredInSupabase,
   markMessageReadInSupabase,
-  publishMessageToSupabase,
+  normalizeDirectParticipantIds,
+  publishMessageToSupabaseDetailed,
   publishStatusToSupabase,
   savePhoneProfileToSupabase,
   saveProfileToSupabase,
@@ -62,7 +64,7 @@ import {
   saveLocalFirstMessagesBatch,
   setLocalVaultOwnerUid,
 } from '../lib/localFirstStorage';
-import { PK_BACKUP_RESTORED_EVENT } from '../lib/backupRestore';
+import { PK_BACKUP_RESTORED_EVENT, clearBackupMetaOnSignOut } from '../lib/backupRestore';
 import { RUNTIME_HEAL_EVENT } from '../lib/runtimeSelfHealShield';
 import {
   isValidFaceDescriptor,
@@ -123,6 +125,7 @@ import {
 } from '../types/pkchat';
 import { WORLD_LANGUAGES_CATALOG } from '../data/worldLanguages';
 import {
+  clearE2eeMemoryOnSignOut,
   detectPlatformLabel,
   encryptE2eeText,
   getOrCreateDeviceId,
@@ -131,6 +134,7 @@ import {
   isMessageExpiredByBurnTimer,
   secureShredMediaObjectUrl,
   secureShredTextPayload,
+  setCryptoOwnerUid,
   verifyPin,
 } from '../lib/crypto';
 import { initNativePushNotifications } from '../lib/nativePushNotifications';
@@ -210,6 +214,7 @@ import {
   sanitizePhoneForTel,
 } from '../lib/sosEmergencyEngine';
 import {
+  OFFLINE_OUTBOX_STORAGE_KEY,
   OfflineQueuedMessageRecord,
   enqueueOfflineMessage,
   getOfflineOutbox,
@@ -261,6 +266,10 @@ import { mergeCallRecordLists } from '../lib/callSignaling';
 import { clearServerIceCache } from '../lib/webrtcConfig';
 import {
   clearPkLocalLegacyCaches,
+  extractNormalizedPhoneDigits,
+  findMatchingSavedContact,
+  getContactPhoneE164,
+  getDialpadContactsStorageKey,
   getDisplayNameForUi,
   getEmergencyContactsStorageKey,
   loadLocalCallRecords,
@@ -509,7 +518,18 @@ interface PkChatContextValue {
     preferredLanguage: string;
     preferredLanguageName: string;
     phoneMasked?: string;
+    phoneE164?: string;
   }) => Promise<void>;
+  saveOrUpdateContact: (params: {
+    id?: string;
+    contactUid?: string;
+    displayName: string;
+    phoneNumber: string;
+    dialCode?: string;
+    country?: string;
+    preferredLanguage?: string;
+    preferredLanguageName?: string;
+  }) => Promise<ContactRecord>;
   toggleBlockContact: (contactId: string, blocked: boolean) => Promise<void>;
   reportContact: (contactId: string, reason: string) => Promise<void>;
   incomingContactRequests: ContactRequest[];
@@ -537,6 +557,7 @@ interface PkChatContextValue {
     forwardedFrom?: string;
     burnAfterSeconds?: number;
   }) => Promise<void>;
+  retryFailedMessage: (messageId: string) => Promise<boolean>;
   editMessage: (messageId: string, newText: string) => Promise<boolean>;
   deleteMessage: (messageId: string) => Promise<void>;
   deleteMessageForMe: (messageId: string) => Promise<void>;
@@ -1034,10 +1055,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const [directChats, setDirectChats] = useState<DirectChat[]>(() =>
     loadLocalDirectChats(initialLocalProfile.uid)
   );
+  const directChatsRef = useRef<DirectChat[]>(directChats);
+  directChatsRef.current = directChats;
   const [groupChats, setGroupChats] = useState<GroupChat[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>(() =>
     loadLocalMessages(initialLocalProfile.uid)
   );
+  const messagesRef = useRef<ChatMessage[]>(messages);
+  messagesRef.current = messages;
   const [translations, setTranslations] = useState<TranslatedMessage[]>([]);
   const [callRecords, setCallRecords] = useState<CallRecord[]>(() =>
     loadLocalCallRecords(initialLocalProfile.uid)
@@ -1220,12 +1245,32 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         }
       }
     };
+    const navConn = (
+      navigator as unknown as {
+        connection?: {
+          addEventListener?: (ev: string, fn: () => void) => void;
+          removeEventListener?: (ev: string, fn: () => void) => void;
+        };
+      }
+    )?.connection;
+    let connHandoffTimer: number | null = null;
+    const onConnectionChange = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+      if (connHandoffTimer !== null) window.clearTimeout(connHandoffTimer);
+      connHandoffTimer = window.setTimeout(() => {
+        connHandoffTimer = null;
+        triggerRealtimeResync();
+      }, 450);
+    };
     window.addEventListener('online', onOnline);
+    navConn?.addEventListener?.('change', onConnectionChange);
     window.addEventListener(RUNTIME_HEAL_EVENT, onHeal);
     window.addEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, onRealtimeDrop);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      if (connHandoffTimer !== null) window.clearTimeout(connHandoffTimer);
       window.removeEventListener('online', onOnline);
+      navConn?.removeEventListener?.('change', onConnectionChange);
       window.removeEventListener(RUNTIME_HEAL_EVENT, onHeal);
       window.removeEventListener(PKCHAT_REALTIME_RECONNECT_EVENT, onRealtimeDrop);
       document.removeEventListener('visibilitychange', onVisibility);
@@ -1380,8 +1425,29 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setSupabaseConnected(false);
       setNetworkError('Offline mode active. Queued messages will sync automatically when connected.');
     };
+    const navConn = (
+      navigator as unknown as {
+        connection?: {
+          addEventListener?: (ev: string, fn: () => void) => void;
+          removeEventListener?: (ev: string, fn: () => void) => void;
+        };
+      }
+    )?.connection;
+    let connRetryTimer: number | null = null;
+    const onConnectionChange = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        onOffline();
+        return;
+      }
+      if (connRetryTimer !== null) window.clearTimeout(connRetryTimer);
+      connRetryTimer = window.setTimeout(() => {
+        connRetryTimer = null;
+        void retryConnection();
+      }, 350);
+    };
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
+    navConn?.addEventListener?.('change', onConnectionChange);
     getOrCreateE2eeKeyPair()
       .then(({ publicKeyBase64, fingerprint }) => {
         setE2eePubKey(publicKeyBase64);
@@ -1390,8 +1456,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       })
       .catch(() => {});
     return () => {
+      if (connRetryTimer !== null) window.clearTimeout(connRetryTimer);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
+      navConn?.removeEventListener?.('change', onConnectionChange);
     };
   }, [retryConnection]);
 
@@ -1493,7 +1561,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       user_metadata?: Record<string, unknown>;
     } | null) => {
       if (cancelled || !sbUser) return;
-      if (lastAuthenticatedUidRef.current && lastAuthenticatedUidRef.current !== sbUser.id) {
+      const accountSwitched =
+        Boolean(lastAuthenticatedUidRef.current) && lastAuthenticatedUidRef.current !== sbUser.id;
+      if (accountSwitched) {
         knownMessageIdsRef.current.clear();
         deliveredAckIdsRef.current.clear();
         clearServerIceCache();
@@ -1514,6 +1584,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
       lastAuthenticatedUidRef.current = sbUser.id;
       setLocalVaultOwnerUid(sbUser.id);
+      setCryptoOwnerUid(sbUser.id);
+      getOrCreateE2eeKeyPair()
+        .then(({ publicKeyBase64, fingerprint }) => {
+          if (cancelled) return;
+          setE2eePubKey(publicKeyBase64);
+          e2eePubKeyRef.current = publicKeyBase64;
+          setE2eeFingerprint(fingerprint);
+        })
+        .catch(() => {});
       const latestLocal = loadLocalProfileSnapshot();
       const meta = sbUser.user_metadata || {};
       const cleanEmail = typeof sbUser.email === 'string' ? sbUser.email.trim().toLowerCase() : undefined;
@@ -1855,10 +1934,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, [activeOwnerUid, directChats, isLocalPreviewSession]);
 
   useEffect(() => {
-    if (isLocalPreviewSession && activeOwnerUid && contacts.length > 0) {
+    if (activeOwnerUid && contacts.length > 0) {
       saveLocalContacts(contacts, activeOwnerUid);
     }
-  }, [activeOwnerUid, contacts, isLocalPreviewSession]);
+  }, [activeOwnerUid, contacts]);
 
   // Hydrate user-scoped local-first IndexedDB + localStorage vault whenever authenticated UID becomes ready or switches
   useEffect(() => {
@@ -1868,7 +1947,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     }
     let cancelled = false;
     setLocalVaultOwnerUid(activeOwnerUid);
-    const localStoredMsgs = loadLocalMessages(activeOwnerUid);
+    const normalizeHydratedMsgs = (items: ChatMessage[]): ChatMessage[] => {
+      const now = Date.now();
+      return items.map((m) => {
+        if (m.deliveryStatus !== 'sending') return m;
+        const ts = typeof m.createdAt === 'string' ? Date.parse(m.createdAt) || 0 : 0;
+        if (ts > 0 && now - ts < 15_000) return m;
+        return {
+          ...m,
+          deliveryStatus: 'failed',
+          deliveryErrorCode: m.deliveryErrorCode || 'INTERRUPTED',
+          deliveryError: m.deliveryError || 'Previous send was interrupted. Tap Retry.',
+        };
+      });
+    };
+
+    const localStoredMsgs = normalizeHydratedMsgs(loadLocalMessages(activeOwnerUid));
     if (localStoredMsgs.length > 0) {
       localStoredMsgs.forEach((m) => {
         if (m.messageId) knownMessageIdsRef.current.add(m.messageId);
@@ -1902,10 +1996,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
     void loadLocalFirstMessages(undefined, activeOwnerUid).then((localMsgs) => {
       if (cancelled || localMsgs.length === 0) return;
-      localMsgs.forEach((m) => {
+      const recovered = normalizeHydratedMsgs(localMsgs);
+      recovered.forEach((m) => {
         if (m.messageId) knownMessageIdsRef.current.add(m.messageId);
       });
-      setMessages((prev) => mergeMessageListsSafely(localMsgs, prev));
+      setMessages((prev) => mergeMessageListsSafely(recovered, prev));
     });
     void loadLocalFirstCalls(activeOwnerUid).then((localCalls) => {
       if (cancelled || localCalls.length === 0) return;
@@ -1914,12 +2009,16 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     const onBackupRestored = (ev: Event) => {
       const detail = (
         ev as CustomEvent<{
+          ownerUid?: string;
           restoredMessages?: ChatMessage[];
           restoredCalls?: CallRecord[];
           unhiddenDeletedForMeIds?: string[];
         }>
       ).detail;
       if (!detail) return;
+      if (detail.ownerUid && activeOwnerUid && detail.ownerUid !== activeOwnerUid) {
+        return;
+      }
       if (Array.isArray(detail.restoredMessages) && detail.restoredMessages.length > 0) {
         detail.restoredMessages.forEach((m) => {
           if (m?.messageId) knownMessageIdsRef.current.add(m.messageId);
@@ -2398,17 +2497,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       },
       (receipt) => {
         setMessages((prev) =>
-          prev.map((m) =>
-            m.messageId === receipt.messageId
-              ? {
-                  ...m,
-                  deliveredTo: Array.from(
-                    new Set([...(m.deliveredTo || []), ...receipt.deliveredTo])
-                  ),
-                  readBy: Array.from(new Set([...(m.readBy || []), ...receipt.readBy])),
-                }
-              : m
-          )
+          prev.map((m) => {
+            if (m.messageId !== receipt.messageId) return m;
+            const nextDelivered = Array.from(
+              new Set([...(m.deliveredTo || []), ...receipt.deliveredTo])
+            );
+            const nextRead = Array.from(new Set([...(m.readBy || []), ...receipt.readBy]));
+            const isPeerDelivered = nextDelivered.some((id) => Boolean(id) && id !== m.senderId);
+            return {
+              ...m,
+              deliveredTo: nextDelivered,
+              readBy: nextRead,
+              deliveryStatus: isPeerDelivered ? 'delivered' : m.deliveryStatus,
+            };
+          })
         );
       },
       handleChatActivityEvent,
@@ -2539,17 +2641,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       },
       (receipt) => {
         setMessages((prev) =>
-          prev.map((m) =>
-            m.messageId === receipt.messageId
-              ? {
-                  ...m,
-                  deliveredTo: Array.from(
-                    new Set([...(m.deliveredTo || []), ...receipt.deliveredTo])
-                  ),
-                  readBy: Array.from(new Set([...(m.readBy || []), ...receipt.readBy])),
-                }
-              : m
-          )
+          prev.map((m) => {
+            if (m.messageId !== receipt.messageId) return m;
+            const nextDelivered = Array.from(
+              new Set([...(m.deliveredTo || []), ...receipt.deliveredTo])
+            );
+            const nextRead = Array.from(new Set([...(m.readBy || []), ...receipt.readBy]));
+            const isPeerDelivered = nextDelivered.some((id) => Boolean(id) && id !== m.senderId);
+            return {
+              ...m,
+              deliveredTo: nextDelivered,
+              readBy: nextRead,
+              deliveryStatus: isPeerDelivered ? 'delivered' : m.deliveryStatus,
+            };
+          })
         );
       },
       handleChatActivityEvent,
@@ -4227,7 +4332,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     lastAuthenticatedUidRef.current = null;
     knownMessageIdsRef.current.clear();
     deliveredAckIdsRef.current.clear();
+    clearE2eeMemoryOnSignOut();
     clearLocalVaultSessionOnSignOut();
+    clearBackupMetaOnSignOut(supabaseUser?.id || userProfile?.uid);
     clearServerIceCache();
     clearLegacyLocalStatuses();
     clearPkLocalLegacyCaches();
@@ -4279,6 +4386,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         'pk_status_excluded_uids',
         'pk_status_allowed_uids',
         'pkchat_recent_emails_v1',
+        OFFLINE_OUTBOX_STORAGE_KEY,
         'pk_offline_outbox_v1',
         'pk_emergency_contacts_v1',
         'pk_dialpad_saved_contacts',
@@ -5280,6 +5388,211 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     [supabaseUser?.id, userProfile?.uid]
   );
 
+  const saveOrUpdateContact = useCallback(
+    async (params: {
+      id?: string;
+      contactUid?: string;
+      displayName: string;
+      phoneNumber: string;
+      dialCode?: string;
+      country?: string;
+      preferredLanguage?: string;
+      preferredLanguageName?: string;
+    }): Promise<ContactRecord> => {
+      const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
+      const cleanName = params.displayName.trim().slice(0, 100);
+      if (!cleanName) {
+        throw new Error('Enter a contact name.');
+      }
+
+      const defaultDial = params.dialCode || selectedCountryRef.current.dialCode || '+94';
+      const rawPhone = String(params.phoneNumber || '').trim();
+      let normalizedE164 = '';
+      if (rawPhone) {
+        normalizedE164 = normalizePhoneToE164(rawPhone, defaultDial);
+        const e164Digits = normalizedE164.replace(/\D/g, '');
+        if (e164Digits.length < 8 || e164Digits.length > 15) {
+          throw new Error('Enter a valid international phone number (8 to 15 digits).');
+        }
+      }
+
+      const existing =
+        (params.id ? contacts.find((c) => c.id === params.id) : undefined) ||
+        findMatchingSavedContact(contacts, {
+          uid: params.contactUid,
+          phone: normalizedE164 || undefined,
+        });
+
+      const resolvedPhone = normalizedE164 || getContactPhoneE164(existing);
+      const e164Digits = resolvedPhone.replace(/\D/g, '');
+
+      let resolvedContactUid =
+        (params.contactUid &&
+        !params.contactUid.startsWith('ext_') &&
+        !params.contactUid.startsWith('phone_')
+          ? params.contactUid
+          : existing?.contactUid) ||
+        params.contactUid ||
+        (e164Digits ? `phone_${e164Digits}` : `ext_${Date.now()}`);
+
+      if (
+        resolvedPhone &&
+        (resolvedContactUid.startsWith('ext_') || resolvedContactUid.startsWith('phone_'))
+      ) {
+        try {
+          const remoteMatch = await Promise.race([
+            lookupPhoneProfileInSupabase(resolvedPhone),
+            new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
+          ]);
+          if (remoteMatch?.userId && remoteMatch.userId !== uid) {
+            resolvedContactUid = remoteMatch.userId;
+          }
+        } catch {
+          // Offline or lookup skipped; deterministic phone UID keeps chat/call sync intact
+        }
+      }
+
+      const contactId =
+        existing?.id ||
+        `cnt_${uid}_${resolvedContactUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      const nowIso = new Date().toISOString();
+      const record: ContactRecord = {
+        id: contactId,
+        ownerId: uid,
+        contactUid: resolvedContactUid,
+        displayName: cleanName,
+        phoneE164: resolvedPhone || existing?.phoneE164,
+        phoneMasked: resolvedPhone || existing?.phoneMasked || 'Verified PK Member',
+        country: (params.country || existing?.country || selectedCountryRef.current.name || 'Sri Lanka').slice(0, 80),
+        preferredLanguage: (params.preferredLanguage || existing?.preferredLanguage || 'en').slice(0, 16),
+        preferredLanguageName: (params.preferredLanguageName || existing?.preferredLanguageName || 'English').slice(0, 64),
+        blocked: existing?.blocked ?? false,
+        reported: existing?.reported ?? false,
+        reportReason: existing?.reportReason,
+        createdAt: existing?.createdAt || nowIso,
+        updatedAt: nowIso,
+      };
+
+      const prevUidSet = new Set(
+        [existing?.contactUid, params.contactUid, resolvedContactUid].filter((v): v is string => Boolean(v))
+      );
+      const prevNameLower = existing?.displayName?.trim().toLowerCase() || '';
+
+      setContacts((prev) => {
+        const matchIdx = prev.findIndex(
+          (c) =>
+            c.id === record.id ||
+            (existing && c.id === existing.id) ||
+            prevUidSet.has(c.contactUid) ||
+            (e164Digits.length >= 7 &&
+              extractNormalizedPhoneDigits(c.phoneE164 || c.phoneMasked) === e164Digits)
+        );
+        const next =
+          matchIdx >= 0
+            ? prev.map((c, idx) => (idx === matchIdx ? { ...c, ...record } : c))
+            : [record, ...prev];
+        saveLocalContacts(next, uid);
+        return next;
+      });
+
+      const matchesPhone = (candidatePhone?: string | null): boolean => {
+        if (e164Digits.length < 7) return false;
+        const cDigits = extractNormalizedPhoneDigits(candidatePhone);
+        if (!cDigits) return false;
+        return (
+          cDigits === e164Digits ||
+          (cDigits.length >= 9 && e164Digits.length >= 9 && cDigits.slice(-9) === e164Digits.slice(-9))
+        );
+      };
+
+      // Immediately propagate name & E.164 updates to Direct Chats
+      setDirectChats((prev) => {
+        let changed = false;
+        const next = prev.map((chat) => {
+          const peerId = (chat.participantIds || []).find((p) => p && p !== uid);
+          const chatTitleLower = (chat.title || '').trim().toLowerCase();
+          const matched =
+            Boolean(peerId && prevUidSet.has(peerId)) ||
+            (prevNameLower && chatTitleLower === prevNameLower) ||
+            matchesPhone(chat.title);
+          if (!matched) return chat;
+          changed = true;
+          const nextParticipants =
+            peerId && peerId !== resolvedContactUid && resolvedContactUid && !resolvedContactUid.startsWith('ext_')
+              ? chat.participantIds
+              : chat.participantIds;
+          return {
+            ...chat,
+            participantIds: nextParticipants,
+            title: cleanName,
+            updatedAt: chat.updatedAt || nowIso,
+          };
+        });
+        if (changed) {
+          saveLocalDirectChats(next, uid);
+        }
+        return changed ? next : prev;
+      });
+
+      // Immediately propagate name & E.164 updates to Call History (localStorage + IndexedDB)
+      setCallRecords((prev) => {
+        let changed = false;
+        const next = prev.map((rec) => {
+          const isOutgoing = rec.callerId === uid;
+          const peerId = (rec.participantIds || []).find((p) => p && p !== uid);
+          const rawPeerPhone = isOutgoing ? rec.targetPhone : rec.callerPhone;
+          const rawPeerName = (isOutgoing ? rec.targetName || '' : rec.callerName || '').trim().toLowerCase();
+          const matched =
+            Boolean(peerId && prevUidSet.has(peerId)) ||
+            matchesPhone(rawPeerPhone) ||
+            (prevNameLower && rawPeerName === prevNameLower);
+          if (!matched) return rec;
+          changed = true;
+          const patched: CallRecord = isOutgoing
+            ? {
+                ...rec,
+                targetName: cleanName,
+                ...(resolvedPhone ? { targetPhone: resolvedPhone } : {}),
+              }
+            : {
+                ...rec,
+                callerName: cleanName,
+                ...(resolvedPhone ? { callerPhone: resolvedPhone } : {}),
+              };
+          void saveLocalFirstCall(patched, uid);
+          return patched;
+        });
+        if (changed) {
+          saveLocalCallRecords(next, uid);
+        }
+        return changed ? next : prev;
+      });
+
+      // Keep quick-dial contact cache synced as well
+      try {
+        const dialKey = getDialpadContactsStorageKey(uid);
+        if (dialKey && resolvedPhone) {
+          const raw = localStorage.getItem(dialKey);
+          const parsed = raw ? (JSON.parse(raw) as Array<{ id?: string; name?: string; phone?: string }>) : [];
+          const list = Array.isArray(parsed) ? parsed : [];
+          const filtered = list.filter(
+            (item) => !matchesPhone(item?.phone) && item?.id !== record.id
+          );
+          const nextDial = [{ id: record.id, name: cleanName, phone: resolvedPhone }, ...filtered].slice(0, 80);
+          localStorage.setItem(dialKey, JSON.stringify(nextDial));
+        }
+      } catch {
+        // Non-fatal storage error
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('pkchat-contacts-updated', { detail: record }));
+      }
+      return record;
+    },
+    [contacts, supabaseUser?.id, userAccount?.uid, userProfile?.uid]
+  );
+
   const addContact = useCallback(
     async (params: {
       contactUid: string;
@@ -5288,7 +5601,24 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       preferredLanguage: string;
       preferredLanguageName: string;
       phoneMasked?: string;
+      phoneE164?: string;
     }) => {
+      const candidatePhone =
+        params.phoneE164 ||
+        (params.phoneMasked && extractNormalizedPhoneDigits(params.phoneMasked)
+          ? params.phoneMasked
+          : '');
+      if (candidatePhone) {
+        await saveOrUpdateContact({
+          contactUid: params.contactUid,
+          displayName: params.displayName,
+          phoneNumber: candidatePhone,
+          country: params.country,
+          preferredLanguage: params.preferredLanguage,
+          preferredLanguageName: params.preferredLanguageName,
+        });
+        return;
+      }
       const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
       const contactId = `cnt_${uid}_${params.contactUid}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
       const record: ContactRecord = {
@@ -5311,7 +5641,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
     },
-    [supabaseUser?.id, userAccount?.uid, userProfile?.uid]
+    [saveOrUpdateContact, supabaseUser?.id, userAccount?.uid, userProfile?.uid]
   );
 
   const toggleBlockContact = useCallback(async (contactId: string, blocked: boolean) => {
@@ -5503,9 +5833,17 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   const startDirectChat = useCallback(
     async (targetUser: UserProfile) => {
-      const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
-      const sorted = [uid, targetUser.uid].sort();
-      const chatId = `chat_${sorted[0]}_${sorted[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      const { data: sessionData } = await getSupabaseClient()
+        .auth.getSession()
+        .catch(() => ({ data: null }));
+      const uid =
+        sessionData?.session?.user?.id ||
+        supabaseUser?.id ||
+        userProfile?.uid ||
+        userAccount?.uid ||
+        'pkchat_local_user';
+      const sorted = normalizeDirectParticipantIds(uid, targetUser.uid);
+      const chatId = buildCanonicalDirectChatId(uid, targetUser.uid);
       setDirectChats((prev) => {
         if (prev.some((c) => c.chatId === chatId)) return prev;
         const next: DirectChat[] = [
@@ -5574,20 +5912,86 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       if (globalSecurityState.status === 'LOCKDOWN') {
         throw new Error('Message sending is temporarily paused during Emergency Security Lockdown. Your chat history remains safe.');
       }
-      const uid = userProfile?.uid || 'pkchat_local_user';
+      const { data: sessionData } = await getSupabaseClient()
+        .auth.getSession()
+        .catch(() => ({ data: null }));
+      const uid =
+        sessionData?.session?.user?.id ||
+        supabaseUser?.id ||
+        userProfile?.uid ||
+        userAccount?.uid ||
+        'pkchat_local_user';
       const senderId = uid;
       const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
       const senderLanguage = userProfile?.preferredLanguage || 'en';
 
+      const isTempTestChat = isTempTestChatId(params.chatId);
+      let resolvedChatId = params.chatId;
+      let resolvedParticipantIds = Array.from(
+        new Set([
+          uid,
+          ...(params.participantIds || []).filter(
+            (p) => Boolean(p) && p !== 'pkchat_local_user' && p !== 'pkchat_preview_user'
+          ),
+        ])
+      );
+      let peerUid: string | undefined;
+
+      if (params.chatType === 'direct' && !isTempTestChat) {
+        const matchingDirect = directChatsRef.current.find((c) => c.chatId === params.chatId);
+        const candidatePool = [
+          ...(params.participantIds || []),
+          ...(matchingDirect?.participantIds || []),
+        ].filter((p) => Boolean(p) && p !== 'pkchat_local_user' && p !== 'pkchat_preview_user');
+        peerUid = candidatePool.find((p) => p !== uid);
+        const canonicalPeer = peerUid || (candidatePool.includes(uid) ? uid : undefined);
+        if (canonicalPeer) {
+          const canonicalId = buildCanonicalDirectChatId(uid, canonicalPeer);
+          if (canonicalId) {
+            resolvedChatId = canonicalId;
+          }
+          resolvedParticipantIds = normalizeDirectParticipantIds(uid, canonicalPeer);
+        } else {
+          resolvedParticipantIds = normalizeDirectParticipantIds(uid);
+        }
+
+        if (resolvedChatId !== params.chatId) {
+          setDirectChats((prev) => {
+            const migrated = prev.map((c) =>
+              c.chatId === params.chatId
+                ? { ...c, chatId: resolvedChatId, participantIds: resolvedParticipantIds }
+                : c
+            );
+            const deduped = migrated.filter(
+              (c, idx, arr) => arr.findIndex((other) => other.chatId === c.chatId) === idx
+            );
+            saveLocalDirectChats(deduped, uid);
+            return deduped;
+          });
+          setActiveChatId((prevId) => (prevId === params.chatId ? resolvedChatId : prevId));
+        }
+      } else {
+        peerUid =
+          params.chatType === 'direct'
+            ? resolvedParticipantIds.find((p) => p !== uid)
+            : undefined;
+      }
+
       const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
       const useE2ee = Boolean(params.e2eeEnabled);
-      const peerUid = params.chatType === 'direct' ? params.participantIds.find((p) => p !== uid) : undefined;
       const peerPubKey = peerUid
         ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
         : undefined;
-      const encryptedPayload = useE2ee
-        ? await encryptE2eeText(params.text, params.chatId, peerPubKey)
-        : undefined;
+      let encryptedPayload: string | undefined;
+      let e2eeErrorMessage: string | undefined;
+      if (useE2ee) {
+        try {
+          encryptedPayload = await encryptE2eeText(params.text, resolvedChatId, peerPubKey);
+        } catch (encErr) {
+          e2eeErrorMessage =
+            encErr instanceof Error ? encErr.message : 'Unable to encrypt message.';
+        }
+      }
 
       const burnAfterSeconds =
         typeof params.burnAfterSeconds === 'number' && Number.isFinite(params.burnAfterSeconds) && params.burnAfterSeconds >= 5
@@ -5595,11 +5999,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           : undefined;
       const expiresAtMs = burnAfterSeconds ? Date.now() + burnAfterSeconds * 1000 : undefined;
 
+      const isCurrentlyOffline =
+        intentionalDataOff || (typeof navigator !== 'undefined' && navigator.onLine === false);
+
+      const initialDeliveryStatus: ChatMessage['deliveryStatus'] = e2eeErrorMessage
+        ? 'failed'
+        : isTempTestChat
+          ? 'sent'
+          : isCurrentlyOffline
+            ? 'queued'
+            : 'sending';
+
       const localMsg: ChatMessage = {
         messageId,
-        chatId: params.chatId,
+        chatId: resolvedChatId,
         chatType: params.chatType,
-        participantIds: params.participantIds,
+        participantIds: resolvedParticipantIds,
         senderId,
         senderName,
         senderLanguage,
@@ -5625,6 +6040,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         deleted: false,
         deliveredTo: [uid],
         readBy: [uid],
+        pendingOfflineSync: !isTempTestChat && isCurrentlyOffline && !e2eeErrorMessage,
+        deliveryStatus: initialDeliveryStatus,
+        ...(e2eeErrorMessage
+          ? { deliveryErrorCode: 'E2EE_ENCRYPT_ERROR', deliveryError: e2eeErrorMessage }
+          : isCurrentlyOffline && !isTempTestChat
+            ? { deliveryErrorCode: 'OFFLINE_QUEUED', deliveryError: 'Queued while offline.' }
+            : {}),
         createdAt: new Date().toISOString(),
       };
       // Save outgoing message locally on device FIRST so sender history never depends on temporary server storage
@@ -5632,7 +6054,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setMessages((prev) =>
         prev.some((m) => m.messageId === messageId) ? prev : [...prev, localMsg]
       );
-      const isTempTestChat = isTempTestChatId(params.chatId);
       const previewText =
         params.messageType === 'voice'
           ? ''
@@ -5643,10 +6064,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                 ? 'Photo'
                 : '');
       setDirectChats((prev) => {
-        const exists = prev.some((c) => c.chatId === params.chatId);
+        const exists = prev.some((c) => c.chatId === resolvedChatId);
         if (exists) {
           return prev.map((c) =>
-            c.chatId === params.chatId
+            c.chatId === resolvedChatId
               ? { ...c, lastMessage: previewText, lastSenderId: senderId, updatedAt: localMsg.createdAt }
               : c
           );
@@ -5664,6 +6085,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         }
         return prev;
       });
+
+      if (e2eeErrorMessage) {
+        return;
+      }
 
       if (isTempTestChat) {
         const replyDelayMs = params.messageType === 'voice' ? 900 : 650;
@@ -5738,9 +6163,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const queueForOfflineRetry = () => {
         const queued = enqueueOfflineMessage({
           messageId,
-          chatId: params.chatId,
+          chatId: resolvedChatId,
           chatType: params.chatType,
-          participantIds: params.participantIds,
+          participantIds: resolvedParticipantIds,
           senderId,
           senderName,
           senderLanguage,
@@ -5764,19 +6189,17 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         setOfflineQueuedRecords(queued);
       };
 
-      const isCurrentlyOffline =
-        intentionalDataOff || (typeof navigator !== 'undefined' && navigator.onLine === false);
       if (isCurrentlyOffline) {
         queueForOfflineRetry();
         return;
       }
 
-      // Publish live over Supabase Database + Realtime in parallel; if delivery fails, auto-queue for retry
-      void publishMessageToSupabase({
+      // Publish live over Supabase Database + Realtime in parallel and track exact DB/RLS status
+      void publishMessageToSupabaseDetailed({
         messageId,
-        chatId: params.chatId,
+        chatId: resolvedChatId,
         chatType: params.chatType,
-        participantIds: params.participantIds,
+        participantIds: resolvedParticipantIds,
         senderId,
         senderName,
         senderLanguage,
@@ -5791,16 +6214,258 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         occasionKey: params.occasionKey?.slice(0, 64),
         expiresAtMs,
       })
-        .then((delivered) => {
-          if (!delivered) {
-            queueForOfflineRetry();
+        .then((result) => {
+          if (result.ok) {
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.messageId !== messageId) return m;
+                const alreadyDelivered = Boolean(
+                  m.deliveredTo?.some((id) => Boolean(id) && id !== senderId)
+                );
+                const nextMsg: ChatMessage = {
+                  ...m,
+                  pendingOfflineSync: false,
+                  deliveryStatus: alreadyDelivered ? 'delivered' : 'sent',
+                  deliveryErrorCode: undefined,
+                  deliveryError: undefined,
+                };
+                void saveLocalFirstMessage(nextMsg);
+                return nextMsg;
+              })
+            );
+            return;
           }
+
+          const shouldQueueOffline =
+            result.errorCode === 'OFFLINE' ||
+            intentionalDataOff ||
+            (typeof navigator !== 'undefined' && navigator.onLine === false);
+          if (shouldQueueOffline) {
+            queueForOfflineRetry();
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.messageId !== messageId) return m;
+                const nextMsg: ChatMessage = {
+                  ...m,
+                  pendingOfflineSync: true,
+                  deliveryStatus: 'queued',
+                  deliveryErrorCode: 'OFFLINE_QUEUED',
+                  deliveryError: result.errorMessage || 'Device is offline.',
+                };
+                void saveLocalFirstMessage(nextMsg);
+                return nextMsg;
+              })
+            );
+            return;
+          }
+
+          const errCode = result.errorCode || 'SEND_FAILED';
+          const errMessage = result.errorMessage || 'Message delivery failed.';
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.messageId !== messageId) return m;
+              const nextMsg: ChatMessage = {
+                ...m,
+                pendingOfflineSync: false,
+                deliveryStatus: 'failed',
+                deliveryErrorCode: errCode,
+                deliveryError: errMessage,
+              };
+              void saveLocalFirstMessage(nextMsg);
+              return nextMsg;
+            })
+          );
         })
-        .catch(() => {
-          queueForOfflineRetry();
+        .catch((err) => {
+          const errMessage = err instanceof Error ? err.message : 'Network error during send.';
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.messageId !== messageId) return m;
+              const nextMsg: ChatMessage = {
+                ...m,
+                pendingOfflineSync: false,
+                deliveryStatus: 'failed',
+                deliveryErrorCode: 'NETWORK_ERROR',
+                deliveryError: errMessage,
+              };
+              void saveLocalFirstMessage(nextMsg);
+              return nextMsg;
+            })
+          );
         });
     },
-    [directoryProfiles, globalSecurityState.status, intentionalDataOff, userAccount?.phoneNumber, userProfile]
+    [
+      directoryProfiles,
+      globalSecurityState.status,
+      intentionalDataOff,
+      supabaseUser?.id,
+      userAccount?.phoneNumber,
+      userAccount?.uid,
+      userProfile,
+    ]
+  );
+
+  const retryFailedMessage = useCallback(
+    async (messageId: string): Promise<boolean> => {
+      const targetMsg = messagesRef.current.find((m) => m.messageId === messageId);
+      if (!targetMsg || targetMsg.deleted) return false;
+      if (globalSecurityState.status === 'LOCKDOWN') return false;
+
+      const { data: sessionData } = await getSupabaseClient()
+        .auth.getSession()
+        .catch(() => ({ data: null }));
+      const uid =
+        sessionData?.session?.user?.id ||
+        supabaseUser?.id ||
+        userProfile?.uid ||
+        userAccount?.uid ||
+        targetMsg.senderId;
+
+      let resolvedChatId = targetMsg.chatId;
+      let resolvedParticipantIds = Array.from(
+        new Set([
+          uid,
+          ...(targetMsg.participantIds || []).filter(
+            (p) => Boolean(p) && p !== 'pkchat_local_user' && p !== 'pkchat_preview_user'
+          ),
+        ])
+      );
+      if (targetMsg.chatType === 'direct' && !isTempTestChatId(targetMsg.chatId)) {
+        const peerUid = resolvedParticipantIds.find((p) => p !== uid);
+        const canonicalPeer = peerUid || (resolvedParticipantIds.includes(uid) ? uid : undefined);
+        if (canonicalPeer) {
+          resolvedChatId = buildCanonicalDirectChatId(uid, canonicalPeer) || targetMsg.chatId;
+          resolvedParticipantIds = normalizeDirectParticipantIds(uid, canonicalPeer);
+        }
+      }
+
+      let nextEncryptedPayload = targetMsg.encryptedPayload;
+      if (targetMsg.e2eeEnabled && !nextEncryptedPayload) {
+        try {
+          const peerUid = resolvedParticipantIds.find((p) => p !== uid);
+          const peerPubKey = peerUid
+            ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
+            : undefined;
+          nextEncryptedPayload = await encryptE2eeText(
+            targetMsg.originalText,
+            resolvedChatId,
+            peerPubKey
+          );
+        } catch (encErr) {
+          const encMsg = encErr instanceof Error ? encErr.message : 'Unable to encrypt message.';
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.messageId !== messageId) return m;
+              const nextMsg: ChatMessage = {
+                ...m,
+                deliveryStatus: 'failed',
+                deliveryErrorCode: 'E2EE_ENCRYPT_ERROR',
+                deliveryError: encMsg,
+              };
+              void saveLocalFirstMessage(nextMsg);
+              return nextMsg;
+            })
+          );
+          return false;
+        }
+      }
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.messageId === messageId
+            ? {
+                ...m,
+                chatId: resolvedChatId,
+                senderId: uid,
+                participantIds: resolvedParticipantIds,
+                encryptedPayload: nextEncryptedPayload,
+                deliveredTo: Array.from(new Set([uid, ...(m.deliveredTo || [])])),
+                readBy: Array.from(new Set([uid, ...(m.readBy || [])])),
+                pendingOfflineSync: false,
+                deliveryStatus: 'sending',
+                deliveryErrorCode: undefined,
+                deliveryError: undefined,
+              }
+            : m
+        )
+      );
+
+      const resolvedMediaUrl =
+        targetMsg.mediaPreviewData &&
+        (targetMsg.mediaPreviewData.startsWith('https://') ||
+          (targetMsg.messageType === 'voice' &&
+            targetMsg.mediaPreviewData.startsWith('data:audio/') &&
+            targetMsg.mediaPreviewData.length <= 260_000))
+          ? targetMsg.mediaPreviewData
+          : undefined;
+
+      const result = await publishMessageToSupabaseDetailed({
+        messageId: targetMsg.messageId,
+        chatId: resolvedChatId,
+        chatType: targetMsg.chatType,
+        participantIds: resolvedParticipantIds,
+        senderId: uid,
+        senderName: targetMsg.senderName || getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
+        senderLanguage: targetMsg.senderLanguage || userProfile?.preferredLanguage || 'en',
+        messageType: targetMsg.messageType,
+        originalText: targetMsg.originalText,
+        mediaName: targetMsg.mediaName,
+        mediaMimeType: targetMsg.mediaMimeType,
+        mediaUrl: resolvedMediaUrl,
+        replyToId: targetMsg.replyToId,
+        replyToText: targetMsg.replyToText,
+        replyToSender: targetMsg.replyToSender,
+        occasionKey: targetMsg.occasionKey,
+        expiresAtMs: targetMsg.expiresAtMs,
+      });
+
+      if (result.ok) {
+        const nextQueue = removeOfflineOutboxItem(messageId);
+        setOfflineQueuedRecords(nextQueue);
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.messageId !== messageId) return m;
+            const alreadyDelivered = Boolean(m.deliveredTo?.some((id) => Boolean(id) && id !== uid));
+            const nextMsg: ChatMessage = {
+              ...m,
+              pendingOfflineSync: false,
+              deliveryStatus: alreadyDelivered ? 'delivered' : 'sent',
+              deliveryErrorCode: undefined,
+              deliveryError: undefined,
+            };
+            void saveLocalFirstMessage(nextMsg);
+            return nextMsg;
+          })
+        );
+        return true;
+      }
+
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.messageId !== messageId) return m;
+          const nextMsg: ChatMessage = {
+            ...m,
+            pendingOfflineSync: false,
+            deliveryStatus: 'failed',
+            deliveryErrorCode: result.errorCode || 'RETRY_FAILED',
+            deliveryError: result.errorMessage || 'Retry failed. Please check connection and try again.',
+          };
+          void saveLocalFirstMessage(nextMsg);
+          return nextMsg;
+        })
+      );
+      return false;
+    },
+    [
+      directoryProfiles,
+      globalSecurityState.status,
+      supabaseUser?.id,
+      userAccount?.phoneNumber,
+      userAccount?.uid,
+      userProfile?.fullName,
+      userProfile?.preferredLanguage,
+      userProfile?.uid,
+    ]
   );
 
   const editMessage = useCallback(
@@ -7539,17 +8204,28 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     return flushed;
   }, [runSosRelayChain]);
 
-  // Automatically flush queued offline SOS alerts immediately when connectivity returns
+  // Automatically flush queued offline SOS alerts immediately when connectivity returns or network switches
   useEffect(() => {
     const handleOnline = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void flushPendingSosQueue();
     };
+    const navConn = (
+      navigator as unknown as {
+        connection?: {
+          addEventListener?: (ev: string, fn: () => void) => void;
+          removeEventListener?: (ev: string, fn: () => void) => void;
+        };
+      }
+    )?.connection;
     window.addEventListener('online', handleOnline);
+    navConn?.addEventListener?.('change', handleOnline);
     if (supabaseConnected && getPendingSosAlerts().length > 0) {
       void flushPendingSosQueue();
     }
     return () => {
       window.removeEventListener('online', handleOnline);
+      navConn?.removeEventListener?.('change', handleOnline);
     };
   }, [flushPendingSosQueue, supabaseConnected]);
 
@@ -8708,12 +9384,37 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     });
   }, [officialFeedDisasters, publishedDisasters]);
 
+  const effectiveCallRecords = useMemo(() => {
+    if (!Array.isArray(callRecords) || callRecords.length === 0) return callRecords;
+    if (!Array.isArray(contacts) || contacts.length === 0) return callRecords;
+    const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
+    return callRecords.map((rec) => {
+      const isOutgoing = rec.callerId === uid;
+      const peerUid = (rec.participantIds || []).find((id) => id && id !== uid);
+      const peerPhone = isOutgoing ? rec.targetPhone : rec.callerPhone;
+      const matched = findMatchingSavedContact(contacts, { uid: peerUid, phone: peerPhone });
+      if (!matched) return rec;
+      const savedPhone = getContactPhoneE164(matched);
+      return isOutgoing
+        ? {
+            ...rec,
+            targetName: matched.displayName || rec.targetName,
+            ...(savedPhone ? { targetPhone: savedPhone } : {}),
+          }
+        : {
+            ...rec,
+            callerName: matched.displayName || rec.callerName,
+            ...(savedPhone ? { callerPhone: savedPhone } : {}),
+          };
+    });
+  }, [callRecords, contacts, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
+
   const activeCall = useMemo(() => {
     if (activeCallId) {
-      return callRecords.find((c) => c.callId === activeCallId) || null;
+      return effectiveCallRecords.find((c) => c.callId === activeCallId) || null;
     }
-    return callRecords.find((c) => c.status === 'active' || c.status === 'ringing') || null;
-  }, [callRecords, activeCallId]);
+    return effectiveCallRecords.find((c) => c.status === 'active' || c.status === 'ringing') || null;
+  }, [effectiveCallRecords, activeCallId]);
 
   const statuses = useMemo(() => {
     const map = new Map<string, StatusUpdate>();
@@ -8785,7 +9486,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                 item.mediaPreviewData.length <= 260_000))
               ? item.mediaPreviewData
               : undefined;
-          const ok = await publishMessageToSupabase({
+          const res = await publishMessageToSupabaseDetailed({
             messageId: item.messageId,
             chatId: item.chatId,
             chatType: item.chatType,
@@ -8802,11 +9503,49 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             replyToText: item.replyToText,
             expiresAtMs: item.expiresAtMs,
           });
-          if (!ok) {
-            break;
+          if (!res.ok) {
+            const isTransientOffline =
+              res.errorCode === 'OFFLINE' || res.errorCode === 'NETWORK_ERROR';
+            if (isTransientOffline) {
+              break;
+            }
+            const nextQueue = removeOfflineOutboxItem(item.messageId);
+            setOfflineQueuedRecords(nextQueue);
+            setMessages((prev) =>
+              prev.map((m) => {
+                if (m.messageId !== item.messageId) return m;
+                const failedMsg: ChatMessage = {
+                  ...m,
+                  pendingOfflineSync: false,
+                  deliveryStatus: 'failed',
+                  deliveryErrorCode: res.errorCode || 'SEND_FAILED',
+                  deliveryError: res.errorMessage || 'Queued message failed on send.',
+                };
+                void saveLocalFirstMessage(failedMsg);
+                return failedMsg;
+              })
+            );
+            continue;
           }
           const nextQueue = removeOfflineOutboxItem(item.messageId);
           setOfflineQueuedRecords(nextQueue);
+          setMessages((prev) =>
+            prev.map((m) => {
+              if (m.messageId !== item.messageId) return m;
+              const alreadyDelivered = Boolean(
+                m.deliveredTo?.some((id) => Boolean(id) && id !== item.senderId)
+              );
+              const sentMsg: ChatMessage = {
+                ...m,
+                pendingOfflineSync: false,
+                deliveryStatus: alreadyDelivered ? 'delivered' : 'sent',
+                deliveryErrorCode: undefined,
+                deliveryError: undefined,
+              };
+              void saveLocalFirstMessage(sentMsg);
+              return sentMsg;
+            })
+          );
           sentCount += 1;
         } catch {
           break;
@@ -8826,10 +9565,23 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       void flushOfflineOutbox();
     }
     const handleOnline = () => {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
       void flushOfflineOutbox();
     };
+    const navConn = (
+      navigator as unknown as {
+        connection?: {
+          addEventListener?: (ev: string, fn: () => void) => void;
+          removeEventListener?: (ev: string, fn: () => void) => void;
+        };
+      }
+    )?.connection;
     window.addEventListener('online', handleOnline);
-    return () => window.removeEventListener('online', handleOnline);
+    navConn?.addEventListener?.('change', handleOnline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      navConn?.removeEventListener?.('change', handleOnline);
+    };
   }, [
     flushOfflineOutbox,
     intentionalDataOff,
@@ -8870,7 +9622,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
     if (!uid) return 0;
     let count = 0;
-    for (const rec of callRecords) {
+    for (const rec of effectiveCallRecords) {
       const isOutgoing = rec.callerId === uid;
       const isMissed =
         !isOutgoing &&
@@ -8882,7 +9634,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
     }
     return count;
-  }, [callRecords, lastViewedCallsAtMs, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
+  }, [effectiveCallRecords, lastViewedCallsAtMs, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
 
   const effectiveDirectoryProfiles = useMemo(() => {
     const safeList = Array.isArray(directoryProfiles) ? directoryProfiles.filter(Boolean) : [];
@@ -8892,15 +9644,27 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, [directoryProfiles]);
 
   const effectiveDirectChats = useMemo(() => {
-    const safeList = Array.isArray(directChats)
+    const myUid = userProfile?.uid || supabaseUser?.id || 'pkchat_local_user';
+    const baseList = Array.isArray(directChats)
       ? directChats.filter((c): c is DirectChat => Boolean(c && typeof c.chatId === 'string'))
       : [];
+    const safeList =
+      contacts.length === 0
+        ? baseList
+        : baseList.map((chat) => {
+            const peerUid = (chat.participantIds || []).find((id) => id && id !== myUid);
+            const matched = findMatchingSavedContact(contacts, {
+              uid: peerUid,
+              phone: chat.title,
+            });
+            if (!matched || matched.displayName === chat.title) return chat;
+            return { ...chat, title: matched.displayName };
+          });
     if (!TEMP_TEST_CHAT_ENABLED) return safeList;
-    const myUid = userProfile?.uid || supabaseUser?.id || 'pkchat_local_user';
     const testChatId = getTempTestChatId(myUid);
     if (safeList.some((c) => c.chatId === testChatId)) return safeList;
     return [buildTempTestDirectChat(myUid), ...safeList];
-  }, [directChats, supabaseUser?.id, userProfile?.uid]);
+  }, [contacts, directChats, supabaseUser?.id, userProfile?.uid]);
 
   const effectiveOnlineUserIds = useMemo(() => {
     const safeList = Array.isArray(onlineUserIds) ? onlineUserIds.filter(Boolean) : [];
@@ -8981,6 +9745,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     activeChatType,
     setActiveChat,
     addContact,
+    saveOrUpdateContact,
     toggleBlockContact,
     reportContact,
     incomingContactRequests,
@@ -8992,6 +9757,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     startDirectChat,
     createGroupChat,
     sendMessage,
+    retryFailedMessage,
     editMessage,
     deleteMessage,
     deleteMessageForMe,
@@ -9005,7 +9771,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     offlineOutboxCount: offlineQueuedRecords.length,
     flushOfflineOutbox,
     unreadMessagesCount,
-    callRecords,
+    callRecords: effectiveCallRecords,
     ringingAckCallIds,
     unseenMissedCallsCount,
     markMissedCallsSeen,

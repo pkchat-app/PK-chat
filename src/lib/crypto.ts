@@ -83,13 +83,65 @@ const E2EE_PRIV_KEY = 'pk_chat_e2ee_priv_jwk';
 const E2EE_PUB_KEY = 'pk_chat_e2ee_pub_jwk';
 const E2EE_DEVICE_SECRET_KEY = 'pk_chat_e2ee_device_secret_v3';
 
+let activeCryptoOwnerUid: string | null = null;
+let volatileDeviceSecretHex: string | null = null;
+
+function sanitizeCryptoOwnerUid(uid?: string | null): string | null {
+  const clean = typeof uid === 'string' ? uid.trim() : '';
+  if (!clean || clean === 'pkchat_local_user' || clean === 'anon') return null;
+  return clean.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64) || null;
+}
+
+function getScopedE2eeStorageKey(baseKey: string, ownerUid?: string | null): string {
+  const cleanOwner = sanitizeCryptoOwnerUid(ownerUid ?? activeCryptoOwnerUid);
+  return cleanOwner ? `${baseKey}:${cleanOwner}` : baseKey;
+}
+
+function safeStorageRemove(key: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(key);
+      return;
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(key);
+    }
+  } catch {
+    // ignore storage removal errors
+  }
+}
+
+export function setCryptoOwnerUid(uid: string | null): void {
+  const nextOwner = sanitizeCryptoOwnerUid(uid);
+  if (nextOwner !== activeCryptoOwnerUid) {
+    volatileDeviceSecretHex = null;
+    // Drop legacy unscoped keys whenever switching to a distinct authenticated account
+    if (activeCryptoOwnerUid && nextOwner) {
+      safeStorageRemove(E2EE_PRIV_KEY);
+      safeStorageRemove(E2EE_PUB_KEY);
+      safeStorageRemove(E2EE_DEVICE_SECRET_KEY);
+    }
+    activeCryptoOwnerUid = nextOwner;
+  }
+}
+
+export function clearE2eeMemoryOnSignOut(): void {
+  volatileDeviceSecretHex = null;
+  activeCryptoOwnerUid = null;
+  safeStorageRemove(E2EE_PRIV_KEY);
+  safeStorageRemove(E2EE_PUB_KEY);
+  safeStorageRemove(E2EE_DEVICE_SECRET_KEY);
+}
+
 export async function getOrCreateE2eeKeyPair(): Promise<{
   publicKeyBase64: string;
   fingerprint: string;
 }> {
   const subtle = requireSubtleCrypto();
-  let pubJwkStr = safeStorageGet(E2EE_PUB_KEY);
-  let privJwkStr = safeStorageGet(E2EE_PRIV_KEY);
+  const pubKeyStorageKey = getScopedE2eeStorageKey(E2EE_PUB_KEY);
+  const privKeyStorageKey = getScopedE2eeStorageKey(E2EE_PRIV_KEY);
+  let pubJwkStr = safeStorageGet(pubKeyStorageKey);
+  let privJwkStr = safeStorageGet(privKeyStorageKey);
 
   if (!pubJwkStr || !privJwkStr) {
     const keyPair = await subtle.generateKey(
@@ -101,8 +153,8 @@ export async function getOrCreateE2eeKeyPair(): Promise<{
     const privJwk = await subtle.exportKey('jwk', keyPair.privateKey);
     pubJwkStr = JSON.stringify(pubJwk);
     privJwkStr = JSON.stringify(privJwk);
-    safeStorageSet(E2EE_PUB_KEY, pubJwkStr);
-    safeStorageSet(E2EE_PRIV_KEY, privJwkStr);
+    safeStorageSet(pubKeyStorageKey, pubJwkStr);
+    safeStorageSet(privKeyStorageKey, privJwkStr);
   }
 
   const encoder = new TextEncoder();
@@ -116,10 +168,9 @@ export async function getOrCreateE2eeKeyPair(): Promise<{
   };
 }
 
-let volatileDeviceSecretHex: string | null = null;
-
 function getOrCreateDeviceSecretHex(): string {
-  const existing = safeStorageGet(E2EE_DEVICE_SECRET_KEY);
+  const secretStorageKey = getScopedE2eeStorageKey(E2EE_DEVICE_SECRET_KEY);
+  const existing = safeStorageGet(secretStorageKey);
   if (existing && /^[a-f0-9]{64}$/i.test(existing)) {
     volatileDeviceSecretHex = existing;
     return existing;
@@ -128,7 +179,7 @@ function getOrCreateDeviceSecretHex(): string {
   const bytes = getRandomBytes(32);
   const generated = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
   volatileDeviceSecretHex = generated;
-  safeStorageSet(E2EE_DEVICE_SECRET_KEY, generated);
+  safeStorageSet(secretStorageKey, generated);
   return generated;
 }
 
@@ -146,10 +197,11 @@ async function deriveLegacyReadOnlyAesKeyV1(chatId: string): Promise<CryptoKey> 
 async function deriveDeviceChannelAesKeyV3(chatId: string): Promise<CryptoKey> {
   const subtle = requireSubtleCrypto();
   const secretHex = getOrCreateDeviceSecretHex();
+  const ownerScope = activeCryptoOwnerUid || 'local';
   const encoder = new TextEncoder();
   const keyMaterial = await subtle.digest(
     'SHA-256',
-    encoder.encode(`pkchat_aes_channel:${chatId}:${secretHex}:e2ee_v3`)
+    encoder.encode(`pkchat_aes_channel:${ownerScope}:${chatId}:${secretHex}:e2ee_v3`)
   );
   return subtle.importKey('raw', keyMaterial, { name: 'AES-GCM' }, false, [
     'encrypt',
@@ -164,7 +216,7 @@ async function deriveEcdhChannelAesKeyV2(
   if (!peerPublicKeyBase64) return null;
   try {
     const subtle = requireSubtleCrypto();
-    const privJwkStr = safeStorageGet(E2EE_PRIV_KEY);
+    const privJwkStr = safeStorageGet(getScopedE2eeStorageKey(E2EE_PRIV_KEY));
     if (!privJwkStr) return null;
     const privJwk = { ...(JSON.parse(privJwkStr) as JsonWebKey) };
     const peerJwk = { ...(JSON.parse(atob(peerPublicKeyBase64)) as JsonWebKey) };

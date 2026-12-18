@@ -455,6 +455,60 @@ export function saveLocalDirectChats(chats: DirectChat[], uid?: string | null): 
   safeSetStorageItem(scopedKey(PK_LOCAL_CHATS_KEY, effectiveUid), JSON.stringify(chats.slice(0, 60)));
 }
 
+export function extractNormalizedPhoneDigits(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  return digits.length >= 6 ? digits : '';
+}
+
+export function getContactPhoneE164(contact?: Partial<ContactRecord> | null): string {
+  if (!contact) return '';
+  const candidate = String(contact.phoneE164 || contact.phoneMasked || '').trim();
+  if (!candidate) return '';
+  if (/^\+\d{6,16}$/.test(candidate.replace(/[\s-]/g, ''))) {
+    return `+${candidate.replace(/\D/g, '')}`;
+  }
+  const digits = candidate.replace(/\D/g, '');
+  if (digits.length >= 7 && !/verified|registered|member|contact|caller/i.test(candidate)) {
+    return candidate.startsWith('+') ? `+${digits}` : candidate;
+  }
+  return '';
+}
+
+export function findMatchingSavedContact(
+  contacts: ContactRecord[],
+  query: { uid?: string | null; phone?: string | null }
+): ContactRecord | undefined {
+  if (!Array.isArray(contacts) || contacts.length === 0) return undefined;
+  const uid = String(query.uid || '').trim();
+  if (uid) {
+    const byUid = contacts.find((c) => c.contactUid === uid);
+    if (byUid) return byUid;
+    if (uid.startsWith('phone_')) {
+      const uidDigits = uid.replace(/\D/g, '');
+      if (uidDigits.length >= 7) {
+        const byPhoneUid = contacts.find((c) => {
+          const cDigits = extractNormalizedPhoneDigits(c.phoneE164 || c.phoneMasked);
+          return (
+            cDigits === uidDigits ||
+            (cDigits.length >= 9 && uidDigits.length >= 9 && cDigits.slice(-9) === uidDigits.slice(-9))
+          );
+        });
+        if (byPhoneUid) return byPhoneUid;
+      }
+    }
+  }
+  const qDigits = extractNormalizedPhoneDigits(query.phone);
+  if (qDigits.length >= 7) {
+    return contacts.find((c) => {
+      const cDigits = extractNormalizedPhoneDigits(c.phoneE164 || c.phoneMasked);
+      if (!cDigits) return false;
+      if (cDigits === qDigits) return true;
+      return cDigits.length >= 9 && qDigits.length >= 9 && cDigits.slice(-9) === qDigits.slice(-9);
+    });
+  }
+  return undefined;
+}
+
 export function loadLocalContacts(uid: string): ContactRecord[] {
   const effectiveUid = String(uid || '').trim();
   if (!effectiveUid || effectiveUid === 'pkchat_local_user') return [];
@@ -465,18 +519,22 @@ export function loadLocalContacts(uid: string): ContactRecord[] {
       if (Array.isArray(parsed)) {
         return (parsed.slice(0, 120) as ContactRecord[])
           .filter((c) => Boolean(c && typeof c === 'object') && (!c.ownerId || c.ownerId === effectiveUid))
-          .map((c, idx) => ({
-            ...c,
-            ownerId: c.ownerId || effectiveUid,
-            id:
-              typeof c.id === 'string' && c.id.trim()
-                ? c.id.trim()
-                : `local_contact_id_${idx}`,
-            contactUid:
-              typeof c.contactUid === 'string' && c.contactUid.trim()
-                ? c.contactUid.trim()
-                : `local_contact_uid_${idx}`,
-          }));
+          .map((c, idx) => {
+            const derivedPhone = getContactPhoneE164(c);
+            return {
+              ...c,
+              ownerId: c.ownerId || effectiveUid,
+              id:
+                typeof c.id === 'string' && c.id.trim()
+                  ? c.id.trim()
+                  : `local_contact_id_${idx}`,
+              contactUid:
+                typeof c.contactUid === 'string' && c.contactUid.trim()
+                  ? c.contactUid.trim()
+                  : `local_contact_uid_${idx}`,
+              ...(derivedPhone ? { phoneE164: derivedPhone, phoneMasked: derivedPhone } : {}),
+            };
+          });
       }
     } catch {
       // Return empty on parse failure to avoid cross-user bleed

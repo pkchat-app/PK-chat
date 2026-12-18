@@ -46,10 +46,21 @@ export interface PkRestoreSummary {
   restoredCallIds: string[];
 }
 
-export function getLastBackupMeta(): PkBackupMeta | null {
+function sanitizeBackupOwnerUid(ownerUid?: string | null): string {
+  const clean = typeof ownerUid === 'string' ? ownerUid.trim() : '';
+  if (!clean || clean === 'pkchat_local_user' || clean === 'anon') return '';
+  return clean.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+}
+
+function getScopedLastBackupMetaKey(ownerUid?: string | null): string {
+  const cleanOwner = sanitizeBackupOwnerUid(ownerUid);
+  return cleanOwner ? `${LAST_BACKUP_META_KEY}:${cleanOwner}` : LAST_BACKUP_META_KEY;
+}
+
+export function getLastBackupMeta(ownerUid?: string | null): PkBackupMeta | null {
   if (typeof window === 'undefined') return null;
   try {
-    const raw = window.localStorage.getItem(LAST_BACKUP_META_KEY);
+    const raw = window.localStorage.getItem(getScopedLastBackupMetaKey(ownerUid));
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PkBackupMeta>;
     if (!parsed || typeof parsed.lastBackupAt !== 'string') return null;
@@ -64,10 +75,22 @@ export function getLastBackupMeta(): PkBackupMeta | null {
   }
 }
 
-function saveLastBackupMeta(meta: PkBackupMeta): void {
+function saveLastBackupMeta(meta: PkBackupMeta, ownerUid?: string | null): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(LAST_BACKUP_META_KEY, JSON.stringify(meta));
+    window.localStorage.setItem(getScopedLastBackupMetaKey(ownerUid), JSON.stringify(meta));
+  } catch {
+    // Non-fatal
+  }
+}
+
+export function clearBackupMetaOnSignOut(ownerUid?: string | null): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(LAST_BACKUP_META_KEY);
+    if (ownerUid) {
+      window.localStorage.removeItem(getScopedLastBackupMetaKey(ownerUid));
+    }
   } catch {
     // Non-fatal
   }
@@ -221,12 +244,15 @@ export async function exportLocalBackupBundle(options?: {
   const allCalls = Array.from(callMap.values());
   const exportedAt = new Date().toISOString();
 
-  saveLastBackupMeta({
-    lastBackupAt: exportedAt,
-    messagesCount: allMessages.length,
-    voiceNotesCount: voiceNotes.length,
-    callsCount: allCalls.length,
-  });
+  saveLastBackupMeta(
+    {
+      lastBackupAt: exportedAt,
+      messagesCount: allMessages.length,
+      voiceNotesCount: voiceNotes.length,
+      callsCount: allCalls.length,
+    },
+    options?.ownerUid
+  );
 
   return {
     schema: PK_BACKUP_SCHEMA,
@@ -278,6 +304,7 @@ export async function downloadLocalBackupFile(options?: {
 export function parseBackupJsonText(jsonText: string): {
   ok: boolean;
   reason?: string;
+  ownerUid?: string;
   messages: ChatMessage[];
   calls: CallRecord[];
 } {
@@ -297,6 +324,8 @@ export function parseBackupJsonText(jsonText: string): {
     return { ok: false, reason: 'INVALID_FORMAT', messages: [], calls: [] };
   }
   const obj = parsed as Record<string, unknown>;
+  const ownerUid =
+    typeof obj.ownerUid === 'string' && obj.ownerUid.trim() ? obj.ownerUid.trim() : undefined;
   const rawMessages = [
     ...(Array.isArray(obj.messages) ? obj.messages : []),
     ...(Array.isArray(obj.voiceNotes) ? obj.voiceNotes : []),
@@ -333,6 +362,7 @@ export function parseBackupJsonText(jsonText: string): {
 
   return {
     ok: true,
+    ownerUid,
     messages: Array.from(msgById.values()),
     calls: Array.from(callById.values()),
   };
@@ -359,6 +389,22 @@ export async function restoreFromBackupBundle(
     return {
       ok: false,
       reason: parsed.reason || 'INVALID_BACKUP',
+      restoredMessages: 0,
+      restoredVoiceNotes: 0,
+      restoredCalls: 0,
+      skippedExistingMessages: 0,
+      skippedExistingCalls: 0,
+      restoredMessageIds: [],
+      restoredCallIds: [],
+    };
+  }
+
+  const backupOwner = sanitizeBackupOwnerUid(parsed.ownerUid);
+  const targetOwner = sanitizeBackupOwnerUid(options?.ownerUid);
+  if (backupOwner && targetOwner && backupOwner !== targetOwner) {
+    return {
+      ok: false,
+      reason: 'OWNER_MISMATCH',
       restoredMessages: 0,
       restoredVoiceNotes: 0,
       restoredCalls: 0,
@@ -458,6 +504,7 @@ export async function restoreFromBackupBundle(
       window.dispatchEvent(
         new CustomEvent(PK_BACKUP_RESTORED_EVENT, {
           detail: {
+            ownerUid: options?.ownerUid,
             restoredMessages: restoredMessageRecords,
             restoredCalls: restoredCallRecords,
             unhiddenDeletedForMeIds,

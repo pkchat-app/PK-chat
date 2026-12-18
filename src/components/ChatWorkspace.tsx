@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   ArrowLeft,
   AudioLines,
   Ban,
@@ -28,6 +29,7 @@ import {
   Forward,
   Globe,
   Image as ImageIcon,
+  Loader2,
   Lock,
   MapPin,
   MessageSquare,
@@ -61,6 +63,7 @@ import {
   Unlock,
   User,
   UserPlus,
+  Users,
   Video,
   Volume2,
   X,
@@ -74,8 +77,14 @@ import {
   STICKERS,
 } from '../data/constants';
 import { usePkChat } from '../context/PkChatContext';
-import { getDialpadContactsStorageKey } from '../lib/pkLocalProfile';
-import { ChatMessage, DirectChat, PhoneDirectoryEntry, UserProfile } from '../types/pkchat';
+import {
+  extractNormalizedPhoneDigits,
+  findMatchingSavedContact,
+  getContactPhoneE164,
+  getDialpadContactsStorageKey,
+} from '../lib/pkLocalProfile';
+import { normalizePhoneToE164 } from '../lib/phoneAuth';
+import { ChatMessage, ContactRecord, DirectChat, PhoneDirectoryEntry, UserProfile } from '../types/pkchat';
 import {
   fetchOfficialDisasters,
   generateCelebrationGreeting,
@@ -1336,6 +1345,7 @@ export function ChatWorkspace() {
     activeChatId,
     setActiveChat,
     addContact,
+    saveOrUpdateContact,
     toggleBlockContact,
     reportContact,
     incomingContactRequests,
@@ -1347,6 +1357,7 @@ export function ChatWorkspace() {
     startDirectChat,
     createGroupChat,
     sendMessage,
+    retryFailedMessage,
     editMessage,
     deleteMessage,
     deleteMessageForMe,
@@ -1749,6 +1760,9 @@ export function ChatWorkspace() {
   const [replyTarget, setReplyTarget] = useState<ChatMessage | null>(null);
   const [forwardMsg, setForwardMsg] = useState<ChatMessage | null>(null);
   const [decryptedCache, setDecryptedCache] = useState<Record<string, string>>({});
+  useEffect(() => {
+    setDecryptedCache({});
+  }, [userProfile?.uid]);
   const [chatActionError, setChatActionError] = useState<string | null>(null);
   const [chatSecurityToast, setChatSecurityToast] = useState<string | null>(null);
   const [playingMsgId, setPlayingMsgId] = useState<string | null>(null);
@@ -1857,11 +1871,17 @@ export function ChatWorkspace() {
     };
   }, [pendingVoiceNote]);
 
-  // Add Contact, Phone Discovery & Create Group modals
+  // Add/Edit Contact, Phone Discovery & Create Group modals
   const [showAddContact, setShowAddContact] = useState(false);
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
+  const [editingContactUid, setEditingContactUid] = useState<string | null>(null);
   const [newContactName, setNewContactName] = useState('');
-  const [newContactCountry, setNewContactCountry] = useState(COUNTRIES[0].name);
+  const [newContactDialCode, setNewContactDialCode] = useState(selectedCountry.dialCode || '+94');
+  const [newContactPhone, setNewContactPhone] = useState('');
+  const [newContactCountry, setNewContactCountry] = useState(selectedCountry.name || COUNTRIES[0].name);
   const [newContactLang, setNewContactLang] = useState('ta');
+  const [contactFormError, setContactFormError] = useState<string | null>(null);
+  const [contactSaveBusy, setContactSaveBusy] = useState(false);
   const [lookupDialCode, setLookupDialCode] = useState(selectedCountry.dialCode || '+94');
   const [lookupPhoneInput, setLookupPhoneInput] = useState('');
   const [lookupBusy, setLookupBusy] = useState(false);
@@ -2680,7 +2700,7 @@ export function ChatWorkspace() {
 
   const activeMessages = useMemo(() => {
     if (!currentChatId) return [];
-    const myUid = userProfile?.uid || '';
+    const myUid = supabaseUser?.id || userProfile?.uid || '';
     return messages
       .filter(
         (m) =>
@@ -2693,7 +2713,7 @@ export function ChatWorkspace() {
         const tb = typeof b.createdAt === 'string' ? Date.parse(b.createdAt) || 0 : 0;
         return ta - tb;
       });
-  }, [messages, currentChatId, deletedForMeIds, userProfile?.uid]);
+  }, [messages, currentChatId, deletedForMeIds, supabaseUser?.id, userProfile?.uid]);
 
   const activeWallpaper = useMemo(() => {
     const wpId =
@@ -2758,27 +2778,33 @@ export function ChatWorkspace() {
       }
     }
 
-    const rawName = prof?.fullName || chat.title || 'Direct Conversation';
+    const savedContact = findMatchingSavedContact(contacts, {
+      uid: partnerUid,
+      phone: chat.title,
+    });
+    const rawName = savedContact?.displayName || prof?.fullName || chat.title || 'Direct Conversation';
     const cleanName = rawName.includes('@') ? 'PK Chat Contact' : rawName;
-    let resolvedPhone: string | undefined;
-    try {
-      const dialStorageKey = getDialpadContactsStorageKey(userProfile?.uid);
-      const savedRaw = dialStorageKey ? localStorage.getItem(dialStorageKey) : null;
-      if (savedRaw) {
-        const savedList = JSON.parse(savedRaw) as Array<{ name?: string; phone?: string }>;
-        const matchedSaved = Array.isArray(savedList)
-          ? savedList.find(
-              (item) =>
-                item?.name &&
-                cleanName &&
-                item.name.trim().toLowerCase() === cleanName.trim().toLowerCase() &&
-                item.phone
-            )
-          : undefined;
-        if (matchedSaved?.phone) resolvedPhone = matchedSaved.phone;
+    let resolvedPhone: string | undefined = getContactPhoneE164(savedContact) || undefined;
+    if (!resolvedPhone) {
+      try {
+        const dialStorageKey = getDialpadContactsStorageKey(userProfile?.uid);
+        const savedRaw = dialStorageKey ? localStorage.getItem(dialStorageKey) : null;
+        if (savedRaw) {
+          const savedList = JSON.parse(savedRaw) as Array<{ name?: string; phone?: string }>;
+          const matchedSaved = Array.isArray(savedList)
+            ? savedList.find(
+                (item) =>
+                  item?.name &&
+                  cleanName &&
+                  item.name.trim().toLowerCase() === cleanName.trim().toLowerCase() &&
+                  item.phone
+              )
+            : undefined;
+          if (matchedSaved?.phone) resolvedPhone = matchedSaved.phone;
+        }
+      } catch {
+        // Ignore storage read failure
       }
-    } catch {
-      // Ignore storage read failure
     }
 
     return {
@@ -4068,9 +4094,12 @@ export function ChatWorkspace() {
     const rawName = (params.targetName || '').trim();
     const safeTargetName = !rawName || rawName.includes('@') ? 'PK Chat Contact' : rawName;
     const rawPhone = (params.targetPhone || '').trim();
+    const matchedSavedContact = params.targetUid
+      ? findMatchingSavedContact(contacts, { uid: params.targetUid })
+      : undefined;
     const matchedContactPhone =
-      !rawPhone && params.targetUid
-        ? contacts.find((c) => c.contactUid === params.targetUid)?.phoneMasked?.trim() || ''
+      !rawPhone && matchedSavedContact
+        ? getContactPhoneE164(matchedSavedContact) || matchedSavedContact.phoneMasked?.trim() || ''
         : '';
     const candidatePhone = rawPhone || matchedContactPhone;
     const safeTargetPhone =
@@ -4474,17 +4503,349 @@ export function ChatWorkspace() {
   const handleDecryptMessage = async (msg: ChatMessage) => {
     if (!msg.encryptedPayload) return;
     try {
+      const myUid = supabaseUser?.id || userProfile?.uid || '';
       const chatDoc = directChats.find((c) => c.chatId === msg.chatId);
-      const peerUid = chatDoc?.participantIds.find((id) => id !== userProfile?.uid);
+      const peerUid = chatDoc?.participantIds.find((id) => id !== myUid);
       const peerPubKey = peerUid
         ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
         : undefined;
       const plain = await decryptE2eeText(msg.encryptedPayload, msg.chatId, peerPubKey);
       setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: plain }));
     } catch {
-      setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: msg.originalText }));
+      if (msg.originalText && msg.originalText.trim().length > 0) {
+        setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: msg.originalText }));
+      } else {
+        setChatActionError(
+          'This encrypted message was locked with a different device key and cannot be decrypted on this device.'
+        );
+      }
     }
   };
+
+  const openSaveContactSheet = useCallback(
+    (preset?: {
+      id?: string | null;
+      contactUid?: string | null;
+      displayName?: string;
+      phoneNumber?: string;
+      country?: string;
+      preferredLanguage?: string;
+    }) => {
+      const existingByQuery = preset
+        ? (preset.id ? contacts.find((c) => c.id === preset.id) : undefined) ||
+          findMatchingSavedContact(contacts, {
+            uid: preset.contactUid,
+            phone: preset.phoneNumber,
+          })
+        : undefined;
+      const targetCountryName =
+        preset?.country || existingByQuery?.country || selectedCountry.name || COUNTRIES[0].name;
+      const matchedCountryObj =
+        COUNTRIES.find((c) => c.name.toLowerCase() === targetCountryName.toLowerCase()) ||
+        selectedCountry;
+      const initialPhone =
+        (preset?.phoneNumber && preset.phoneNumber.trim()) ||
+        getContactPhoneE164(existingByQuery) ||
+        '';
+      setEditingContactId(existingByQuery?.id || preset?.id || null);
+      setEditingContactUid(existingByQuery?.contactUid || preset?.contactUid || null);
+      setNewContactName((preset?.displayName ?? existingByQuery?.displayName ?? '').trim());
+      setNewContactCountry(matchedCountryObj.name);
+      setNewContactDialCode(matchedCountryObj.dialCode || '+94');
+      setNewContactPhone(initialPhone);
+      setNewContactLang(
+        preset?.preferredLanguage || existingByQuery?.preferredLanguage || 'en'
+      );
+      setContactFormError(null);
+      setShowAddContact(true);
+    },
+    [contacts, selectedCountry]
+  );
+
+  const openDirectChatForContact = useCallback(
+    (c: ContactRecord) => {
+      const phoneE164 = getContactPhoneE164(c);
+      const matchedDir =
+        directoryProfiles.find((p) => p.uid === c.contactUid) || undefined;
+      const targetCountryObj =
+        COUNTRIES.find((cn) => cn.name.toLowerCase() === (c.country || '').toLowerCase()) ||
+        selectedCountry;
+      const targetProfile: UserProfile = {
+        uid: matchedDir?.uid || c.contactUid,
+        fullName: c.displayName || matchedDir?.fullName || phoneE164 || 'PK Chat Contact',
+        about: matchedDir?.about || 'Hey there! I am using PK Chat.',
+        avatarUrl:
+          profileMediaCache[c.contactUid]?.avatarDataUrl || matchedDir?.avatarUrl || '',
+        country: c.country || matchedDir?.country || targetCountryObj.name,
+        countryCode: matchedDir?.countryCode || targetCountryObj.code || 'LK',
+        preferredLanguage: c.preferredLanguage || matchedDir?.preferredLanguage || 'en',
+        preferredLanguageName:
+          c.preferredLanguageName || matchedDir?.preferredLanguageName || 'English',
+        e2eePublicKey: matchedDir?.e2eePublicKey || '',
+        onlineStatus: matchedDir?.onlineStatus || 'offline',
+      };
+      void startDirectChat(targetProfile);
+    },
+    [directoryProfiles, profileMediaCache, selectedCountry, startDirectChat]
+  );
+
+  const liveE164Preview = useMemo(() => {
+    const trimmed = newContactPhone.trim();
+    if (!trimmed) return '';
+    return normalizePhoneToE164(trimmed, newContactDialCode);
+  }, [newContactDialCode, newContactPhone]);
+
+  const saveContactModalNode = showAddContact ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={editingContactId ? 'Edit contact' : 'Add contact'}
+      onClick={() => {
+        if (!contactSaveBusy) setShowAddContact(false);
+      }}
+      className="fixed inset-0 z-[80] bg-black/55 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="max-w-md w-full rounded-t-3xl sm:rounded-3xl bg-[#eef8ff]/95 dark:bg-slate-900/95 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+      >
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="text-lg font-bold text-[#0C2D48] dark:text-white">
+              {editingContactId ? 'Edit Contact' : 'New Contact'}
+            </h3>
+            <p className="text-[11px] text-[#0369A1]/80 dark:text-slate-400">
+              Saved with E.164 format and synced across Contacts, Chats &amp; Calls
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowAddContact(false)}
+            aria-label="Close contact sheet"
+            className="p-2 rounded-full hover:bg-sky-100 dark:hover:bg-slate-800"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="space-y-3">
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+              Name
+            </label>
+            <input
+              type="text"
+              value={newContactName}
+              onChange={(e) => {
+                setNewContactName(e.target.value);
+                setContactFormError(null);
+              }}
+              placeholder="Contact full name"
+              className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+            />
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+              Country &amp; Dial Code
+            </label>
+            <select
+              value={newContactCountry}
+              onChange={(e) => {
+                const chosen = COUNTRIES.find((c) => c.name === e.target.value);
+                setNewContactCountry(e.target.value);
+                if (chosen?.dialCode) setNewContactDialCode(chosen.dialCode);
+              }}
+              className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+            >
+              {COUNTRIES.map((c) => (
+                <option key={c.code} value={c.name}>
+                  {c.flag} {c.name} ({c.dialCode})
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+              Phone number (E.164)
+            </label>
+            <div className="flex items-center gap-2">
+              <span className="px-3 py-2.5 rounded-xl bg-sky-100/80 dark:bg-slate-800 border border-[#7dd3fc]/75 dark:border-slate-700 text-xs font-mono font-bold text-[#0369a1] dark:text-[#38bdf8] shrink-0">
+                {newContactDialCode}
+              </span>
+              <input
+                type="tel"
+                inputMode="tel"
+                value={newContactPhone}
+                onChange={(e) => {
+                  setNewContactPhone(e.target.value);
+                  setContactFormError(null);
+                }}
+                placeholder="071 786 0693 or +94717860693"
+                className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm font-mono text-slate-900 dark:text-white"
+              />
+            </div>
+            {liveE164Preview && (
+              <p className="mt-1 text-[11px] font-mono text-[#0284c7] dark:text-[#38bdf8]">
+                E.164: {liveE164Preview}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+              Preferred language
+            </label>
+            <select
+              value={newContactLang}
+              onChange={(e) => setNewContactLang(e.target.value)}
+              className="w-full px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm text-slate-900 dark:text-white"
+            >
+              {LANGUAGES.filter((l) => l.supported).map((l) => (
+                <option key={l.code} value={l.code}>
+                  {l.name} ({l.nativeName})
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        {contactFormError && (
+          <p className="text-xs font-semibold text-rose-600 dark:text-rose-400">
+            {contactFormError}
+          </p>
+        )}
+
+        <button
+          type="button"
+          disabled={contactSaveBusy}
+          onClick={async () => {
+            if (!newContactName.trim()) {
+              setContactFormError('Enter a contact name.');
+              return;
+            }
+            if (!newContactPhone.trim() && !editingContactUid) {
+              setContactFormError('Enter a phone number.');
+              return;
+            }
+            setContactFormError(null);
+            setContactSaveBusy(true);
+            try {
+              const lang = LANGUAGES.find((l) => l.code === newContactLang) || LANGUAGES[0];
+              const saved = await saveOrUpdateContact({
+                id: editingContactId || undefined,
+                contactUid: editingContactUid || undefined,
+                displayName: newContactName.trim(),
+                phoneNumber: newContactPhone.trim(),
+                dialCode: newContactDialCode,
+                country: newContactCountry,
+                preferredLanguage: lang.code,
+                preferredLanguageName: lang.name,
+              });
+              setContactProfileTarget((prev) =>
+                prev &&
+                ((editingContactUid && prev.uid === editingContactUid) ||
+                  prev.uid === saved.contactUid)
+                  ? {
+                      ...prev,
+                      name: saved.displayName,
+                      phone: getContactPhoneE164(saved) || prev.phone,
+                      country: saved.country || prev.country,
+                    }
+                  : prev
+              );
+              setNewContactName('');
+              setNewContactPhone('');
+              setEditingContactId(null);
+              setEditingContactUid(null);
+              setShowAddContact(false);
+            } catch (err) {
+              setContactFormError(
+                err instanceof Error ? err.message : 'Unable to save contact.'
+              );
+            } finally {
+              setContactSaveBusy(false);
+            }
+          }}
+          className="w-full py-3 rounded-xl pk-sky-glass-btn disabled:opacity-60 text-sm font-semibold"
+        >
+          {contactSaveBusy ? 'Saving...' : editingContactId ? 'Update Contact' : 'Save Contact'}
+        </button>
+      </div>
+    </div>
+  ) : null;
+
+  const newGroupModalNode = showNewGroup ? (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Create Multi-Language Group"
+      onClick={() => setShowNewGroup(false)}
+      className="fixed inset-0 z-[78] bg-black/50 backdrop-blur-sm flex items-center justify-center p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="max-w-md w-full rounded-3xl bg-[#e3f3ff]/92 dark:bg-slate-900/95 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 p-6 space-y-4 shadow-2xl"
+      >
+        <div className="flex items-center justify-between">
+          <h3 className="text-lg font-bold">Create Multi-Language Group</h3>
+          <button type="button" onClick={() => setShowNewGroup(false)} className="p-2">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+        <input
+          type="text"
+          value={newGroupName}
+          onChange={(e) => setNewGroupName(e.target.value)}
+          placeholder="Group name (e.g. London & Colombo Team)"
+          className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
+        />
+        <input
+          type="text"
+          value={newGroupDesc}
+          onChange={(e) => setNewGroupDesc(e.target.value)}
+          placeholder="Group description (optional)"
+          className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
+        />
+        <div className="max-h-40 overflow-y-auto space-y-1.5 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
+          {directoryProfiles.map((m) => (
+            <label key={m.uid} className="flex items-center gap-2 text-xs cursor-pointer py-1">
+              <input
+                type="checkbox"
+                checked={selectedGroupMembers.includes(m.uid)}
+                onChange={(e) =>
+                  setSelectedGroupMembers((prev) =>
+                    e.target.checked ? [...prev, m.uid] : prev.filter((id) => id !== m.uid)
+                  )
+                }
+              />
+              <span>
+                {m.fullName} ({m.preferredLanguageName})
+              </span>
+            </label>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={async () => {
+            if (!newGroupName.trim()) return;
+            await createGroupChat({
+              name: newGroupName.trim(),
+              description: newGroupDesc,
+              memberIds: selectedGroupMembers,
+            });
+            setNewGroupName('');
+            setNewGroupDesc('');
+            setShowNewGroup(false);
+          }}
+          className="w-full py-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-sm font-semibold"
+        >
+          Create Group Chat
+        </button>
+      </div>
+    </div>
+  ) : null;
 
   const scheduleModalNode = showScheduleModal ? (
     <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
@@ -5130,12 +5491,33 @@ export function ChatWorkspace() {
 
   // Screen 9: Contacts Screen
   if (activeScreen === 'contacts') {
-    const filteredDir = directoryProfiles.filter(
-      (p) =>
-        p.fullName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.country.toLowerCase().includes(searchQuery.toLowerCase()) ||
-        p.preferredLanguageName.toLowerCase().includes(searchQuery.toLowerCase())
-    );
+    const q = searchQuery.trim().toLowerCase();
+    const qDigits = extractNormalizedPhoneDigits(searchQuery);
+    const filteredContacts = contacts.filter((c) => {
+      if (!q) return true;
+      const e164 = getContactPhoneE164(c);
+      const cDigits = extractNormalizedPhoneDigits(e164 || c.phoneMasked);
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.country.toLowerCase().includes(q) ||
+        (c.preferredLanguageName || c.preferredLanguage || '').toLowerCase().includes(q) ||
+        (e164 || c.phoneMasked || '').toLowerCase().includes(q) ||
+        (qDigits.length >= 3 && cDigits.includes(qDigits))
+      );
+    });
+    const filteredDir = directoryProfiles.filter((p) => {
+      if (!q) return true;
+      const savedMatch = findMatchingSavedContact(contacts, { uid: p.uid });
+      const savedPhone = getContactPhoneE164(savedMatch);
+      const pDigits = extractNormalizedPhoneDigits(savedPhone);
+      return (
+        p.fullName.toLowerCase().includes(q) ||
+        p.country.toLowerCase().includes(q) ||
+        p.preferredLanguageName.toLowerCase().includes(q) ||
+        (savedMatch?.displayName || '').toLowerCase().includes(q) ||
+        (qDigits.length >= 3 && pDigits.includes(qDigits))
+      );
+    });
 
     return (
       <div className="p-4 lg:p-8 max-w-4xl mx-auto space-y-5">
@@ -5145,7 +5527,7 @@ export function ChatWorkspace() {
               Select Contact
             </h1>
             <p className="text-xs font-medium text-[#0369A1]/80 dark:text-slate-400">
-              {contacts.length + filteredDir.length} PK Chat contacts · Messages automatically adapt to each contact&apos;s language
+              {filteredContacts.length + filteredDir.length} PK Chat contacts · Messages automatically adapt to each contact&apos;s language
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 self-start">
@@ -5158,11 +5540,20 @@ export function ChatWorkspace() {
               <span>Scan QR</span>
             </button>
             <button
-              onClick={() => setShowAddContact(true)}
+              type="button"
+              onClick={() => setShowNewGroup(true)}
+              className="px-4 py-2.5 rounded-full pk-marble-surface hover:brightness-105 text-[#0284c7] dark:text-[#38bdf8] text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-all"
+            >
+              <Users className="w-4 h-4" />
+              <span>New group</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => openSaveContactSheet()}
               className="px-4 py-2.5 rounded-full pk-sky-glass-btn text-xs font-semibold flex items-center gap-2 whitespace-nowrap transition-all"
             >
               <UserPlus className="w-4 h-4" />
-              <span>New Contact</span>
+              <span>New contact</span>
             </button>
           </div>
         </div>
@@ -5174,8 +5565,53 @@ export function ChatWorkspace() {
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search name, phone, country, or language..."
-            className="w-full pl-10 pr-4 py-2.5 rounded-full pk-marble-surface text-sm text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#0284c7]"
+            className="w-full pl-10 pr-9 py-2.5 rounded-full pk-marble-surface text-sm text-slate-900 dark:text-white placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-[#0284c7]"
           />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              aria-label="Clear contact search"
+              className="absolute right-3 top-1/2 -translate-y-1/2 p-1 rounded-full hover:bg-sky-100 dark:hover:bg-slate-800 text-slate-500"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+
+        {/* WhatsApp-style Quick Action Rows: New group & New contact */}
+        <div className="grid sm:grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => setShowNewGroup(true)}
+            className="flex items-center gap-3.5 px-4 py-3 rounded-2xl pk-marble-surface hover:brightness-105 text-left transition-all"
+          >
+            <span className="w-10 h-10 rounded-full pk-sky-glass-btn flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-[#0C2D48] dark:text-white">New group</p>
+              <p className="text-[11px] text-[#0369A1]/80 dark:text-slate-400 truncate">
+                Start a multi-language group conversation
+              </p>
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => openSaveContactSheet()}
+            className="flex items-center gap-3.5 px-4 py-3 rounded-2xl pk-marble-surface hover:brightness-105 text-left transition-all"
+          >
+            <span className="w-10 h-10 rounded-full pk-sky-glass-btn flex items-center justify-center shrink-0">
+              <UserPlus className="w-5 h-5" />
+            </span>
+            <div className="min-w-0">
+              <p className="text-sm font-bold text-[#0C2D48] dark:text-white">New contact</p>
+              <p className="text-[11px] text-[#0369A1]/80 dark:text-slate-400 truncate">
+                Save an E.164 phone number for Chats &amp; Calls
+              </p>
+            </div>
+          </button>
         </div>
 
         {/* Encrypted Phone Lookup & Consent-Based Connection */}
@@ -5357,98 +5793,133 @@ export function ChatWorkspace() {
           {/* Saved Contacts */}
           <div className="bg-[#e3f3ff]/78 dark:bg-slate-900 backdrop-blur-2xl border border-[#7dd3fc]/75 dark:border-slate-800 rounded-2xl p-5 space-y-4 shadow-[0_6px_22px_rgba(2,132,199,0.1)]">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              My Saved Contacts ({contacts.length})
+              My Saved Contacts ({filteredContacts.length})
             </h2>
-            {contacts.length === 0 ? (
+            {filteredContacts.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
-                No saved contacts yet. Add someone from the global directory or click Add Contact.
+                {searchQuery.trim()
+                  ? `No saved contacts match "${searchQuery.trim()}".`
+                  : 'No saved contacts yet. Tap New contact to add someone with an E.164 phone number.'}
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
-                {contacts.map((c) => (
-                  <div key={c.id} className="py-3.5 flex items-center justify-between gap-3">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openContactInfoProfile({
-                          uid: c.contactUid,
-                          name: c.displayName,
-                          phone: c.phoneMasked,
-                          country: c.country,
-                        })
-                      }
-                      className="flex items-center gap-3 min-w-0 text-left group flex-1"
-                      aria-label={`View profile for ${c.displayName}`}
+                {filteredContacts.map((c) => {
+                  const phoneE164 = getContactPhoneE164(c);
+                  return (
+                    <div
+                      key={c.id}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => openDirectChatForContact(c)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          openDirectChatForContact(c);
+                        }
+                      }}
+                      aria-label={`Open chat with ${c.displayName}`}
+                      className="py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 cursor-pointer hover:bg-sky-50/75 dark:hover:bg-slate-800/60 transition-colors"
                     >
-                      <UserAvatar
-                        src={profileMediaCache[c.contactUid]?.avatarDataUrl}
-                        name={c.displayName}
-                        blocked={c.blocked}
-                        size="md"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate group-hover:text-[#0284c7] transition-colors">
-                          {c.displayName}{' '}
-                          {c.blocked && (
-                            <span className="text-xs text-rose-600 dark:text-rose-400">· Blocked</span>
-                          )}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {c.phoneMasked ? `${c.phoneMasked} · ` : ''}
-                          {c.country} · {c.preferredLanguageName || c.preferredLanguage}
-                        </p>
+                      <div className="flex items-center gap-3 min-w-0 text-left flex-1">
+                        <UserAvatar
+                          src={profileMediaCache[c.contactUid]?.avatarDataUrl}
+                          name={c.displayName}
+                          blocked={c.blocked}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {c.displayName}{' '}
+                            {c.blocked && (
+                              <span className="text-xs text-rose-600 dark:text-rose-400">· Blocked</span>
+                            )}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {phoneE164 || c.phoneMasked ? `${phoneE164 || c.phoneMasked} · ` : ''}
+                            {c.country} · {c.preferredLanguageName || c.preferredLanguage}
+                          </p>
+                        </div>
                       </div>
-                    </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          launchOutgoingCall({
-                            targetUid: c.contactUid,
-                            callType: 'audio',
-                            targetName: c.displayName,
-                            targetPhone: c.phoneMasked,
-                          })
-                        }
-                        className="p-2 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white"
-                        title={`Voice call ${c.displayName}`}
-                        aria-label={`Voice call ${c.displayName}`}
-                      >
-                        <Phone className="w-4 h-4" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          launchOutgoingCall({
-                            targetUid: c.contactUid,
-                            callType: 'video',
-                            targetName: c.displayName,
-                            targetPhone: c.phoneMasked,
-                          })
-                        }
-                        className="p-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
-                        title={`Video call ${c.displayName}`}
-                        aria-label={`Video call ${c.displayName}`}
-                      >
-                        <Video className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => toggleBlockContact(c.id, !c.blocked)}
-                        className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
-                        title={c.blocked ? 'Unblock contact' : 'Block contact'}
-                      >
-                        <Ban className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => reportContact(c.id, 'Reported spam or abusive behavior')}
-                        className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-rose-600"
-                        title="Report contact"
-                      >
-                        <Flag className="w-4 h-4" />
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            launchOutgoingCall({
+                              targetUid: c.contactUid,
+                              callType: 'audio',
+                              targetName: c.displayName,
+                              targetPhone: phoneE164 || c.phoneMasked,
+                            });
+                          }}
+                          className="p-2 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white"
+                          title={`Voice call ${c.displayName}`}
+                          aria-label={`Voice call ${c.displayName}`}
+                        >
+                          <Phone className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            launchOutgoingCall({
+                              targetUid: c.contactUid,
+                              callType: 'video',
+                              targetName: c.displayName,
+                              targetPhone: phoneE164 || c.phoneMasked,
+                            });
+                          }}
+                          className="p-2 rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
+                          title={`Video call ${c.displayName}`}
+                          aria-label={`Video call ${c.displayName}`}
+                        >
+                          <Video className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openSaveContactSheet({
+                              id: c.id,
+                              contactUid: c.contactUid,
+                              displayName: c.displayName,
+                              phoneNumber: phoneE164,
+                              country: c.country,
+                              preferredLanguage: c.preferredLanguage,
+                            });
+                          }}
+                          className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-[#0284c7] dark:text-[#38bdf8]"
+                          title={`Edit ${c.displayName}`}
+                          aria-label={`Edit ${c.displayName}`}
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void toggleBlockContact(c.id, !c.blocked);
+                          }}
+                          className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300"
+                          title={c.blocked ? 'Unblock contact' : 'Block contact'}
+                        >
+                          <Ban className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void reportContact(c.id, 'Reported spam or abusive behavior');
+                          }}
+                          className="p-2 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-rose-600"
+                          title="Report contact"
+                        >
+                          <Flag className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
@@ -5458,194 +5929,173 @@ export function ChatWorkspace() {
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
               Verified PK CHAT Members ({filteredDir.length})
             </h2>
-            <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
-              {filteredDir.map((member) => {
-                const blockedByMe = (
-                  profileMedia?.blockedUserIds ??
-                  userProfile?.blockedUserIds ??
-                  []
-                ).includes(member.uid);
-                const cachedMedia = profileMediaCache[member.uid];
-                const avatarSrc = blockedByMe
-                  ? ''
-                  : sanitizeUserAvatarUrl(cachedMedia?.avatarDataUrl || member.avatarUrl);
-                return (
-                  <div key={member.uid} className="py-3.5 flex items-center justify-between gap-3">
-                    <button
-                      type="button"
+            {filteredDir.length === 0 ? (
+              <p className="text-sm text-slate-500 dark:text-slate-400 py-4">
+                No PK CHAT members match your search.
+              </p>
+            ) : (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-96 overflow-y-auto">
+                {filteredDir.map((member) => {
+                  const blockedByMe = (
+                    profileMedia?.blockedUserIds ??
+                    userProfile?.blockedUserIds ??
+                    []
+                  ).includes(member.uid);
+                  const cachedMedia = profileMediaCache[member.uid];
+                  const savedMatch = findMatchingSavedContact(contacts, { uid: member.uid });
+                  const displayName = savedMatch?.displayName || member.fullName;
+                  const savedPhone = getContactPhoneE164(savedMatch);
+                  const avatarSrc = blockedByMe
+                    ? ''
+                    : sanitizeUserAvatarUrl(cachedMedia?.avatarDataUrl || member.avatarUrl);
+                  return (
+                    <div
+                      key={member.uid}
+                      role="button"
+                      tabIndex={0}
                       onClick={() =>
-                        openContactInfoProfile({
-                          uid: member.uid,
-                          name: member.fullName,
-                          avatar: avatarSrc,
-                          about: cachedMedia?.about || member.about,
-                          country: member.country,
-                          isOnline: member.onlineStatus === 'online',
+                        void startDirectChat({
+                          ...member,
+                          fullName: displayName,
                         })
                       }
-                      className="flex items-center gap-3 min-w-0 text-left group flex-1"
-                      aria-label={`View profile for ${member.fullName}`}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          void startDirectChat({
+                            ...member,
+                            fullName: displayName,
+                          });
+                        }
+                      }}
+                      aria-label={`Open chat with ${displayName}`}
+                      className="py-3.5 px-2 -mx-2 rounded-xl flex items-center justify-between gap-3 cursor-pointer hover:bg-sky-50/75 dark:hover:bg-slate-800/60 transition-colors"
                     >
-                      <UserAvatar
-                        src={avatarSrc}
-                        name={member.fullName}
-                        blocked={blockedByMe}
-                        size="md"
-                      />
-                      <div className="min-w-0">
-                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate group-hover:text-[#0284c7] transition-colors">
-                          {member.fullName}{' '}
-                          {member.uid === userProfile?.uid && (
-                            <span className="text-xs text-[#0284c7] dark:text-[#38bdf8]">(You)</span>
-                          )}
-                          {blockedByMe && (
-                            <span className="text-xs text-rose-600 dark:text-rose-400"> · Blocked</span>
-                          )}
-                        </p>
-                        <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                          {member.country} · Speaks {member.preferredLanguageName} · {member.onlineStatus}
-                        </p>
+                      <div className="flex items-center gap-3 min-w-0 text-left flex-1">
+                        <UserAvatar
+                          src={avatarSrc}
+                          name={displayName}
+                          blocked={blockedByMe}
+                          size="md"
+                        />
+                        <div className="min-w-0">
+                          <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                            {displayName}{' '}
+                            {member.uid === userProfile?.uid && (
+                              <span className="text-xs text-[#0284c7] dark:text-[#38bdf8]">(You)</span>
+                            )}
+                            {blockedByMe && (
+                              <span className="text-xs text-rose-600 dark:text-rose-400"> · Blocked</span>
+                            )}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {savedPhone ? `${savedPhone} · ` : ''}
+                            {member.country} · Speaks {member.preferredLanguageName} · {member.onlineStatus}
+                          </p>
+                        </div>
                       </div>
-                    </button>
-                    <div className="flex items-center gap-1.5 shrink-0">
-                      {member.uid !== userProfile?.uid && (
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {member.uid !== userProfile?.uid && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (blockedByMe) {
+                                void unblockUserByUid(member.uid);
+                              } else {
+                                void blockUserByUid(member.uid, displayName);
+                              }
+                            }}
+                            className="p-1.5 rounded-lg border border-[#7dd3fc]/70 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-[#dff1ff]/80 dark:hover:bg-slate-800"
+                            title={blockedByMe ? 'Unblock user' : 'Block user'}
+                          >
+                            <Ban className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() =>
-                            blockedByMe
-                              ? unblockUserByUid(member.uid)
-                              : blockUserByUid(member.uid, member.fullName)
-                          }
-                          className="p-1.5 rounded-lg border border-[#7dd3fc]/70 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300 hover:bg-[#dff1ff]/80 dark:hover:bg-slate-800"
-                          title={blockedByMe ? 'Unblock user' : 'Block user'}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openSaveContactSheet({
+                              id: savedMatch?.id,
+                              contactUid: member.uid,
+                              displayName,
+                              phoneNumber: savedPhone,
+                              country: member.country,
+                              preferredLanguage: member.preferredLanguage,
+                            });
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-[#eef8ff]/75 dark:bg-transparent border border-[#7dd3fc]/75 dark:border-slate-700 text-xs font-medium hover:bg-[#dff1ff] dark:hover:bg-slate-800"
                         >
-                          <Ban className="w-3.5 h-3.5" />
+                          {savedMatch ? 'Edit' : 'Save'}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          addContact({
-                            contactUid: member.uid,
-                            displayName: member.fullName,
-                            country: member.country,
-                            preferredLanguage: member.preferredLanguage,
-                            preferredLanguageName: member.preferredLanguageName,
-                          })
-                        }
-                        className="px-3 py-1.5 rounded-lg bg-[#eef8ff]/75 dark:bg-transparent border border-[#7dd3fc]/75 dark:border-slate-700 text-xs font-medium hover:bg-[#dff1ff] dark:hover:bg-slate-800"
-                      >
-                        Save
-                      </button>
-                      {member.uid !== userProfile?.uid && !blockedByMe && (
-                        <>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              launchOutgoingCall({
-                                targetUid: member.uid,
-                                callType: 'audio',
-                                targetName: member.fullName,
-                              })
-                            }
-                            className="p-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white"
-                            title={`Voice call ${member.fullName}`}
-                            aria-label={`Voice call ${member.fullName}`}
-                          >
-                            <Phone className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              launchOutgoingCall({
-                                targetUid: member.uid,
-                                callType: 'video',
-                                targetName: member.fullName,
-                              })
-                            }
-                            className="p-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
-                            title={`Video call ${member.fullName}`}
-                            aria-label={`Video call ${member.fullName}`}
-                          >
-                            <Video className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => startDirectChat(member)}
-                        className="px-3 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-medium"
-                      >
-                        Chat
-                      </button>
+                        {member.uid !== userProfile?.uid && !blockedByMe && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                launchOutgoingCall({
+                                  targetUid: member.uid,
+                                  callType: 'audio',
+                                  targetName: displayName,
+                                  targetPhone: savedPhone || undefined,
+                                });
+                              }}
+                              className="p-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white"
+                              title={`Voice call ${displayName}`}
+                              aria-label={`Voice call ${displayName}`}
+                            >
+                              <Phone className="w-3.5 h-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                launchOutgoingCall({
+                                  targetUid: member.uid,
+                                  callType: 'video',
+                                  targetName: displayName,
+                                  targetPhone: savedPhone || undefined,
+                                });
+                              }}
+                              className="p-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white"
+                              title={`Video call ${displayName}`}
+                              aria-label={`Video call ${displayName}`}
+                            >
+                              <Video className="w-3.5 h-3.5" />
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            openContactInfoProfile({
+                              uid: member.uid,
+                              name: displayName,
+                              phone: savedPhone || undefined,
+                              avatar: avatarSrc,
+                              about: cachedMedia?.about || member.about,
+                              country: member.country,
+                              isOnline: member.onlineStatus === 'online',
+                            });
+                          }}
+                          className="px-2.5 py-1.5 rounded-lg bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-medium"
+                        >
+                          Info
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
 
-        {/* Add Contact Modal */}
-        {showAddContact && (
-          <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="max-w-md w-full rounded-3xl bg-[#e3f3ff]/92 dark:bg-slate-900/95 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 p-6 space-y-4 shadow-2xl">
-              <div className="flex items-center justify-between">
-                <h3 className="text-lg font-bold">Add International Contact</h3>
-                <button onClick={() => setShowAddContact(false)} className="p-2">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <input
-                type="text"
-                value={newContactName}
-                onChange={(e) => setNewContactName(e.target.value)}
-                placeholder="Contact full name"
-                className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
-              />
-              <select
-                value={newContactCountry}
-                onChange={(e) => setNewContactCountry(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
-              >
-                {COUNTRIES.map((c) => (
-                  <option key={c.code} value={c.name}>
-                    {c.flag} {c.name} ({c.dialCode})
-                  </option>
-                ))}
-              </select>
-              <select
-                value={newContactLang}
-                onChange={(e) => setNewContactLang(e.target.value)}
-                className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
-              >
-                {LANGUAGES.filter((l) => l.supported).map((l) => (
-                  <option key={l.code} value={l.code}>
-                    {l.name} ({l.nativeName})
-                  </option>
-                ))}
-              </select>
-              <button
-                onClick={async () => {
-                  if (!newContactName.trim()) return;
-                  const lang = LANGUAGES.find((l) => l.code === newContactLang) || LANGUAGES[0];
-                  await addContact({
-                    contactUid: `ext_${Date.now()}`,
-                    displayName: newContactName.trim(),
-                    country: newContactCountry,
-                    preferredLanguage: lang.code,
-                    preferredLanguageName: lang.name,
-                  });
-                  setNewContactName('');
-                  setShowAddContact(false);
-                }}
-                className="w-full py-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-sm font-semibold"
-              >
-                Save Contact
-              </button>
-            </div>
-          </div>
-        )}
+        {saveContactModalNode}
+        {newGroupModalNode}
         <QrCodeModal
           open={qrModalTab !== null}
           initialTab={qrModalTab || 'scan_code'}
@@ -5764,6 +6214,39 @@ export function ChatWorkspace() {
                       <span>Video</span>
                     </button>
                   </div>
+                )}
+
+                {contactProfileTarget.uid && contactProfileTarget.uid !== userProfile?.uid && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const targetUid = contactProfileTarget.uid!;
+                      const matched = findMatchingSavedContact(contacts, {
+                        uid: targetUid,
+                        phone: contactProfileTarget.phone,
+                      });
+                      setShowContactInfoModal(false);
+                      openSaveContactSheet({
+                        id: matched?.id,
+                        contactUid: targetUid,
+                        displayName: matched?.displayName || contactProfileTarget.name,
+                        phoneNumber: getContactPhoneE164(matched) || contactProfileTarget.phone || '',
+                        country: matched?.country || contactProfileTarget.country,
+                        preferredLanguage: matched?.preferredLanguage,
+                      });
+                    }}
+                    className="w-full py-2.5 px-3.5 rounded-2xl bg-sky-50 hover:bg-sky-100 dark:bg-[#202C33] dark:hover:bg-[#2A3942] border border-sky-200 dark:border-slate-700 text-[#0284C7] dark:text-[#38BDF8] font-semibold flex items-center justify-center gap-2 transition-colors"
+                  >
+                    <Edit3 className="w-4 h-4" />
+                    <span>
+                      {findMatchingSavedContact(contacts, {
+                        uid: contactProfileTarget.uid,
+                        phone: contactProfileTarget.phone,
+                      })
+                        ? 'Edit Contact'
+                        : 'Save Contact'}
+                    </span>
+                  </button>
                 )}
               </div>
             </div>
@@ -6753,9 +7236,23 @@ export function ChatWorkspace() {
                             {isChatMuted && <BellOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />}
                           </p>
                           <p className="text-[14px] text-[#667781] dark:text-[#8696A0] truncate leading-snug flex items-center gap-1">
-                            {!liveRowActivity && chat.lastSenderId === userProfile?.uid && (
-                              <PkReadReceiptTick isDelivered={previewDelivered} isSeen={previewSeen} />
-                            )}
+                            {!liveRowActivity &&
+                              (chat.lastSenderId === userProfile?.uid ||
+                                (Boolean(supabaseUser?.id) && chat.lastSenderId === supabaseUser?.id)) && (
+                                latestChatMessage?.deliveryStatus === 'failed' ? (
+                                  <AlertCircle
+                                    className="w-3.5 h-3.5 text-rose-500 shrink-0"
+                                    aria-label="Failed to send"
+                                  />
+                                ) : latestChatMessage?.deliveryStatus === 'sending' ? (
+                                  <Loader2
+                                    className="w-3 h-3 text-[#0284C7] animate-spin shrink-0"
+                                    aria-label="Sending"
+                                  />
+                                ) : (
+                                  <PkReadReceiptTick isDelivered={previewDelivered} isSeen={previewSeen} />
+                                )
+                              )}
                             <span className="truncate">
                               {liveRowActivity?.activity === 'recording' ? (
                                 <span className="font-semibold text-[#0284C7] dark:text-[#38BDF8]">
@@ -6944,68 +7441,8 @@ export function ChatWorkspace() {
           <MessageSquarePlus className="w-6 h-6" />
         </button>
 
-        {/* New Group Modal */}
-        {showNewGroup && (
-          <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-sm flex items-center justify-center p-4">
-            <div className="max-w-md w-full rounded-3xl bg-[#e3f3ff]/92 dark:bg-slate-900/95 backdrop-blur-2xl border border-[#7dd3fc] dark:border-slate-800 p-6 space-y-4 shadow-2xl">
-              <div className="flex items-center justify-between">
-                <h3 className="text-lg font-bold">Create Multi-Language Group</h3>
-                <button onClick={() => setShowNewGroup(false)} className="p-2">
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-              <input
-                type="text"
-                value={newGroupName}
-                onChange={(e) => setNewGroupName(e.target.value)}
-                placeholder="Group name (e.g. London & Colombo Team)"
-                className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
-              />
-              <input
-                type="text"
-                value={newGroupDesc}
-                onChange={(e) => setNewGroupDesc(e.target.value)}
-                placeholder="Group description (optional)"
-                className="w-full px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm"
-              />
-              <div className="max-h-40 overflow-y-auto space-y-1.5 border border-slate-200 dark:border-slate-800 rounded-xl p-2.5">
-                {directoryProfiles.map((m) => (
-                  <label key={m.uid} className="flex items-center gap-2 text-xs cursor-pointer py-1">
-                    <input
-                      type="checkbox"
-                      checked={selectedGroupMembers.includes(m.uid)}
-                      onChange={(e) =>
-                        setSelectedGroupMembers((prev) =>
-                          e.target.checked ? [...prev, m.uid] : prev.filter((id) => id !== m.uid)
-                        )
-                      }
-                    />
-                    <span>
-                      {m.fullName} ({m.preferredLanguageName})
-                    </span>
-                  </label>
-                ))}
-              </div>
-              <button
-                onClick={async () => {
-                  if (!newGroupName.trim()) return;
-                  await createGroupChat({
-                    name: newGroupName.trim(),
-                    description: newGroupDesc,
-                    memberIds: selectedGroupMembers,
-                  });
-                  setNewGroupName('');
-                  setNewGroupDesc('');
-                  setShowNewGroup(false);
-                }}
-                className="w-full py-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-sm font-semibold"
-              >
-                Create Group Chat
-              </button>
-            </div>
-          </div>
-        )}
-
+        {newGroupModalNode}
+        {saveContactModalNode}
         {scheduleModalNode}
         {tajTributeModalNode}
 
@@ -8234,8 +8671,18 @@ export function ChatWorkspace() {
                 const isDeleted = Boolean(
                   msg.deleted || msg.deletedForEveryone || msgMeta?.deletedForEveryone
                 );
-                const isMine = msg.senderId === userProfile?.uid;
-                const prevIsMine = prevMsg ? prevMsg.senderId === userProfile?.uid : null;
+                const isMine = Boolean(
+                  msg.senderId &&
+                    (msg.senderId === userProfile?.uid ||
+                      (supabaseUser?.id && msg.senderId === supabaseUser.id))
+                );
+                const prevIsMine = prevMsg
+                  ? Boolean(
+                      prevMsg.senderId &&
+                        (prevMsg.senderId === userProfile?.uid ||
+                          (supabaseUser?.id && prevMsg.senderId === supabaseUser.id))
+                    )
+                  : null;
                 const isSameSenderRun =
                   Boolean(prevMsg) &&
                   !showDateSeparator &&
@@ -8375,17 +8822,39 @@ export function ChatWorkspace() {
 
                 const showBubbleTail = !isFramelessCardBubble && !isSameSenderRun;
                 const receiptNode = isMine ? (
-                  msg.pendingOfflineSync ? (
+                  msg.deliveryStatus === 'failed' ? (
+                    <span
+                      className="inline-flex items-center gap-0.5 text-[10px] text-rose-600 dark:text-rose-400 font-semibold"
+                      title={
+                        msg.deliveryError
+                          ? `Error (${msg.deliveryErrorCode || 'SEND_FAILED'}): ${msg.deliveryError}`
+                          : `Message failed (${msg.deliveryErrorCode || 'SEND_FAILED'})`
+                      }
+                      aria-label="Failed to deliver"
+                    >
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                    </span>
+                  ) : msg.pendingOfflineSync || msg.deliveryStatus === 'queued' ? (
                     <span
                       className="inline-flex items-center gap-0.5 text-[10px] text-amber-600 dark:text-amber-300 font-semibold"
                       title="Queued offline — sends automatically when online"
+                      aria-label="Queued offline"
                     >
-                      <Clock className="w-3 h-3" />
+                      <Clock className="w-3 h-3 shrink-0" />
+                    </span>
+                  ) : msg.deliveryStatus === 'sending' ? (
+                    <span
+                      className="inline-flex items-center gap-0.5 text-[10px] text-[#0284C7] dark:text-[#38BDF8] font-semibold"
+                      title="Sending..."
+                      aria-label="Sending message"
+                    >
+                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
                     </span>
                   ) : (
                     <PkReadReceiptTick
                       isDelivered={Boolean(
-                        msg.deliveredTo && msg.deliveredTo.some((id) => id !== msg.senderId)
+                        msg.deliveryStatus === 'delivered' ||
+                          (msg.deliveredTo && msg.deliveredTo.some((id) => id !== msg.senderId))
                       )}
                       isSeen={Boolean(
                         (isGroup || userSettings?.readReceipts !== false) &&
@@ -9404,6 +9873,31 @@ export function ChatWorkspace() {
                         {receiptNode}
                         </div>
                       </div>
+                      )}
+
+                      {isMine && msg.deliveryStatus === 'failed' && !isDeleted && (
+                        <div className="mt-1.5 pt-1.5 border-t border-rose-300/60 dark:border-rose-700/50 flex items-center justify-between gap-2 text-[11px] text-rose-700 dark:text-rose-300">
+                          <span
+                            className="inline-flex items-center gap-1 min-w-0 font-semibold"
+                            title={msg.deliveryError || 'Message could not be delivered.'}
+                          >
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                            <span className="truncate">
+                              Failed ({msg.deliveryErrorCode || 'SEND_FAILED'})
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={(ev) => {
+                              ev.stopPropagation();
+                              void retryFailedMessage(msg.messageId);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-semibold shrink-0 transition-colors"
+                          >
+                            <RefreshCw className="w-3 h-3" />
+                            <span>Retry</span>
+                          </button>
+                        </div>
                       )}
                     </div>
 
@@ -11623,6 +12117,8 @@ export function ChatWorkspace() {
       )}
 
       {/* Schedule Wish / Status Post Modal (scheduled_posts) */}
+      {saveContactModalNode}
+      {newGroupModalNode}
       {scheduleModalNode}
       {tajTributeModalNode}
 
@@ -12286,47 +12782,82 @@ export function ChatWorkspace() {
 
               {/* WhatsApp-style Quick Actions: Message / Audio / Video */}
               {!(contactProfileTarget?.isGroup ?? isGroup) && (
-                <div className="grid grid-cols-3 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setShowContactInfoModal(false)}
-                    className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-[#0284c7]/20 dark:hover:bg-[#0284c7]/35 border border-[#7dd3fc]/70 dark:border-[#38bdf8]/40 text-[#0369a1] dark:text-[#38bdf8] font-semibold transition-colors"
-                  >
-                    <MessageSquare className="w-4 h-4" />
-                    <span>Message</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowContactInfoModal(false);
-                      launchOutgoingCall({
-                        targetUid: contactProfileTarget?.uid || activePartner?.uid,
-                        callType: 'audio',
-                        targetName: contactProfileTarget?.name || currentTitle,
-                        targetPhone: contactProfileTarget?.phone,
-                      });
-                    }}
-                    className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold transition-colors shadow-xs"
-                  >
-                    <Phone className="w-4 h-4" />
-                    <span>Audio</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setShowContactInfoModal(false);
-                      launchOutgoingCall({
-                        targetUid: contactProfileTarget?.uid || activePartner?.uid,
-                        callType: 'video',
-                        targetName: contactProfileTarget?.name || currentTitle,
-                        targetPhone: contactProfileTarget?.phone,
-                      });
-                    }}
-                    className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#0369a1] hover:bg-[#075985] text-white font-semibold transition-colors shadow-xs"
-                  >
-                    <Video className="w-4 h-4" />
-                    <span>Video</span>
-                  </button>
+                <div className="space-y-2">
+                  <div className="grid grid-cols-3 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowContactInfoModal(false)}
+                      className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#e0f2fe] hover:bg-[#bae6fd] dark:bg-[#0284c7]/20 dark:hover:bg-[#0284c7]/35 border border-[#7dd3fc]/70 dark:border-[#38bdf8]/40 text-[#0369a1] dark:text-[#38bdf8] font-semibold transition-colors"
+                    >
+                      <MessageSquare className="w-4 h-4" />
+                      <span>Message</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowContactInfoModal(false);
+                        launchOutgoingCall({
+                          targetUid: contactProfileTarget?.uid || activePartner?.uid,
+                          callType: 'audio',
+                          targetName: contactProfileTarget?.name || currentTitle,
+                          targetPhone: contactProfileTarget?.phone,
+                        });
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold transition-colors shadow-xs"
+                    >
+                      <Phone className="w-4 h-4" />
+                      <span>Audio</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowContactInfoModal(false);
+                        launchOutgoingCall({
+                          targetUid: contactProfileTarget?.uid || activePartner?.uid,
+                          callType: 'video',
+                          targetName: contactProfileTarget?.name || currentTitle,
+                          targetPhone: contactProfileTarget?.phone,
+                        });
+                      }}
+                      className="flex flex-col items-center justify-center gap-1.5 py-2.5 px-2 rounded-2xl bg-[#0369a1] hover:bg-[#075985] text-white font-semibold transition-colors shadow-xs"
+                    >
+                      <Video className="w-4 h-4" />
+                      <span>Video</span>
+                    </button>
+                  </div>
+
+                  {(contactProfileTarget?.uid || activePartner?.uid) !== userProfile?.uid && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetUid = contactProfileTarget?.uid || activePartner?.uid;
+                        const matched = findMatchingSavedContact(contacts, {
+                          uid: targetUid,
+                          phone: contactProfileTarget?.phone,
+                        });
+                        setShowContactInfoModal(false);
+                        openSaveContactSheet({
+                          id: matched?.id,
+                          contactUid: targetUid,
+                          displayName: matched?.displayName || contactProfileTarget?.name || currentTitle,
+                          phoneNumber: getContactPhoneE164(matched) || contactProfileTarget?.phone || '',
+                          country: matched?.country || contactProfileTarget?.country,
+                          preferredLanguage: matched?.preferredLanguage,
+                        });
+                      }}
+                      className="w-full py-2.5 px-3.5 rounded-2xl bg-sky-50 hover:bg-sky-100 dark:bg-[#202C33] dark:hover:bg-[#2A3942] border border-sky-200 dark:border-slate-700 text-[#0284C7] dark:text-[#38BDF8] font-semibold flex items-center justify-center gap-2 transition-colors"
+                    >
+                      <Edit3 className="w-4 h-4" />
+                      <span>
+                        {findMatchingSavedContact(contacts, {
+                          uid: contactProfileTarget?.uid || activePartner?.uid,
+                          phone: contactProfileTarget?.phone,
+                        })
+                          ? 'Edit Contact'
+                          : 'Save Contact'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
 

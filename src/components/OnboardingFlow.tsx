@@ -51,6 +51,7 @@ import {
   loadLocalProfileSnapshot,
   resolveWhatsAppStyleDisplayName,
 } from '../lib/pkLocalProfile';
+import { getPublicPrivacyPolicyUrl } from '../lib/appVersion';
 import { GlobalSecurityOverlay } from './GlobalSecurityOverlay';
 import { LiveIrisCameraCapture, LiveIrisCaptureResult } from './LiveIrisCameraCapture';
 import { SixDigitOtpInput, extractSixDigitCode } from './SixDigitOtpInput';
@@ -836,9 +837,19 @@ export function OnboardingFlow() {
           </div>
         </div>
 
-        <p className="text-[11px] font-medium text-slate-500 text-center" translate="no">
-          — PRASANTH KERANSIYA
-        </p>
+        <div className="flex flex-col items-center gap-1.5 text-center">
+          <a
+            href={getPublicPrivacyPolicyUrl()}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[11px] font-semibold text-[#0B57D0] hover:underline"
+          >
+            Privacy Policy · Data Safety
+          </a>
+          <p className="text-[11px] font-medium text-slate-500 text-center" translate="no">
+            — PRASANTH KERANSIYA
+          </p>
+        </div>
       </div>
     );
   }

@@ -1541,6 +1541,13 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
     return null;
   }
 
+  const mappedDeliveredTo = Array.isArray(row.delivered_to)
+    ? row.delivered_to.filter((id): id is string => typeof id === 'string').slice(0, 100)
+    : [senderId];
+  const mappedReadBy = Array.isArray(row.read_by)
+    ? row.read_by.filter((id): id is string => typeof id === 'string').slice(0, 100)
+    : [senderId];
+
   return {
     messageId,
     chatId,
@@ -1562,12 +1569,11 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
     replyToSender: row.reply_to_sender ? String(row.reply_to_sender).slice(0, 100) : undefined,
     occasionKey: row.occasion_key ? String(row.occasion_key).slice(0, 64) : undefined,
     ...(typeof expiresAtMs === 'number' ? { expiresAtMs } : {}),
-    deliveredTo: Array.isArray(row.delivered_to)
-      ? row.delivered_to.filter((id): id is string => typeof id === 'string').slice(0, 100)
-      : [senderId],
-    readBy: Array.isArray(row.read_by)
-      ? row.read_by.filter((id): id is string => typeof id === 'string').slice(0, 100)
-      : [senderId],
+    deliveredTo: mappedDeliveredTo,
+    readBy: mappedReadBy,
+    deliveryStatus: mappedDeliveredTo.some((id) => Boolean(id) && id !== senderId)
+      ? 'delivered'
+      : 'sent',
     deleted: false,
     createdAt: row.created_at || new Date().toISOString(),
   };
@@ -1813,7 +1819,39 @@ function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel
   return record.promise;
 }
 
-export async function publishMessageToSupabase(msg: {
+export interface PublishMessageResult {
+  ok: boolean;
+  dbOk: boolean;
+  broadcastOk: boolean;
+  errorCode?: string;
+  errorMessage?: string;
+}
+
+export function buildCanonicalDirectChatId(uidA: string, uidB: string): string {
+  const cleanA = String(uidA || '').trim();
+  const cleanB = String(uidB || '').trim();
+  const pair = [cleanA, cleanB].filter(Boolean).sort();
+  if (pair.length === 0) return '';
+  if (pair.length === 1) {
+    pair.push(pair[0]);
+  }
+  const raw = `chat_${pair[0]}_${pair[1]}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (raw.length <= 120) return raw;
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  const suffix = (hash >>> 0).toString(36);
+  return `${raw.slice(0, 120 - suffix.length - 1)}_${suffix}`;
+}
+
+export function normalizeDirectParticipantIds(uidA: string, uidB?: string): string[] {
+  const list = [String(uidA || '').trim(), String(uidB || '').trim()].filter(Boolean);
+  return Array.from(new Set(list)).sort().slice(0, 100);
+}
+
+export async function publishMessageToSupabaseDetailed(msg: {
   messageId: string;
   chatId: string;
   chatType: 'direct' | 'group';
@@ -1831,10 +1869,50 @@ export async function publishMessageToSupabase(msg: {
   replyToSender?: string;
   occasionKey?: string;
   expiresAtMs?: number;
-}): Promise<boolean> {
+}): Promise<PublishMessageResult> {
   const safeChatId = sanitizeSupabaseChannelKey(msg.chatId);
-  if (!safeChatId || !msg.messageId || !msg.senderId) return false;
-  if (typeof navigator !== 'undefined' && navigator.onLine === false) return false;
+  if (!safeChatId || !msg.messageId || !msg.senderId) {
+    return {
+      ok: false,
+      dbOk: false,
+      broadcastOk: false,
+      errorCode: 'INVALID_PAYLOAD',
+      errorMessage: 'Missing chatId, messageId, or senderId.',
+    };
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return {
+      ok: false,
+      dbOk: false,
+      broadcastOk: false,
+      errorCode: 'OFFLINE',
+      errorMessage: 'Device is offline.',
+    };
+  }
+
+  const client = getSupabaseClient();
+  const { data: sessionData, error: sessionError } = await client.auth
+    .getSession()
+    .catch((err) => ({ data: null, error: err }));
+  const sessionUid = sessionData?.session?.user?.id || '';
+  if (sessionError || !sessionUid) {
+    return {
+      ok: false,
+      dbOk: false,
+      broadcastOk: false,
+      errorCode: 'AUTH_REQUIRED',
+      errorMessage: 'Sign-in session missing or expired. Please sign in and retry.',
+    };
+  }
+  if (msg.senderId !== sessionUid) {
+    return {
+      ok: false,
+      dbOk: false,
+      broadcastOk: false,
+      errorCode: 'AUTH_UID_MISMATCH',
+      errorMessage: `Sender ID mismatch against active session.`,
+    };
+  }
 
   const isVoiceMsg = msg.messageType === 'voice';
   const mediaSanitizeOpts = isVoiceMsg
@@ -1847,12 +1925,18 @@ export async function publishMessageToSupabase(msg: {
     typeof msg.expiresAtMs === 'number' && Number.isFinite(msg.expiresAtMs) && msg.expiresAtMs > Date.now()
       ? new Date(msg.expiresAtMs).toISOString()
       : null;
+
+  // Ensure senderId is always present in participant_ids so RLS messages_insert_sender passes cleanly
+  const normalizedParticipants = Array.from(
+    new Set([msg.senderId, ...(msg.participantIds || []).filter(Boolean)])
+  ).slice(0, 100);
+
   const rowPayload: SupabaseMessageRow = buildLightweightServerPayload(
     {
       message_id: msg.messageId.slice(0, 128),
       chat_id: msg.chatId.slice(0, 128),
       chat_type: msg.chatType === 'group' ? 'group' : 'direct',
-      participant_ids: msg.participantIds.filter(Boolean).slice(0, 100),
+      participant_ids: normalizedParticipants,
       sender_id: msg.senderId.slice(0, 128),
       sender_name: msg.senderName.slice(0, 100),
       sender_language: msg.senderLanguage.slice(0, 16),
@@ -1873,8 +1957,6 @@ export async function publishMessageToSupabase(msg: {
     mediaSanitizeOpts
   );
 
-  // Dispatch chat room broadcast, recipient inbox broadcasts, and idempotent DB write in parallel
-  // for sub-150ms instant delivery without waiting on sequential round-trips.
   const chatBroadcastTask = (async (): Promise<boolean> => {
     try {
       const ch = await getOrJoinBroadcastChannel(`pkchat:chat:${safeChatId}`);
@@ -1884,7 +1966,7 @@ export async function publishMessageToSupabase(msg: {
         event: 'new-message',
         payload: rowPayload,
       });
-      return res === 'ok' || res === undefined;
+      return res === 'ok';
     } catch {
       return false;
     }
@@ -1907,7 +1989,7 @@ export async function publishMessageToSupabase(msg: {
             event: 'new-message',
             payload: rowPayload,
           });
-          return res === 'ok' || res === undefined;
+          return res === 'ok';
         })
       );
       return results.some((r) => r.status === 'fulfilled' && r.value === true);
@@ -1916,29 +1998,39 @@ export async function publishMessageToSupabase(msg: {
     }
   })();
 
-  const dbWriteTask = (async (): Promise<boolean> => {
+  const dbWriteTask = (async (): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> => {
     try {
-      const client = getSupabaseClient();
-      const { error } = await client
-        .from('messages')
-        .upsert(rowPayload, { onConflict: 'message_id', ignoreDuplicates: true });
+      const { error } = await client.from('messages').insert(rowPayload);
       if (!error || error.code === '23505') {
-        return true;
+        return { ok: true };
       }
-      if (error.code === '42703' || error.code === 'PGRST204' || error.code === '42P10') {
-        // Backwards-compatible fallback if optional columns or unique constraint differ on remote SQL
+      if (error.code === '42703' || error.code === 'PGRST204') {
         const fallbackRow = { ...rowPayload };
-        if (error.code === '42703' || error.code === 'PGRST204') {
-          delete fallbackRow.reply_to_sender;
-          delete fallbackRow.occasion_key;
-          if (expiresAtIso) delete fallbackRow.expires_at;
-        }
+        delete fallbackRow.reply_to_sender;
+        delete fallbackRow.occasion_key;
+        if (expiresAtIso) delete fallbackRow.expires_at;
         const retry = await client.from('messages').insert(fallbackRow);
-        return !retry.error || retry.error.code === '23505';
+        if (!retry.error || retry.error.code === '23505') {
+          return { ok: true };
+        }
+        return {
+          ok: false,
+          errorCode: String(retry.error.code || 'DB_INSERT_FAILED'),
+          errorMessage: retry.error.message || 'Database insert failed.',
+        };
       }
-      return false;
-    } catch {
-      return false;
+      return {
+        ok: false,
+        errorCode: String(error.code || 'DB_INSERT_FAILED'),
+        errorMessage: error.message || 'Database insert failed.',
+      };
+    } catch (err) {
+      const msgText = err instanceof Error ? err.message : String(err || 'Network error');
+      return {
+        ok: false,
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: msgText,
+      };
     }
   })();
 
@@ -1949,9 +2041,45 @@ export async function publishMessageToSupabase(msg: {
   ]);
   const chatOk = chatRes.status === 'fulfilled' && chatRes.value;
   const inboxOk = inboxRes.status === 'fulfilled' && inboxRes.value;
-  const dbOk = dbRes.status === 'fulfilled' && dbRes.value;
+  const dbOutcome =
+    dbRes.status === 'fulfilled'
+      ? dbRes.value
+      : { ok: false, errorCode: 'NETWORK_ERROR', errorMessage: 'Database request rejected.' };
 
-  return dbOk || chatOk || inboxOk;
+  return {
+    ok: dbOutcome.ok,
+    dbOk: dbOutcome.ok,
+    broadcastOk: chatOk || inboxOk,
+    ...(dbOutcome.ok
+      ? {}
+      : {
+          errorCode: dbOutcome.errorCode || 'DB_WRITE_FAILED',
+          errorMessage: dbOutcome.errorMessage || 'Message could not be saved to server.',
+        }),
+  };
+}
+
+export async function publishMessageToSupabase(msg: {
+  messageId: string;
+  chatId: string;
+  chatType: 'direct' | 'group';
+  participantIds: string[];
+  senderId: string;
+  senderName: string;
+  senderLanguage: string;
+  messageType: ChatMessage['messageType'];
+  originalText: string;
+  mediaName?: string;
+  mediaMimeType?: string;
+  mediaUrl?: string;
+  replyToId?: string;
+  replyToText?: string;
+  replyToSender?: string;
+  occasionKey?: string;
+  expiresAtMs?: number;
+}): Promise<boolean> {
+  const res = await publishMessageToSupabaseDetailed(msg);
+  return res.ok;
 }
 
 export async function fetchChatMessagesFromSupabase(
@@ -2853,11 +2981,13 @@ export function subscribeChatMessagesFromSupabase(
       });
     });
 
-  broadcastRoom.subscribe((status) => handleChannelStatus(status, 'chat-broadcast'));
-
-  liveSubscribedBroadcastChannels.set(sharedTopic, broadcastRoom);
-  // Evict any stale publish-only handle for the same topic so incoming listener stays authoritative
-  activeBroadcastChannels.delete(sharedTopic);
+  broadcastRoom.subscribe((status) => {
+    if (!disposed && status === 'SUBSCRIBED') {
+      liveSubscribedBroadcastChannels.set(sharedTopic, broadcastRoom);
+      activeBroadcastChannels.delete(sharedTopic);
+    }
+    handleChannelStatus(status, 'chat-broadcast');
+  });
 
   return () => {
     disposed = true;
@@ -3048,10 +3178,13 @@ export function subscribeAllUserMessagesFromSupabase(
       });
     });
 
-  inboxRoom.subscribe((status) => handleInboxStatus(status, 'inbox-broadcast'));
-
-  liveSubscribedBroadcastChannels.set(inboxTopic, inboxRoom);
-  activeBroadcastChannels.delete(inboxTopic);
+  inboxRoom.subscribe((status) => {
+    if (!disposed && status === 'SUBSCRIBED') {
+      liveSubscribedBroadcastChannels.set(inboxTopic, inboxRoom);
+      activeBroadcastChannels.delete(inboxTopic);
+    }
+    handleInboxStatus(status, 'inbox-broadcast');
+  });
 
   return () => {
     disposed = true;

@@ -351,6 +351,9 @@ export async function translateSentenceWithRetry(params: {
       if ((lastError as Error & { nonRetryable?: boolean }).nonRetryable) {
         throw lastError;
       }
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        break;
+      }
       if (attempt < maxRetries) {
         await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
       }

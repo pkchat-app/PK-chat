@@ -170,6 +170,27 @@ export function mergeMessageRecord(
     };
   }
 
+  const isIncomingRemoteConfirmed =
+    incoming.deliveryStatus !== 'failed' &&
+    incoming.deliveryStatus !== 'queued' &&
+    incoming.deliveryStatus !== 'sending';
+  const effectiveSenderId = incoming.senderId || existing.senderId;
+  const hasRemoteDelivery =
+    Boolean(effectiveSenderId) &&
+    mergedDelivered.some((id) => Boolean(id) && id !== effectiveSenderId);
+  const resolvedDeliveryStatus: ChatMessage['deliveryStatus'] =
+    incoming.deliveryStatus === 'failed' ||
+    incoming.deliveryStatus === 'queued' ||
+    incoming.deliveryStatus === 'sending'
+      ? incoming.deliveryStatus
+      : hasRemoteDelivery
+        ? 'delivered'
+        : isIncomingRemoteConfirmed
+          ? 'sent'
+          : existing.deliveryStatus;
+  const isConfirmedSentOrDelivered =
+    resolvedDeliveryStatus === 'sent' || resolvedDeliveryStatus === 'delivered';
+
   return {
     ...existing,
     ...incoming,
@@ -191,6 +212,16 @@ export function mergeMessageRecord(
     deliveredTo: mergedDelivered,
     readBy: mergedRead,
     deletedForUserIds: mergedDeletedForUsers.length > 0 ? mergedDeletedForUsers : undefined,
+    deliveryStatus: resolvedDeliveryStatus,
+    pendingOfflineSync: isConfirmedSentOrDelivered
+      ? false
+      : incoming.pendingOfflineSync ?? existing.pendingOfflineSync,
+    deliveryErrorCode: isConfirmedSentOrDelivered
+      ? undefined
+      : incoming.deliveryErrorCode ?? existing.deliveryErrorCode,
+    deliveryError: isConfirmedSentOrDelivered
+      ? undefined
+      : incoming.deliveryError ?? existing.deliveryError,
   };
 }
 
@@ -295,9 +326,13 @@ export async function saveLocalFirstMessage(
           const getReq = store.get(msg.messageId);
           getReq.onsuccess = () => {
             const existing = getReq.result as ScopedChatMessage | undefined;
+            const resolvedRecordOwner =
+              existing?.ownerUid && existing.ownerUid !== 'anon'
+                ? existing.ownerUid
+                : taggedMsg.ownerUid;
             const merged: ScopedChatMessage = {
               ...mergeMessageRecord(existing, taggedMsg),
-              ownerUid: existing?.ownerUid || taggedMsg.ownerUid,
+              ownerUid: resolvedRecordOwner,
             };
             store.put(merged);
           };
@@ -410,9 +445,13 @@ export async function saveLocalFirstCall(
           const getReq = store.get(call.callId);
           getReq.onsuccess = () => {
             const existing = getReq.result as ScopedCallRecord | undefined;
+            const resolvedCallOwner =
+              existing?.ownerUid && existing.ownerUid !== 'anon'
+                ? existing.ownerUid
+                : taggedCall.ownerUid;
             store.put(
               existing
-                ? { ...existing, ...taggedCall, ownerUid: existing.ownerUid || taggedCall.ownerUid }
+                ? { ...existing, ...taggedCall, ownerUid: resolvedCallOwner }
                 : taggedCall
             );
           };
@@ -563,11 +602,14 @@ export async function persistMessageAndAckCleanup(params: {
     return { savedLocally: false, ackConfirmed: false, serverCleaned: false };
   }
 
-  // 1) Save locally on device FIRST
-  const savedLocally = await saveLocalFirstMessage({
-    ...message,
-    deliveredTo: Array.from(new Set([...(message.deliveredTo || []), receiverUid])),
-  });
+  // 1) Save locally on device FIRST scoped to receiverUid / active owner
+  const savedLocally = await saveLocalFirstMessage(
+    {
+      ...message,
+      deliveredTo: Array.from(new Set([...(message.deliveredTo || []), receiverUid])),
+    },
+    activeVaultOwnerUid || receiverUid
+  );
   if (!savedLocally) {
     // Never emit ACK or clean up server if local device save did not succeed
     return { savedLocally: false, ackConfirmed: false, serverCleaned: false };
@@ -588,6 +630,7 @@ export async function persistMessageAndAckCleanup(params: {
   const nowMs = Date.now();
   await recordDeliveryAckLocally({
     recordId: cleanMsgId,
+    ownerUid: activeVaultOwnerUid || receiverUid,
     kind: 'message',
     savedLocallyAtMs: nowMs,
     ackEmittedAtMs: nowMs,

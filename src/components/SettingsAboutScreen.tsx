@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { BRAND_LOGO_URL } from '../data/constants';
+import { getPublicPrivacyPolicyUrl } from '../lib/appVersion';
 
 export interface SettingsAboutScreenProps {
   onBack: () => void;
@@ -127,7 +128,7 @@ export function SettingsAboutScreen({
 
           {/* 2. Privacy Policy */}
           <a
-            href="privacy.html"
+            href={getPublicPrivacyPolicyUrl()}
             target="_blank"
             rel="noopener noreferrer"
             className="min-h-[58px] px-4 py-3 flex items-center gap-3.5 hover:bg-sky-50/85 dark:hover:bg-white/5 transition-colors"

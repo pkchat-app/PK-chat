@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   AtSign,
@@ -37,6 +37,7 @@ import {
   restoreFromBackupBundle,
   type PkBackupMeta,
 } from '../lib/backupRestore';
+import { getPublicDeleteAccountUrl, getPublicPrivacyPolicyUrl } from '../lib/appVersion';
 import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
 
 export type SettingsFeaturePanelId =
@@ -261,8 +262,35 @@ export function SettingsFeatureModal({
   const [restoreBusy, setRestoreBusy] = useState(false);
   const [backupRestoreNotice, setBackupRestoreNotice] = useState<string | null>(null);
   const [backupRestoreError, setBackupRestoreError] = useState<string | null>(null);
-  const [lastBackupMeta, setLastBackupMeta] = useState<PkBackupMeta | null>(() => getLastBackupMeta());
+  const [lastBackupMeta, setLastBackupMeta] = useState<PkBackupMeta | null>(() => getLastBackupMeta(uid));
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    setLastBackupMeta(getLastBackupMeta(uid));
+    setBackupRestoreNotice(null);
+    setBackupRestoreError(null);
+    setAdDrafts(readJsonStorage(`${storagePrefix}ad_drafts`, []));
+    setBizCategory(readJsonStorage(`${storagePrefix}biz_category`, 'Education & Live Classes'));
+    setBizHours(readJsonStorage(`${storagePrefix}biz_hours`, 'Mon – Sat · 09:00 AM – 08:00 PM'));
+    setBizGreetingEnabled(readJsonStorage(`${storagePrefix}biz_greeting_on`, true));
+    setBizGreetingText(
+      readJsonStorage(
+        `${storagePrefix}biz_greeting_text`,
+        'Welcome to our PK Chat Business account! How can we help you today?'
+      )
+    );
+    setLiveLocActive(readJsonStorage(`${storagePrefix}live_loc_active`, false));
+    setLiveLocCoords(readJsonStorage(`${storagePrefix}live_loc_coords`, null));
+    setBroadcasts(readJsonStorage(`${storagePrefix}broadcasts`, []));
+    setEvents(readJsonStorage(`${storagePrefix}events`, []));
+    setStarredItems(readJsonStorage(`${storagePrefix}starred`, []));
+    setEnterIsSend(readJsonStorage(`${storagePrefix}enter_is_send`, true));
+    setMediaVisibility(readJsonStorage(`${storagePrefix}media_visibility`, true));
+    setChatFontSize(readJsonStorage(`${storagePrefix}chat_font_size`, 'medium'));
+    setMobileAutoPhoto(readJsonStorage(`${storagePrefix}dl_mobile_photo`, true));
+    setMobileAutoVideo(readJsonStorage(`${storagePrefix}dl_mobile_video`, false));
+    setWifiAutoAll(readJsonStorage(`${storagePrefix}dl_wifi_all`, true));
+  }, [uid, storagePrefix]);
 
   const handleExportLocalBackup = async () => {
     setBackupBusy(true);
@@ -270,7 +298,7 @@ export function SettingsFeatureModal({
     setBackupRestoreNotice(null);
     try {
       const bundle = await downloadLocalBackupFile({ ownerUid: uid });
-      setLastBackupMeta(getLastBackupMeta());
+      setLastBackupMeta(getLastBackupMeta(uid));
       setBackupRestoreNotice(
         `Backup exported cleanly: ${bundle.counts.messages} messages (${bundle.counts.voiceNotes} voice notes) & ${bundle.counts.calls} call logs.`
       );
@@ -292,7 +320,11 @@ export function SettingsFeatureModal({
       const text = await file.text();
       const summary = await restoreFromBackupBundle(text, { ownerUid: uid });
       if (!summary.ok) {
-        setBackupRestoreError('Please choose a valid PK Chat backup (.json) file.');
+        setBackupRestoreError(
+          summary.reason === 'OWNER_MISMATCH'
+            ? 'This backup belongs to a different PK CHAT account. Sign in with that account to restore it safely.'
+            : 'Please choose a valid PK Chat backup (.json) file.'
+        );
       } else {
         const skippedTotal = summary.skippedExistingMessages + summary.skippedExistingCalls;
         setBackupRestoreNotice(
@@ -1495,7 +1527,7 @@ export function SettingsFeatureModal({
                     <span>Open Full Help Center</span>
                   </button>
                   <a
-                    href="/privacy"
+                    href={getPublicPrivacyPolicyUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="px-3.5 py-2 rounded-xl border border-[#0284C7]/35 bg-white/75 dark:bg-slate-900/70 text-[#0284C7] dark:text-[#38BDF8] text-xs font-bold hover:bg-sky-50 dark:hover:bg-sky-950/40 inline-flex items-center gap-1.5"
@@ -1504,7 +1536,7 @@ export function SettingsFeatureModal({
                     <span>Privacy Policy</span>
                   </a>
                   <a
-                    href="/delete-account"
+                    href={getPublicDeleteAccountUrl()}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="px-3.5 py-2 rounded-xl border border-rose-300/70 dark:border-rose-700/60 bg-rose-50/75 dark:bg-rose-950/35 text-rose-600 dark:text-rose-300 text-xs font-bold hover:bg-rose-100/80 dark:hover:bg-rose-950/60 inline-flex items-center gap-1.5"
