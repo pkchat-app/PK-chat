@@ -383,6 +383,10 @@ export function StatusUpdatesView() {
   const recordTimerRef = useRef<number | null>(null);
   const galleryPhotoInputRef = useRef<HTMLInputElement | null>(null);
   const galleryVideoInputRef = useRef<HTMLInputElement | null>(null);
+  const isMountedRef = useRef(true);
+  const composerOpenRef = useRef(composerOpen);
+  const cameraRequestIdRef = useRef(0);
+  composerOpenRef.current = composerOpen;
 
   // Privacy Settings Modal state
   const [privacyModalOpen, setPrivacyModalOpen] = useState(false);
@@ -404,6 +408,8 @@ export function StatusUpdatesView() {
   const [viewerIndex, setViewerIndex] = useState(0);
   const [viewerPaused, setViewerPaused] = useState(false);
   const [progressPct, setProgressPct] = useState(0);
+  const progressElapsedMsRef = useRef<number>(0);
+  const activeProgressStoryIdRef = useRef<string | null>(null);
   const [viewersDrawerOpen, setViewersDrawerOpen] = useState(false);
   const [replyText, setReplyText] = useState('');
   const [replyBusy, setReplyBusy] = useState(false);
@@ -439,6 +445,7 @@ export function StatusUpdatesView() {
   }, [contacts, directoryProfiles, uid]);
 
   const stopCameraResources = useCallback(() => {
+    cameraRequestIdRef.current += 1;
     if (recordTimerRef.current !== null) {
       window.clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
@@ -455,17 +462,27 @@ export function StatusUpdatesView() {
       mediaStreamRef.current.getTracks().forEach((t) => t.stop());
       mediaStreamRef.current = null;
     }
+    if (liveVideoRef.current) {
+      liveVideoRef.current.srcObject = null;
+    }
     setRecordingVideo(false);
     setRecordingSeconds(0);
     setCameraMode('idle');
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       stopCameraResources();
+    };
+  }, [stopCameraResources]);
+
+  useEffect(() => {
+    return () => {
       if (previewObjectUrl) URL.revokeObjectURL(previewObjectUrl);
     };
-  }, [previewObjectUrl, stopCameraResources]);
+  }, [previewObjectUrl]);
 
   useEffect(() => {
     const onOpenPrivacy = () => {
@@ -711,21 +728,32 @@ export function StatusUpdatesView() {
       setStatusError('Camera access is not supported in this browser. Select from Gallery instead.');
       return;
     }
+    stopCameraResources();
+    const requestId = ++cameraRequestIdRef.current;
     try {
-      stopCameraResources();
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: target === 'video',
       });
+      if (!isMountedRef.current || !composerOpenRef.current || cameraRequestIdRef.current !== requestId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       mediaStreamRef.current = stream;
       setCameraMode(target);
       window.setTimeout(() => {
+        if (!isMountedRef.current || !composerOpenRef.current || cameraRequestIdRef.current !== requestId) {
+          return;
+        }
         if (liveVideoRef.current) {
           liveVideoRef.current.srcObject = stream;
           liveVideoRef.current.play().catch(() => {});
         }
       }, 60);
     } catch (err) {
+      if (!isMountedRef.current || !composerOpenRef.current || cameraRequestIdRef.current !== requestId) {
+        return;
+      }
       setStatusError(
         err instanceof Error
           ? `Camera permission denied (${err.message}). Choose a file from Gallery instead.`
@@ -830,6 +858,10 @@ export function StatusUpdatesView() {
       recordTimerRef.current = window.setInterval(() => {
         setRecordingSeconds((prev) => {
           if (prev + 1 >= MAX_STATUS_VIDEO_SECONDS) {
+            if (recordTimerRef.current !== null) {
+              window.clearInterval(recordTimerRef.current);
+              recordTimerRef.current = null;
+            }
             if (recorderRef.current && recorderRef.current.state === 'recording') {
               recorderRef.current.stop();
             }
@@ -1095,6 +1127,9 @@ export function StatusUpdatesView() {
     setViewerIndex(0);
     setViewersDrawerOpen(false);
     setViewerPaused(false);
+    progressElapsedMsRef.current = 0;
+    activeProgressStoryIdRef.current = null;
+    setProgressPct(0);
     const returnScreen = returnScreenAfterViewerRef.current;
     returnScreenAfterViewerRef.current = null;
     if (returnScreen) {
@@ -1103,6 +1138,7 @@ export function StatusUpdatesView() {
   }, [setActiveScreen]);
 
   const handleNextStory = useCallback(() => {
+    progressElapsedMsRef.current = 0;
     if (viewerIndex + 1 < viewerStack.length) {
       setViewerIndex((i) => i + 1);
       setProgressPct(0);
@@ -1112,6 +1148,7 @@ export function StatusUpdatesView() {
   }, [closeViewer, viewerIndex, viewerStack.length]);
 
   const handlePrevStory = useCallback(() => {
+    progressElapsedMsRef.current = 0;
     if (viewerIndex > 0) {
       setViewerIndex((i) => i - 1);
       setProgressPct(0);
@@ -1130,7 +1167,17 @@ export function StatusUpdatesView() {
 
   // 5-second auto-advance progress bar for WhatsApp photo/text stories
   useEffect(() => {
-    if (!activeStory || viewerPaused || viewersDrawerOpen) return;
+    if (!activeStory) {
+      progressElapsedMsRef.current = 0;
+      activeProgressStoryIdRef.current = null;
+      return;
+    }
+    if (activeProgressStoryIdRef.current !== activeStory.statusId) {
+      activeProgressStoryIdRef.current = activeStory.statusId;
+      progressElapsedMsRef.current = 0;
+      setProgressPct(0);
+    }
+    if (viewerPaused || viewersDrawerOpen) return;
     if (activeStory.mediaType === 'video') {
       const vid = storyVideoRef.current;
       if (vid && vid.paused) vid.play().catch(() => {});
@@ -1138,18 +1185,17 @@ export function StatusUpdatesView() {
     }
     const DURATION_MS = 5000;
     const STEP_MS = 50;
-    let elapsed = (progressPct / 100) * DURATION_MS;
     const timer = window.setInterval(() => {
-      elapsed += STEP_MS;
-      const nextPct = Math.min(100, (elapsed / DURATION_MS) * 100);
+      progressElapsedMsRef.current += STEP_MS;
+      const nextPct = Math.min(100, (progressElapsedMsRef.current / DURATION_MS) * 100);
       setProgressPct(nextPct);
-      if (elapsed >= DURATION_MS) {
+      if (progressElapsedMsRef.current >= DURATION_MS) {
         window.clearInterval(timer);
         handleNextStory();
       }
     }, STEP_MS);
     return () => window.clearInterval(timer);
-  }, [activeStory, handleNextStory, viewerPaused, viewersDrawerOpen, progressPct]);
+  }, [activeStory, handleNextStory, viewerPaused, viewersDrawerOpen]);
 
   const triggerStatusBlueHeartShower = useCallback((count = 20) => {
     if (heartShowerTimerRef.current) {
@@ -1267,21 +1313,27 @@ export function StatusUpdatesView() {
 
   const handleDeleteCurrentStory = async () => {
     if (!activeStory || activeStory.userId !== uid) return;
-    await deleteStatusUpdate(activeStory);
-    if (viewerStack.length <= 1) {
-      closeViewer();
-    } else if (viewerIndex >= viewerStack.length - 1) {
-      setViewerIndex(Math.max(0, viewerIndex - 1));
+    try {
+      await deleteStatusUpdate(activeStory);
+      if (viewerStack.length <= 1) {
+        closeViewer();
+      } else if (viewerIndex >= viewerStack.length - 1) {
+        setViewerIndex(Math.max(0, viewerIndex - 1));
+      }
+      setStatusBanner('Status deleted.');
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to delete Status.');
     }
-    setStatusBanner('Status deleted.');
   };
 
   const handleSaveStatusToGallery = async (story: StatusUpdate) => {
     if (!story.mediaUrl || story.mediaType === 'text') return;
     const ext = story.mediaType === 'video' ? 'mp4' : 'jpg';
     const fileName = `pkchat_status_${story.statusId}.${ext}`;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 12000);
     try {
-      const resp = await fetch(story.mediaUrl);
+      const resp = await fetch(story.mediaUrl, { signal: controller.signal });
       if (resp.ok) {
         const blob = await resp.blob();
         const blobUrl = URL.createObjectURL(blob);
@@ -1292,6 +1344,8 @@ export function StatusUpdatesView() {
       }
     } catch {
       triggerMediaDownload(story.mediaUrl, fileName);
+    } finally {
+      window.clearTimeout(timer);
     }
     setStatusBanner('Saved Status media to your device gallery!');
     setReactionToast('Saved to Gallery');
@@ -1314,23 +1368,27 @@ export function StatusUpdatesView() {
   };
 
   const handleSavePrivacyModal = async () => {
-    if (privacyTargetStatusId) {
-      await updateStatusPrivacy({
-        statusId: privacyTargetStatusId,
-        privacyMode: draftPrivacyMode,
-        excludedViewerIds: draftExcludedIds,
-        allowedViewerIds: draftAllowedIds,
-      });
-      setStatusBanner('Updated privacy settings for this Status.');
-    } else {
-      saveStatusPrivacyPreferences({
-        privacyMode: draftPrivacyMode,
-        excludedViewerIds: draftExcludedIds,
-        allowedViewerIds: draftAllowedIds,
-      });
-      setStatusBanner(`Default Status privacy saved: ${PRIVACY_LABELS[draftPrivacyMode]}`);
+    try {
+      if (privacyTargetStatusId) {
+        await updateStatusPrivacy({
+          statusId: privacyTargetStatusId,
+          privacyMode: draftPrivacyMode,
+          excludedViewerIds: draftExcludedIds,
+          allowedViewerIds: draftAllowedIds,
+        });
+        setStatusBanner('Updated privacy settings for this Status.');
+      } else {
+        saveStatusPrivacyPreferences({
+          privacyMode: draftPrivacyMode,
+          excludedViewerIds: draftExcludedIds,
+          allowedViewerIds: draftAllowedIds,
+        });
+        setStatusBanner(`Default Status privacy saved: ${PRIVACY_LABELS[draftPrivacyMode]}`);
+      }
+      setPrivacyModalOpen(false);
+    } catch (err) {
+      setStatusError(err instanceof Error ? err.message : 'Unable to save Status privacy settings.');
     }
-    setPrivacyModalOpen(false);
   };
 
   const toggleContactSelection = (targetUid: string, listType: 'excluded' | 'allowed') => {

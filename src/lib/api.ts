@@ -149,16 +149,21 @@ function computeTransientRetryDelayMs(res: Response, attempt: number): number {
 const inFlightGetJson = new Map<string, Promise<unknown>>();
 
 async function getOptionalSupabaseAccessToken(): Promise<string | null> {
+  let timeoutId: ReturnType<typeof globalThis.setTimeout> | undefined;
   try {
     const sessionPromise = getSupabaseClient().auth.getSession();
-    const result = await Promise.race([
-      sessionPromise,
-      new Promise<null>((resolve) => globalThis.setTimeout(() => resolve(null), 1500)),
-    ]);
+    const timeoutPromise = new Promise<null>((resolve) => {
+      timeoutId = globalThis.setTimeout(() => resolve(null), 1500);
+    });
+    const result = await Promise.race([sessionPromise, timeoutPromise]);
     const token = result?.data?.session?.access_token;
     return typeof token === 'string' && token.trim() ? token.trim() : null;
   } catch {
     return null;
+  } finally {
+    if (timeoutId !== undefined) {
+      globalThis.clearTimeout(timeoutId);
+    }
   }
 }
 

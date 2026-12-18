@@ -44,29 +44,50 @@ function normalizeConsentedLocationPayload(
   };
 }
 
+async function fetchJsonWithTimeout(url: string, timeoutMs = 10_000): Promise<Record<string, unknown>> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { signal: controller.signal });
+    const raw = await res.text();
+    let data: Record<string, unknown> = {};
+    if (raw) {
+      try {
+        data = JSON.parse(raw) as Record<string, unknown>;
+      } catch {
+        data = {};
+      }
+    }
+    if (!res.ok) {
+      throw new Error(
+        typeof data.error === 'string' && data.error.trim()
+          ? data.error
+          : `Request failed (${res.status}).`
+      );
+    }
+    return data;
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 export async function reverseGeocodeConsentedCoords(
   lat: number,
   lng: number
 ): Promise<ConsentedLocation> {
-  const res = await fetch(
+  const data = await fetchJsonWithTimeout(
     resolveApiUrl(
       `/api/emergency/reverse-geocode?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`
     )
   );
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Unable to resolve location details.');
-  }
-  return normalizeConsentedLocationPayload(data as Record<string, unknown>, 'gps');
+  return normalizeConsentedLocationPayload(data, 'gps');
 }
 
 export async function searchManualLocationPlaces(queryText: string): Promise<ConsentedLocation[]> {
   if (!queryText.trim()) return [];
-  const res = await fetch(resolveApiUrl(`/api/emergency/search-place?q=${encodeURIComponent(queryText.trim())}`));
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Place search failed.');
-  }
+  const data = await fetchJsonWithTimeout(
+    resolveApiUrl(`/api/emergency/search-place?q=${encodeURIComponent(queryText.trim())}`)
+  );
   return Array.isArray(data.results)
     ? data.results.map((r: Record<string, unknown>) => normalizeConsentedLocationPayload(r, 'manual'))
     : [];
@@ -89,10 +110,11 @@ export async function fetchGeoMatchedOfficialDisasters(params?: {
   }
   if (params?.country) qs.set('country', params.country);
   const url = qs.toString() ? `/api/disasters/official?${qs.toString()}` : '/api/disasters/official';
-  const res = await fetch(resolveApiUrl(url));
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.error || 'Failed to fetch official disaster feeds');
-  }
-  return data;
+  const data = await fetchJsonWithTimeout(resolveApiUrl(url), 12_000);
+  return data as {
+    alerts: DisasterAlert[];
+    sourcesChecked: string[];
+    feedErrors: string[];
+    fetchedAt: string;
+  };
 }

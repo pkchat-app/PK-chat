@@ -26,6 +26,7 @@ import {
   buildLightweightServerPayload,
   sanitizeServerMediaRef,
 } from './lightweightScaleHooks';
+import { resolveApiUrl } from './api';
 
 export type SupabaseCallSignalEvent =
   | 'incoming-call'
@@ -1078,15 +1079,18 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
       throw new Error('Upload canceled by user.');
     }
     try {
+      let timeoutId: number | undefined;
       const uploadPromise = client.storage.from(bucket).upload(objectKey, params.blob, {
         contentType: safeMime,
         cacheControl: '86400',
         upsert: false,
       });
       const timeoutPromise = new Promise<{ error: Error }>((resolve) => {
-        window.setTimeout(() => resolve({ error: new Error('Storage upload timed out') }), bucketTimeoutMs);
+        timeoutId = window.setTimeout(() => resolve({ error: new Error('Storage upload timed out') }), bucketTimeoutMs);
       });
-      const result = (await Promise.race([uploadPromise, timeoutPromise])) as {
+      const result = (await Promise.race([uploadPromise, timeoutPromise]).finally(() => {
+        if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      })) as {
         error?: { message?: string } | Error | null;
       };
       if (result?.error) continue;
@@ -1161,7 +1165,7 @@ function mapSupabaseRowToStatusUpdate(row: SupabaseStatusRow): StatusUpdate | nu
   return {
     statusId,
     userId,
-    authorName: String(row.author_name || 'PK Chat User').slice(0, 100),
+    authorName: String(row.author_name || 'Friend').slice(0, 100),
     authorAvatar: sanitizeSafeAvatarForDb(row.author_avatar || undefined) || '',
     mediaType,
     ...(mediaType === 'text'
@@ -1216,7 +1220,7 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
   return {
     status_id: status.statusId.slice(0, 128),
     user_id: status.userId.slice(0, 128),
-    author_name: String(status.authorName || 'PK Chat User').slice(0, 100),
+    author_name: String(status.authorName || 'Friend').slice(0, 100),
     author_avatar: sanitizeSafeAvatarForDb(status.authorAvatar) || null,
     media_type: status.mediaType,
     text_content: status.textContent ? status.textContent.slice(0, 700) : null,
@@ -1545,7 +1549,7 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
       ? row.participant_ids.filter((id): id is string => typeof id === 'string').slice(0, 100)
       : [senderId],
     senderId,
-    senderName: String(row.sender_name || 'PK User').slice(0, 100),
+    senderName: String(row.sender_name || 'Friend').slice(0, 100),
     senderLanguage: String(row.sender_language || 'en').slice(0, 16),
     messageType,
     originalText: String(row.original_text || '').slice(0, 10000),
@@ -1629,11 +1633,12 @@ async function withSupabaseRetry<T>(
   const timeoutMs = options?.timeoutMs ?? 8000;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    let timerId: ReturnType<typeof globalThis.setTimeout> | undefined;
     try {
       const result = await Promise.race<T>([
         operation(),
         new Promise<T>((_, reject) => {
-          globalThis.setTimeout(() => reject(new Error('Supabase request timed out')), timeoutMs);
+          timerId = globalThis.setTimeout(() => reject(new Error('Supabase request timed out')), timeoutMs);
         }),
       ]);
       return result;
@@ -1642,6 +1647,8 @@ async function withSupabaseRetry<T>(
         const delayMs = baseDelayMs * Math.pow(2, attempt) + Math.floor(Math.random() * 120);
         await new Promise((resolve) => globalThis.setTimeout(resolve, delayMs));
       }
+    } finally {
+      if (timerId !== undefined) globalThis.clearTimeout(timerId);
     }
   }
   return fallbackValue;
@@ -2255,11 +2262,14 @@ export async function deleteTemporaryDeliveredMessageFromSupabase(params: {
   }
 
   if (!cleaned && typeof fetch !== 'undefined') {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 6000);
     try {
       const headers = await getSupabaseBearerHeaders();
-      const resp = await fetch('/api/delivery-ack/cleanup', {
+      const resp = await fetch(resolveApiUrl('/api/delivery-ack/cleanup'), {
         method: 'POST',
         headers,
+        signal: controller.signal,
         body: JSON.stringify({
           kind: 'message',
           recordId: cleanMsgId,
@@ -2274,6 +2284,8 @@ export async function deleteTemporaryDeliveredMessageFromSupabase(params: {
       }
     } catch {
       // Non-fatal in offline/static mode
+    } finally {
+      globalThis.clearTimeout(timer);
     }
   }
 
@@ -2309,11 +2321,14 @@ export async function deleteTemporaryCompletedCallFromSupabase(params: {
   }
 
   if (!cleaned && typeof fetch !== 'undefined') {
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 6000);
     try {
       const headers = await getSupabaseBearerHeaders();
-      const resp = await fetch('/api/delivery-ack/cleanup', {
+      const resp = await fetch(resolveApiUrl('/api/delivery-ack/cleanup'), {
         method: 'POST',
         headers,
+        signal: controller.signal,
         body: JSON.stringify({
           kind: 'call',
           recordId: cleanCallId,
@@ -2327,6 +2342,8 @@ export async function deleteTemporaryCompletedCallFromSupabase(params: {
       }
     } catch {
       // Non-fatal
+    } finally {
+      globalThis.clearTimeout(timer);
     }
   }
 
@@ -3508,7 +3525,7 @@ export async function upsertCallToSupabase(call: {
   const fullRow: SupabaseCallRow = {
     call_id: cleanCallId,
     caller_id: cleanCallerId,
-    caller_name: String(call.callerName || 'PK Chat User').slice(0, 100),
+    caller_name: String(call.callerName || 'Friend').slice(0, 100),
     caller_phone: call.callerPhone ? call.callerPhone.slice(0, 32) : null,
     callee_id: calleeId,
     target_name: call.targetName ? call.targetName.slice(0, 100) : null,
@@ -4214,7 +4231,7 @@ export async function saveSosAlertToSupabase(params: {
     id: safeAlertId,
     alert_id: safeAlertId,
     user_id: safeUserId,
-    user_name: String(params.userName || 'PK Chat User').trim().slice(0, 100),
+    user_name: String(params.userName || 'Friend').trim().slice(0, 100),
     latitude:
       typeof params.latitude === 'number' && Number.isFinite(params.latitude)
         ? Number(params.latitude.toFixed(6))
@@ -4367,7 +4384,7 @@ function mapRawLiveLocationRow(row: RawLiveLocationRow): SupabaseLiveLocationRec
   return {
     id,
     userId,
-    userName: String(row.user_name || 'PK Chat User').slice(0, 100),
+    userName: String(row.user_name || 'Friend').slice(0, 100),
     chatId: row.chat_id ? String(row.chat_id) : undefined,
     sharedWith: Array.isArray(row.shared_with)
       ? row.shared_with.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(0, 100)
@@ -4430,7 +4447,7 @@ export async function upsertLiveLocationToSupabase(params: {
   const rowPayload: RawLiveLocationRow = {
     id,
     user_id: safeUserId,
-    user_name: String(params.userName || 'PK Chat User').trim().slice(0, 100),
+    user_name: String(params.userName || 'Friend').trim().slice(0, 100),
     chat_id: cleanChatId,
     shared_with: sharedWith,
     latitude: Number(params.latitude.toFixed(6)),
@@ -4961,7 +4978,7 @@ export async function saveStatusLikeToSupabase(params: {
     id: likeId,
     status_id: safeStatusId,
     user_id: safeUserId,
-    user_name: String(params.userName || 'PK Chat User').trim().slice(0, 100),
+    user_name: String(params.userName || 'Friend').trim().slice(0, 100),
     user_avatar: sanitizeSafeAvatarForDb(params.userAvatar) || null,
     emoji: String(params.emoji || '❤️').trim().slice(0, 8) || '❤️',
     created_at: nowIso,
@@ -5013,7 +5030,7 @@ export async function fetchStatusLikesFromSupabase(
         id: String(row.id || ''),
         statusId: String(row.status_id || ''),
         userId: String(row.user_id || ''),
-        userName: String(row.user_name || 'PK Chat User').slice(0, 100),
+        userName: String(row.user_name || 'Friend').slice(0, 100),
         userAvatar: typeof row.user_avatar === 'string' ? row.user_avatar : undefined,
         emoji: String(row.emoji || '❤️').slice(0, 8),
         createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),
@@ -5036,7 +5053,7 @@ export function subscribeStatusLikesFromSupabase(
       id: String(row.id || `${statusId}_${userId}`),
       statusId,
       userId,
-      userName: String(row.user_name || 'PK Chat User').slice(0, 100),
+      userName: String(row.user_name || 'Friend').slice(0, 100),
       userAvatar: typeof row.user_avatar === 'string' ? row.user_avatar : undefined,
       emoji: String(row.emoji || '❤️').slice(0, 8),
       createdAt: typeof row.created_at === 'string' ? row.created_at : new Date().toISOString(),

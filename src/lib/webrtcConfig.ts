@@ -152,12 +152,16 @@ export async function fetchServerRtcPeerConfiguration(
     try {
       const controller = new AbortController();
       const timer = globalThis.setTimeout(() => controller.abort(), 3000);
-      const res = await fetch(resolveApiUrl(SERVICE_ENDPOINT_PATHS.webrtcIceServers), {
-        method: 'GET',
-        headers: authHeaders,
-        signal: controller.signal,
-      });
-      globalThis.clearTimeout(timer);
+      let res: Response;
+      try {
+        res = await fetch(resolveApiUrl(SERVICE_ENDPOINT_PATHS.webrtcIceServers), {
+          method: 'GET',
+          headers: authHeaders,
+          signal: controller.signal,
+        });
+      } finally {
+        globalThis.clearTimeout(timer);
+      }
       if (!res.ok) {
         if (attempt === 0 && res.status >= 500) {
           await new Promise((r) => globalThis.setTimeout(r, 300));

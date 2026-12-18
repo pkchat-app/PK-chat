@@ -50,7 +50,31 @@ export function getSupabaseClient(): SupabaseClient {
   if (cachedClient) return cachedClient;
   const { url, anonKey } = getSupabaseConfig();
   const safeStorage =
-    typeof window !== 'undefined' && window.localStorage ? window.localStorage : undefined;
+    typeof window !== 'undefined'
+      ? {
+          getItem: (key: string): string | null => {
+            try {
+              return window.localStorage ? window.localStorage.getItem(key) : null;
+            } catch {
+              return null;
+            }
+          },
+          setItem: (key: string, value: string): void => {
+            try {
+              if (window.localStorage) window.localStorage.setItem(key, value);
+            } catch {
+              // ignore storage quota/restrictions
+            }
+          },
+          removeItem: (key: string): void => {
+            try {
+              if (window.localStorage) window.localStorage.removeItem(key);
+            } catch {
+              // ignore storage access restrictions
+            }
+          },
+        }
+      : undefined;
   cachedClient = createClient(url, anonKey, {
     auth: {
       storageKey: 'pkchat_supabase_auth_v1',

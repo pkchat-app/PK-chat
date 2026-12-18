@@ -63,7 +63,13 @@ export function AppLockOverlay() {
 
   const handleBiometricAttempt = async () => {
     setError('');
-    if (!window.PublicKeyCredential) {
+    if (
+      typeof window === 'undefined' ||
+      !window.PublicKeyCredential ||
+      !navigator?.credentials ||
+      typeof crypto === 'undefined' ||
+      typeof crypto.getRandomValues !== 'function'
+    ) {
       setError('Biometric hardware API is not available in this browser. Enter your PIN.');
       return;
     }

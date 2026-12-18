@@ -43,6 +43,7 @@ import { PkGlobalAlertOfficialAvatar } from './OfficialChannelAvatars';
 import {
   formatCountdownMs,
   getCardinalDirection,
+  initiateSosPhoneDial,
   useCompassAndSos,
 } from '../hooks/useCompassAndSos';
 
@@ -138,6 +139,8 @@ export function SafetyAndDisasterView() {
   const sirenOscRef = useRef<OscillatorNode | null>(null);
   const sirenIntervalRef = useRef<number | null>(null);
   const torchStreamRef = useRef<MediaStream | null>(null);
+  const isMountedRef = useRef(true);
+  const torchRequestIdRef = useRef(0);
 
   // Unified Compass, Supabase SOS + Non-VIP Emergency Call & Live Timer Hook
   const {
@@ -184,6 +187,7 @@ export function SafetyAndDisasterView() {
   }, []);
 
   const stopFlashlight = useCallback(() => {
+    torchRequestIdRef.current += 1;
     if (torchStreamRef.current) {
       torchStreamRef.current.getTracks().forEach((tr) => tr.stop());
       torchStreamRef.current = null;
@@ -193,7 +197,9 @@ export function SafetyAndDisasterView() {
   }, []);
 
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
       stopSiren();
       stopFlashlight();
     };
@@ -241,12 +247,17 @@ export function SafetyAndDisasterView() {
       stopFlashlight();
       return;
     }
+    const requestId = ++torchRequestIdRef.current;
     setFlashlightActive(true);
     try {
       if (navigator.mediaDevices?.getUserMedia) {
         const stream = await navigator.mediaDevices.getUserMedia({
           video: { facingMode: 'environment' },
         });
+        if (!isMountedRef.current || torchRequestIdRef.current !== requestId) {
+          stream.getTracks().forEach((tr) => tr.stop());
+          return;
+        }
         torchStreamRef.current = stream;
         const track = stream.getVideoTracks()[0];
         if (track && 'applyConstraints' in track) {
@@ -452,12 +463,7 @@ export function SafetyAndDisasterView() {
           handleSendOfflineSimSms();
         }
         if (alsoDialEmergencyCall && primaryEmergencyDialNumber) {
-          void triggerSosWithCall({
-            shareLiveLocation: shareLocation,
-            coordsOverride: geoCoords,
-            note: sosNote || 'Immediate protection needed — go immediately.',
-            initiateEmergencyCall: true,
-          }).catch(() => {});
+          initiateSosPhoneDial(primaryEmergencyDialNumber);
         }
         setSafeAlertBanner(
           relayRes.queuedOffline

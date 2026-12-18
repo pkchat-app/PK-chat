@@ -213,7 +213,7 @@ export function SettingsAndBillingView() {
     appLanguage,
     updateAppLanguage,
     emergencyContacts,
-    addEmergencyContact,
+    replaceEmergencyContacts,
     lookupUserByPhone,
     contacts,
     sendContactRequest,
@@ -350,7 +350,7 @@ export function SettingsAndBillingView() {
     const isCustom =
       Boolean(candidate) &&
       !isPlaceholderOrHandleDisplayName(candidate, userAccount?.email, {
-        allowConfirmedCustom: Boolean(snap.hasCustomName),
+        allowConfirmedCustom: snap.uid === userProfile?.uid && Boolean(snap.hasCustomName),
       });
     return isCustom ? candidate : '';
   });
@@ -409,7 +409,7 @@ export function SettingsAndBillingView() {
     const isCustom =
       Boolean(candidate) &&
       !isPlaceholderOrHandleDisplayName(candidate, userAccount?.email, {
-        allowConfirmedCustom: Boolean(snap.hasCustomName),
+        allowConfirmedCustom: snap.uid === userProfile?.uid && Boolean(snap.hasCustomName),
       });
     setEditName(isCustom ? candidate : '');
     if (userAccount?.phoneNumber) setEditPhone(userAccount.phoneNumber);
@@ -421,7 +421,7 @@ export function SettingsAndBillingView() {
       profileMedia?.profilePhotoVisibility ?? userProfile?.profilePhotoVisibility ?? 'everyone'
     );
     setAboutVis(profileMedia?.aboutVisibility ?? userProfile?.aboutVisibility ?? 'everyone');
-  }, [profileMedia, userAccount?.phoneNumber, userProfile]);
+  }, [profileMedia, userAccount?.email, userAccount?.phoneNumber, userProfile]);
 
   // App lock PIN state
   const [newPin, setNewPin] = useState('');
@@ -432,9 +432,13 @@ export function SettingsAndBillingView() {
     if (typeof userSettings?.autoFestivalGreetEnabled === 'boolean') {
       return userSettings.autoFestivalGreetEnabled;
     }
-    if (typeof window !== 'undefined') {
-      const stored = window.localStorage.getItem('pk_auto_greet_v1');
-      if (stored !== null) return stored !== 'false';
+    try {
+      if (typeof window !== 'undefined') {
+        const stored = window.localStorage.getItem('pk_auto_greet_v1');
+        if (stored !== null) return stored !== 'false';
+      }
+    } catch {
+      // ignore storage access errors
     }
     return true;
   });
@@ -707,26 +711,28 @@ export function SettingsAndBillingView() {
   const [tripleVerifyBusy, setTripleVerifyBusy] = useState(false);
   const [tripleStatusLines, setTripleStatusLines] = useState<string[]>([]);
   const [tripleErrorMsg, setTripleErrorMsg] = useState<string | null>(null);
-  const seededTripleRef = useRef(false);
+  const seededTripleSigRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (emergencyContacts.length > 0 && !seededTripleRef.current) {
-      seededTripleRef.current = true;
-      setTripleSlots([
-        {
-          name: emergencyContacts[0]?.name || '',
-          phone: emergencyContacts[0]?.phone || '',
-        },
-        {
-          name: emergencyContacts[1]?.name || '',
-          phone: emergencyContacts[1]?.phone || '',
-        },
-        {
-          name: emergencyContacts[2]?.name || '',
-          phone: emergencyContacts[2]?.phone || '',
-        },
-      ]);
-    }
+    const nextSig = emergencyContacts
+      .map((c) => `${c.id}:${c.name}:${c.phone}`)
+      .join('|');
+    if (seededTripleSigRef.current === nextSig) return;
+    seededTripleSigRef.current = nextSig;
+    setTripleSlots([
+      {
+        name: emergencyContacts[0]?.name || '',
+        phone: emergencyContacts[0]?.phone || '',
+      },
+      {
+        name: emergencyContacts[1]?.name || '',
+        phone: emergencyContacts[1]?.phone || '',
+      },
+      {
+        name: emergencyContacts[2]?.name || '',
+        phone: emergencyContacts[2]?.phone || '',
+      },
+    ]);
   }, [emergencyContacts]);
 
   const activeSettingsWallpaperUrl = PK_WORLD_PEACE_WALLPAPER_URL;
@@ -3892,6 +3898,15 @@ export function SettingsAndBillingView() {
                     }
                     setTripleVerifyBusy(true);
                     try {
+                      await replaceEmergencyContacts(
+                        tripleSlots.map((slot, idx) => ({
+                          name: slot.name.trim(),
+                          phone: slot.phone.trim(),
+                          relationship: `Cascade Priority ${idx + 1}`,
+                          countryCode: selectedCountry.code,
+                          notifyOnSos: true,
+                        }))
+                      );
                       const statuses: string[] = [];
                       for (let idx = 0; idx < tripleSlots.length; idx++) {
                         const slot = tripleSlots[idx];
@@ -3899,19 +3914,6 @@ export function SettingsAndBillingView() {
                           slot.phone.trim(),
                           selectedCountry.dialCode || '+94'
                         );
-                        const normalized = slot.phone.trim();
-                        const alreadySaved = emergencyContacts.some(
-                          (ec) => ec.phone.replace(/\s+/g, '') === normalized.replace(/\s+/g, '')
-                        );
-                        if (!alreadySaved) {
-                          await addEmergencyContact({
-                            name: slot.name.trim(),
-                            phone: normalized,
-                            relationship: `Cascade Priority ${idx + 1}`,
-                            countryCode: selectedCountry.code,
-                            notifyOnSos: true,
-                          });
-                        }
                         if (match) {
                           const alreadyContact = contacts.some((c) => c.contactUid === match.userId);
                           if (!alreadyContact && match.userId !== userProfile?.uid) {

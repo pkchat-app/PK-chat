@@ -38,9 +38,25 @@ export function RememberModal({
   const [customDateTime, setCustomDateTime] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [savedToast, setSavedToast] = useState<string | null>(null);
+  const closeTimerRef = React.useRef<number | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+      return;
+    }
     setError(null);
     setSavedToast(null);
     setCategory(draft?.category || 'task');
@@ -92,7 +108,11 @@ export function RememberModal({
 
     setSavedToast(`Saved for ${formatReminderTimeLabel(created.remindAtMs)}`);
     onSaved?.(created);
-    window.setTimeout(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+    }
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null;
       onClose();
     }, 650);
   };

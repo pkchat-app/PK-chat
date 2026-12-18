@@ -150,6 +150,7 @@ export function resolveWhatsAppStyleDisplayName(params: {
       /^pk\s*(?:chat\s*)?(user|member|contact|caller)$/i.test(explicitTrimmed) ||
       /^jeradkaran\d*$/i.test(explicitTrimmed) ||
       /^jeradprasanth\d*$/i.test(explicitTrimmed) ||
+      /^\+?[\d\s().-]{6,}$/.test(explicitTrimmed) ||
       explicitTrimmed.includes('@') ||
       (cleanEmail && explicitTrimmed.toLowerCase() === (cleanEmail.split('@')[0] || '').toLowerCase());
     if (!isRejectedExplicit) {
@@ -216,7 +217,7 @@ export function getDisplayNameForUi(
   const clean = String(fullName || '').trim();
   if (
     clean &&
-    !/^pk\s*(?:chat\s*)?(user|member)$/i.test(clean) &&
+    !/^pk\s*(?:chat\s*)?(user|member|contact|caller)$/i.test(clean) &&
     !/^jeradkaran\d*$/i.test(clean) &&
     !/^jeradprasanth\d*$/i.test(clean) &&
     !clean.includes('@')

@@ -215,13 +215,19 @@ export async function mediaSrcToBlob(
     };
   }
 
-  const resp = await fetch(cleanSrc);
-  if (!resp.ok) {
-    throw new Error('Unable to load selected media for Status.');
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), 15_000);
+  try {
+    const resp = await fetch(cleanSrc, { signal: controller.signal });
+    if (!resp.ok) {
+      throw new Error('Unable to load selected media for Status.');
+    }
+    const blob = await resp.blob();
+    const mimeType = blob.type || fallbackMime;
+    return { blob, mimeType };
+  } finally {
+    globalThis.clearTimeout(timer);
   }
-  const blob = await resp.blob();
-  const mimeType = blob.type || fallbackMime;
-  return { blob, mimeType };
 }
 
 declare global {

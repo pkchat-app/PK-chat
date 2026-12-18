@@ -64,16 +64,23 @@ async function persistDevicePushToken(uid: string, deviceId: string, token: stri
       // proceed with unauthenticated fallback if session unavailable
     }
 
-    await fetch(resolveApiUrl('/api/push/register-token'), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        uid: uid.trim().slice(0, 128),
-        deviceId: deviceId.trim().slice(0, 128),
-        token: cleanToken,
-        platform: Capacitor.getPlatform(),
-      }),
-    });
+    const controller = new AbortController();
+    const timer = globalThis.setTimeout(() => controller.abort(), 8000);
+    try {
+      await fetch(resolveApiUrl('/api/push/register-token'), {
+        method: 'POST',
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          uid: uid.trim().slice(0, 128),
+          deviceId: deviceId.trim().slice(0, 128),
+          token: cleanToken,
+          platform: Capacitor.getPlatform(),
+        }),
+      });
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
   } catch {
     // Non-fatal: token stays cached locally and retries on next launch
   }

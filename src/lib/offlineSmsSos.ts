@@ -50,7 +50,7 @@ export function sanitizeSmsPhoneNumber(raw: string): string {
 }
 
 export function buildEmergencySmsMessage(payload: OfflineSmsSosPayload): string {
-  const who = (payload.senderName || 'PK CHAT User').trim();
+  const who = (payload.senderName || 'Friend').trim();
   const lines: string[] = [`PK CHAT SOS EMERGENCY from ${who}!`];
 
   if (payload.note && payload.note.trim()) {

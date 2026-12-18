@@ -746,6 +746,7 @@ function haversineDistanceKm(lat1: number, lon1: number, lat2: number, lon2: num
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '10mb' }));
   app.use((err: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
@@ -904,13 +905,13 @@ async function startServer() {
       const b = rateBreachMap.get(clientKey);
       const nextCount = !b || now > b.resetAt ? 1 : b.breaches + 1;
       rateBreachMap.set(clientKey, { breaches: nextCount, resetAt: now + 60_000 });
-      if (nextCount >= 3 && globalSecurityState.status === 'NORMAL') {
-        triggerServerLockdown({
-          category: 'rate_limit_abuse',
-          severity: 'critical',
-          sourceSignal: `IP:${clientKey}`,
-          summary: 'Repeated API rate-limit threshold breaches detected from single client source.',
-          actorId: 'rate_limit_sensor',
+      if (nextCount >= 3) {
+        appendAuditLog({
+          actorId: `IP:${clientKey}`,
+          action: 'CLIENT_RATE_LIMIT_THROTTLED',
+          fromStatus: globalSecurityState.status,
+          toStatus: globalSecurityState.status,
+          detail: 'Repeated API rate-limit threshold breaches throttled per offending client IP (without locking out other concurrent users).',
         });
       }
       const rlEntry = rateLimitMap.get(clientKey);
@@ -5359,7 +5360,8 @@ async function startServer() {
 
     const profile: ServerQrProfileSnapshot = {
       uid: verifiedUid,
-      fullName: String(body.fullName || 'PK Chat Member').trim().slice(0, 100) || 'PK Chat Member',
+      fullName:
+        String(body.fullName || body.phoneNumber || '').trim().slice(0, 100) || 'Friend',
       phoneNumber: String(body.phoneNumber || '').trim().slice(0, 32),
       country: String(body.country || 'Sri Lanka').trim().slice(0, 80) || 'Sri Lanka',
       countryCode: String(body.countryCode || 'LK').trim().slice(0, 8) || 'LK',
@@ -5385,6 +5387,7 @@ async function startServer() {
 
     if (!forceRefresh && existingRecord && !existingRecord.revoked && existingRecord.expiresAtMs > now + 60_000) {
       existingRecord.profile = profile;
+      scheduleQrPersist();
       res.json({
         token: existingRecord.tokenString,
         tokenId: existingRecord.tokenId,
@@ -5579,7 +5582,8 @@ async function startServer() {
 
     const preservedProfile = activeRecord?.profile || {
       uid: targetUid,
-      fullName: String(body.fullName || 'PK Chat Member').trim().slice(0, 100) || 'PK Chat Member',
+      fullName:
+        String(body.fullName || body.phoneNumber || '').trim().slice(0, 100) || 'Friend',
       phoneNumber: String(body.phoneNumber || '').trim().slice(0, 32),
       country: String(body.country || 'Sri Lanka').trim().slice(0, 80) || 'Sri Lanka',
       countryCode: String(body.countryCode || 'LK').trim().slice(0, 8) || 'LK',
@@ -5935,6 +5939,22 @@ async function startServer() {
       .update(`${uploadId}:${uid}`)
       .digest('hex');
 
+  const signMediaAccessToken = (mediaId: string): string =>
+    crypto
+      .createHmac('sha256', APPROVAL_HMAC_SECRET)
+      .update(`media_read:${mediaId}`)
+      .digest('hex')
+      .slice(0, 32);
+
+  const verifyMediaAccessToken = (mediaId: string, candidate: string): boolean => {
+    const clean = candidate.trim();
+    if (!clean) return false;
+    const expected = signMediaAccessToken(mediaId);
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(clean, 'utf8');
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  };
+
   const verifyMediaUploadToken = (session: MediaUploadSession, candidate: string): boolean => {
     if (!candidate) return false;
     const a = Buffer.from(session.uploadToken, 'utf8');
@@ -6264,9 +6284,10 @@ async function startServer() {
       });
       scheduleMediaRegistryPersist();
 
+      const mediaReadToken = signMediaAccessToken(mediaId);
       res.json({
         mediaId,
-        url: `/api/media/file/${mediaId}`,
+        url: `/api/media/file/${mediaId}?token=${encodeURIComponent(mediaReadToken)}`,
         mimeType: session.mimeType,
         sizeBytes: session.bytesReceived,
       });
@@ -6299,6 +6320,21 @@ async function startServer() {
       res.status(400).json({ error: 'Invalid media identifier.' });
       return;
     }
+
+    const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
+    const hasValidMediaToken = Boolean(queryToken && verifyMediaAccessToken(mediaId, queryToken));
+    if (!hasValidMediaToken) {
+      if (!req.headers.authorization) {
+        res.status(401).json({ error: 'Media access authorization required.' });
+        return;
+      }
+      const auth = await verifyAuthenticatedFirebaseUser(req);
+      if (!auth.ok || !auth.uid) {
+        res.status(auth.status || 401).json({ error: auth.error || 'Media access denied.' });
+        return;
+      }
+    }
+
     const rec = completedMediaById.get(mediaId);
     if (!rec || !isInsideMediaRelayDir(rec.filePath)) {
       res.status(404).json({ error: 'Media file not found or expired from relay cache.' });
@@ -6328,9 +6364,28 @@ async function startServer() {
 
     const rangeHeader = req.headers.range;
     if (rangeHeader && typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
-      const [rawStart, rawEnd] = rangeHeader.replace(/^bytes=/, '').split('-');
-      const start = rawStart ? Number(rawStart) : 0;
-      const end = rawEnd ? Math.min(total - 1, Number(rawEnd)) : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
+      const rangeSpec = rangeHeader.replace(/^bytes=/, '').split(',')[0].trim();
+      const dashIdx = rangeSpec.indexOf('-');
+      const rawStart = dashIdx >= 0 ? rangeSpec.slice(0, dashIdx).trim() : '';
+      const rawEnd = dashIdx >= 0 ? rangeSpec.slice(dashIdx + 1).trim() : '';
+      let start = 0;
+      let end = total - 1;
+      if (dashIdx < 0 || (!rawStart && !rawEnd) || total <= 0) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      if (!rawStart && rawEnd) {
+        const suffixLen = Number(rawEnd);
+        if (!Number.isInteger(suffixLen) || suffixLen <= 0) {
+          res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+          return;
+        }
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      } else {
+        start = Number(rawStart);
+        end = rawEnd ? Math.min(total - 1, Number(rawEnd)) : Math.min(total - 1, start + 2 * 1024 * 1024 - 1);
+      }
       if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= total || end < start) {
         res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
         return;
@@ -7234,6 +7289,11 @@ Rules:
   });
 
   app.post('/api/ads/evaluate', async (req, res) => {
+    const auth = await verifyAuthenticatedFirebaseUser(req);
+    if (!auth.ok || !auth.uid) {
+      res.status(auth.status || 401).json({ error: auth.error || 'Authentication required to evaluate ads.' });
+      return;
+    }
     const body = req.body ?? {};
     const businessName =
       typeof body.businessName === 'string' ? body.businessName.trim().slice(0, 100) : '';
@@ -7455,9 +7515,9 @@ Rules:
     const activeUnlimited = getUnlimitedPassForSeller(sellerUid);
     const currentCredits = adCreditsByUid.get(sellerUid) || 0;
 
-    let resolvedPricePaidUsd = 0;
-    let resolvedPlaySku = remoteAdConfig.smallAdSku;
-    let resolvedTokenMask = 'unlimited_2m_pass';
+    let resolvedPricePaidUsd: number;
+    let resolvedPlaySku: string;
+    let resolvedTokenMask: string;
 
     if (activeUnlimited.active) {
       resolvedPricePaidUsd = 0;
@@ -7729,7 +7789,7 @@ Rules:
     const authorUid =
       typeof body.authorUid === 'string' ? body.authorUid.trim().slice(0, 128) : '';
     const authorName = sanitizeReviewOrChatText(
-      typeof body.authorName === 'string' ? body.authorName : 'PK Chat User',
+      typeof body.authorName === 'string' ? body.authorName : 'Friend',
       80
     );
     const comment = sanitizeReviewOrChatText(
@@ -7763,7 +7823,7 @@ Rules:
       reviewId: `rev_${crypto.randomBytes(5).toString('hex')}`,
       adId,
       authorUid,
-      authorName: authorName || 'PK Chat User',
+      authorName: authorName || 'Friend',
       comment,
       createdAt: new Date().toISOString(),
     };
@@ -7797,7 +7857,7 @@ Rules:
     const senderUid =
       typeof body.senderUid === 'string' ? body.senderUid.trim().slice(0, 128) : '';
     const senderName = sanitizeReviewOrChatText(
-      typeof body.senderName === 'string' ? body.senderName : 'PK Chat User',
+      typeof body.senderName === 'string' ? body.senderName : 'Friend',
       80
     );
     const text = sanitizeReviewOrChatText(typeof body.text === 'string' ? body.text : '', 320);
@@ -7836,7 +7896,7 @@ Rules:
       messageId: `admsg_${crypto.randomBytes(5).toString('hex')}`,
       adId,
       senderUid,
-      senderName: senderName || 'PK Chat User',
+      senderName: senderName || 'Friend',
       text: text || 'Shared delivery location pin',
       locationPin,
       createdAt: new Date().toISOString(),

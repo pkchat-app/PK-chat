@@ -201,6 +201,27 @@ export function IncomingCallOverlay() {
   const activeCallerPhone = activeIncoming?.callerPhone || '';
   const activeCallType = activeIncoming?.callType || 'audio';
   const updateCallStatusRef = useRef(updateCallStatus);
+  const triggerMissedCallAlertRef = useRef<(missed: {
+    callId: string;
+    callerId?: string;
+    callerName: string;
+    callerPhone?: string;
+    callType: 'audio' | 'video';
+  }) => void>(() => {});
+  const incomingMetaRef = useRef({
+    activeCallIsGroup,
+    activeCallIsSimulated,
+    activeCallType,
+    activeCallerName,
+    activeCallerPhone,
+  });
+  incomingMetaRef.current = {
+    activeCallIsGroup,
+    activeCallIsSimulated,
+    activeCallType,
+    activeCallerName,
+    activeCallerPhone,
+  };
 
   useEffect(() => {
     updateCallStatusRef.current = updateCallStatus;
@@ -243,6 +264,7 @@ export function IncomingCallOverlay() {
       // Ignore notification errors in restricted sandbox
     }
   };
+  triggerMissedCallAlertRef.current = triggerMissedCallAlert;
 
   useEffect(() => {
     if (activeIncoming) {
@@ -264,7 +286,7 @@ export function IncomingCallOverlay() {
 
     const latestRec = callRecords.find((c) => c.callId === prev.callId);
     if (!prev.isSimulated && (!latestRec || latestRec.status === 'missed' || latestRec.status === 'ended')) {
-      triggerMissedCallAlert(prev);
+      triggerMissedCallAlertRef.current(prev);
     }
   }, [activeIncoming, callRecords]);
 
@@ -277,16 +299,17 @@ export function IncomingCallOverlay() {
       }
       return undefined;
     }
+    const meta = incomingMetaRef.current;
     setMutedRing(false);
     // Play incoming call ringtone (pk_full_ringtone.mp3 + Web Audio fallback) ONLY on the receiver's device until answered, declined, canceled, missed, or ended
-    startRingingLoop(undefined, activeCallIsGroup ? 'group_call' : 'direct_call');
+    startRingingLoop(undefined, meta.activeCallIsGroup ? 'group_call' : 'direct_call');
 
     // Background / other-app OS notification so receiver sees incoming calls even when PK Chat is hidden
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const title =
-          activeCallType === 'video' ? 'Incoming PK Chat Video Call' : 'Incoming PK Chat Voice Call';
-        const body = `${activeCallerName}${activeCallerPhone ? ` (${activeCallerPhone})` : ''} is calling...`;
+          meta.activeCallType === 'video' ? 'Incoming PK Chat Video Call' : 'Incoming PK Chat Voice Call';
+        const body = `${meta.activeCallerName}${meta.activeCallerPhone ? ` (${meta.activeCallerPhone})` : ''} is calling...`;
         const n = new Notification(title, {
           body,
           tag: `incoming_${activeCallKey}`,
@@ -307,19 +330,20 @@ export function IncomingCallOverlay() {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       const snapshot = lastRingingRef.current;
-      if (activeCallIsSimulated) {
+      if (incomingMetaRef.current.activeCallIsSimulated) {
         setSimulatedCall(null);
       } else {
         setDismissedCallId(activeCallKey);
         void updateCallStatusRef.current(activeCallKey, 'missed', 0).catch(() => {});
       }
       if (snapshot && snapshot.callId === activeCallKey) {
-        triggerMissedCallAlert(snapshot);
+        triggerMissedCallAlertRef.current(snapshot);
       }
     }, ringTimeoutMs);
 
     return () => {
       window.clearTimeout(missedTimer);
+      actionInFlightCallIdRef.current = null;
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       if (activeOsNotificationRef.current) {
@@ -327,14 +351,7 @@ export function IncomingCallOverlay() {
         activeOsNotificationRef.current = null;
       }
     };
-  }, [
-    activeCallKey,
-    activeCallIsGroup,
-    activeCallIsSimulated,
-    activeCallType,
-    activeCallerName,
-    activeCallerPhone,
-  ]);
+  }, [activeCallKey]);
 
   const handleCallBackMissed = () => {
     if (!missedCallBanner) return;
@@ -482,13 +499,15 @@ export function IncomingCallOverlay() {
   };
 
   const handleDecline = async () => {
-    if (actionInFlightCallIdRef.current === activeIncoming.callId) return;
-    actionInFlightCallIdRef.current = activeIncoming.callId;
-    handledCallIdsRef.current.add(activeIncoming.callId);
+    const callId = activeIncoming.callId;
+    if (actionInFlightCallIdRef.current === callId) return;
+    actionInFlightCallIdRef.current = callId;
+    handledCallIdsRef.current.add(callId);
     setNativePushCall(null);
     stopRingingLoop();
     stopOutgoingRingbackLoop();
     if (activeIncoming.isSimulated) {
+      actionInFlightCallIdRef.current = null;
       setSimulatedCall(null);
       return;
     }
@@ -497,11 +516,11 @@ export function IncomingCallOverlay() {
       callerId: activeIncoming.callerId,
       currentUid,
     });
-    setDismissedCallId(activeIncoming.callId);
+    setDismissedCallId(callId);
     setActiveCallId(null);
     try {
       await updateCallStatus(
-        activeIncoming.callId,
+        callId,
         'declined',
         0,
         undefined,
@@ -510,6 +529,10 @@ export function IncomingCallOverlay() {
       );
     } catch {
       // dismiss locally on transient failure
+    } finally {
+      if (actionInFlightCallIdRef.current === callId) {
+        actionInFlightCallIdRef.current = null;
+      }
     }
   };
 

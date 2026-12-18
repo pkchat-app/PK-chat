@@ -582,9 +582,15 @@ async function resolveExactVoiceDurationSec(src: string): Promise<number | null>
       }
       buf = bytes.buffer;
     } else {
-      const resp = await fetch(src);
-      if (!resp.ok) return null;
-      buf = await resp.arrayBuffer();
+      const respController = new AbortController();
+      const respTimer = window.setTimeout(() => respController.abort(), 10_000);
+      try {
+        const resp = await fetch(src, { signal: respController.signal });
+        if (!resp.ok) return null;
+        buf = await resp.arrayBuffer();
+      } finally {
+        window.clearTimeout(respTimer);
+      }
     }
     if (!buf || buf.byteLength === 0) return null;
     ctx = new AudioCtx();
@@ -856,8 +862,18 @@ function WhatsAppVoiceNoteBubble({
         mimeType = header.split(';')[0] || 'audio/webm';
         audioBase64 = safeSrc.slice(commaIdx + 1);
       } else {
-        const resp = await fetch(safeSrc);
-        const blob = await resp.blob();
+        const respController = new AbortController();
+        const respTimer = window.setTimeout(() => respController.abort(), 12_000);
+        let blob: Blob;
+        try {
+          const resp = await fetch(safeSrc, { signal: respController.signal });
+          if (!resp.ok) {
+            throw new Error(`Unable to fetch audio (${resp.status}).`);
+          }
+          blob = await resp.blob();
+        } finally {
+          window.clearTimeout(respTimer);
+        }
         mimeType = blob.type || 'audio/webm';
         audioBase64 = await new Promise<string>((resolve, reject) => {
           const reader = new FileReader();
@@ -1769,6 +1785,8 @@ export function ChatWorkspace() {
   const longPressTimerRef = useRef<number | null>(null);
   const longPressTriggeredRef = useRef<boolean>(false);
   const micStreamRef = useRef<MediaStream | null>(null);
+  const isMountedRef = useRef(true);
+  const voiceStartTokenRef = useRef(0);
   const [burnAfterSeconds, setBurnAfterSeconds] = useState<0 | 30 | 300 | 3600>(0);
 
   useEffect(() => {
@@ -4165,6 +4183,7 @@ export function ChatWorkspace() {
   };
 
   const handleCancelActiveRecording = () => {
+    voiceStartTokenRef.current += 1;
     const rec = mediaRecorderRef.current;
     if (!recording || !rec) return;
     recordCancelledRef.current = true;
@@ -4232,6 +4251,7 @@ export function ChatWorkspace() {
 
   const startVoiceRecordingSession = async () => {
     if (!currentChatId || recording) return;
+    const startToken = ++voiceStartTokenRef.current;
     setChatActionError(null);
     if (pendingVoiceNote?.url) {
       URL.revokeObjectURL(pendingVoiceNote.url);
@@ -4239,6 +4259,9 @@ export function ChatWorkspace() {
     }
     try {
       const permCheck = await ensureFeaturePermissions('microphone');
+      if (!isMountedRef.current || voiceStartTokenRef.current !== startToken) {
+        return;
+      }
       if (permCheck.nativeAndroid && !permCheck.granted) {
         setChatActionError(
           permCheck.deniedMessage ||
@@ -4253,6 +4276,10 @@ export function ChatWorkspace() {
           autoGainControl: true,
         },
       });
+      if (!isMountedRef.current || voiceStartTokenRef.current !== startToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       micStreamRef.current = stream;
       // Cross-platform compact audio MIME selection (Android Chrome WebM/Opus + iOS Safari MP4/AAC)
       const audioCandidates = [
@@ -4322,7 +4349,10 @@ export function ChatWorkspace() {
 
   // Release any active mic stream or pending voice preview blob URL cleanly on unmount
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
+      isMountedRef.current = false;
+      voiceStartTokenRef.current += 1;
       try {
         if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
           recordCancelledRef.current = true;

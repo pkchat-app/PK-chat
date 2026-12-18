@@ -127,7 +127,8 @@ function sanitizeCallPhone(raw?: string | null): string {
     !trimmed ||
     trimmed.includes('@') ||
     trimmed === 'PK Chat Secure Line' ||
-    trimmed === 'PK Chat Member'
+    trimmed === 'PK Chat Member' ||
+    trimmed === 'Friend'
   ) {
     return '';
   }
@@ -374,6 +375,10 @@ export function CallsView() {
   callStateRef.current = callState;
   const callPhaseRef = useRef(callPhase);
   callPhaseRef.current = callPhase;
+  const durationSecRef = useRef(durationSec);
+  durationSecRef.current = durationSec;
+  const ringingAckCallIdsRef = useRef(ringingAckCallIds);
+  ringingAckCallIdsRef.current = ringingAckCallIds;
   const isLocalPreviewRef = useRef(isLocalPreview);
   isLocalPreviewRef.current = isLocalPreview;
 
@@ -1011,10 +1016,18 @@ export function CallsView() {
         if (!silentFallback) {
           setMediaError(null);
         }
-      } catch {
-        keepListeningRef.current = false;
+      } catch (startErr) {
         speechRecRef.current = null;
         setListeningLive(false);
+        const errName = startErr instanceof DOMException ? startErr.name : '';
+        if (errName === 'InvalidStateError' && keepListeningRef.current && !isUnmountedRef.current) {
+          speechRestartTimerRef.current = window.setTimeout(() => {
+            speechRestartTimerRef.current = null;
+            launchRecognitionInstance();
+          }, 300);
+        } else {
+          keepListeningRef.current = false;
+        }
       }
     };
 
@@ -1147,9 +1160,21 @@ export function CallsView() {
           if (sessionCallIdRef.current !== callId) return;
           stopOutgoingRingbackLoop();
           setIsLocalPreview(false);
-          setCallPhase('connected');
-          setCallStatusLabel('Connected');
-          setCallState('active');
+          const rtc = pcRef.current;
+          const iceAlreadyConnected =
+            !rtc ||
+            rtc.connectionState === 'connected' ||
+            rtc.iceConnectionState === 'connected' ||
+            rtc.iceConnectionState === 'completed';
+          if (iceAlreadyConnected) {
+            setCallPhase('connected');
+            setCallStatusLabel('Connected');
+            setCallState('active');
+          } else {
+            setCallPhase('connecting');
+            setCallStatusLabel('Connecting...');
+            setCallState('connecting');
+          }
         },
         onAnswer: (remoteAnswerSdp) => {
           if (sessionCallIdRef.current !== callId || !remoteAnswerSdp) return;
@@ -1167,9 +1192,19 @@ export function CallsView() {
               .then(() => {
                 stopOutgoingRingbackLoop();
                 setIsLocalPreview(false);
-                setCallPhase('connected');
-                setCallStatusLabel('Connected');
-                setCallState('active');
+                if (
+                  pc.connectionState === 'connected' ||
+                  pc.iceConnectionState === 'connected' ||
+                  pc.iceConnectionState === 'completed'
+                ) {
+                  setCallPhase('connected');
+                  setCallStatusLabel('Connected');
+                  setCallState('active');
+                } else {
+                  setCallPhase('connecting');
+                  setCallStatusLabel('Connecting...');
+                  setCallState('connecting');
+                }
               })
               .catch(() => {
                 // Ignore duplicate remote answer race
@@ -1355,7 +1390,7 @@ export function CallsView() {
         void updateCallStatusRef.current(
           liveCallId,
           currentCallRec?.status || 'active',
-          durationSec,
+          durationSecRef.current,
           undefined,
           amCaller ? { sourceLanguage: langObj.code } : { targetLanguage: langObj.code },
           currentCallRec?.participantIds
@@ -1363,7 +1398,6 @@ export function CallsView() {
       }
     },
     [
-      durationSec,
       startContinuousSpeechRecognition,
       updatePreferredLanguage,
       userProfile?.country,
@@ -1461,10 +1495,10 @@ export function CallsView() {
       const cid = failedCallId || sessionCallIdRef.current || activeCallIdRef.current;
       sessionCallIdRef.current = null;
       if (cid && !cid.startsWith('temp_test_call_')) {
-        void updateCallStatusRef.current(cid, 'ended', durationSec, undefined, undefined, participants).catch(() => {});
+        void updateCallStatusRef.current(cid, 'ended', durationSecRef.current, undefined, undefined, participants).catch(() => {});
       }
     },
-    [clearTempTestCallTimers, durationSec, setActiveCallId, stopMediaTracks]
+    [clearTempTestCallTimers, setActiveCallId, stopMediaTracks]
   );
 
   useEffect(() => {
@@ -1595,7 +1629,7 @@ export function CallsView() {
       }
       return {
         label,
-        number: resolvedNumber || 'PK Chat Member',
+        number: resolvedNumber || '',
         initials,
         onlineStatus: 'online',
         lastSeenText:
@@ -1843,6 +1877,10 @@ export function CallsView() {
       } catch {
         if (!isCancelledAttempt()) {
           // Even if WebRTC answer fails on restricted browser, keep active call status clean
+          setCallPhase('connected');
+          setCallStatusLabel('Connected');
+          setCallState('active');
+          setActiveDialedTarget((prev) => (prev ? { ...prev, lastSeenText: 'Connected' } : prev));
           void updateCallStatusRef.current(
             callId,
             'active',
@@ -1946,7 +1984,7 @@ export function CallsView() {
 
       setActiveDialedTarget({
         label,
-        number: callerPhone || 'PK Chat Member',
+        number: callerPhone || '',
         initials,
         onlineStatus: 'online',
         lastSeenText: 'Connecting...',
@@ -1991,8 +2029,10 @@ export function CallsView() {
         }
       }
 
-      // Transition to active UI once media is ready (or keep connecting until WebRTC connects if offer present)
-      if (!isUnmountedRef.current && callAttemptIdRef.current === attemptId) {
+      // Keep 'Connecting...' until WebRTC ICE/DTLS connects when RTCPeerConnection is used;
+      // otherwise (simulated/legacy without RTCPeerConnection), mark Connected immediately.
+      const willUseWebRtc = !handoff.isSimulated && typeof RTCPeerConnection !== 'undefined';
+      if (!isUnmountedRef.current && callAttemptIdRef.current === attemptId && !willUseWebRtc) {
         setCallPhase('connected');
         setCallStatusLabel('Connected');
         setCallState('active');
@@ -2000,7 +2040,7 @@ export function CallsView() {
       }
 
       // Complete real two-way WebRTC answer handshake + trickle ICE when offerSdp is present
-      if (!handoff.isSimulated && typeof RTCPeerConnection !== 'undefined') {
+      if (willUseWebRtc) {
         const recordFromStore = callRecordsRef.current.find((c) => c.callId === handoff.callId);
         const remoteOfferSdp = handoff.offerSdp || recordFromStore?.offerSdp;
         const calleeParticipants = resolveOrderedCallParticipants({
@@ -2161,7 +2201,7 @@ export function CallsView() {
             await updateCallStatusRef.current(
               activeCall.callId,
               'active',
-              durationSec,
+              durationSecRef.current,
               finalAnswerSdp,
               undefined,
               activeCall.participantIds
@@ -2176,10 +2216,22 @@ export function CallsView() {
     if (activeCall.status === 'active' && callPhase === 'ringing') {
       stopOutgoingRingbackLoop();
       setIsLocalPreview(false);
-      setCallPhase('connected');
-      setCallStatusLabel('Connected');
-      setDurationSec(0);
-      setCallState('active');
+      const rtc = pcRef.current;
+      const iceConnected =
+        !rtc ||
+        rtc.connectionState === 'connected' ||
+        rtc.iceConnectionState === 'connected' ||
+        rtc.iceConnectionState === 'completed';
+      if (iceConnected) {
+        setCallPhase('connected');
+        setCallStatusLabel('Connected');
+        setDurationSec(0);
+        setCallState('active');
+      } else {
+        setCallPhase('connecting');
+        setCallStatusLabel('Connecting...');
+        setCallState('connecting');
+      }
     } else if (
       (activeCall.status === 'declined' || activeCall.status === 'ended' || activeCall.status === 'missed') &&
       callPhase !== 'idle' &&
@@ -2211,7 +2263,6 @@ export function CallsView() {
     activeCall?.status,
     callPhase,
     completeCalleeWebRtcAnswer,
-    durationSec,
     flushPendingRemoteIce,
     isLocalPreview,
     setActiveScreen,
@@ -2723,7 +2774,7 @@ export function CallsView() {
       }
       sessionCallIdRef.current = createdCall.callId;
       // Transition cleanly from Connecting... -> Calling.../Ringing...
-      const alreadyRinging = ringingAckCallIds.includes(createdCall.callId);
+      const alreadyRinging = ringingAckCallIdsRef.current.includes(createdCall.callId);
       setCallPhase('ringing');
       setCallState('ringing');
       setCallStatusLabel(alreadyRinging ? 'Ringing...' : 'Calling...');
@@ -2901,7 +2952,7 @@ export function CallsView() {
             await updateCallStatusRef.current(
               activeCallIdToUpgrade,
               'active',
-              durationSec,
+              durationSecRef.current,
               undefined,
               { callType: 'video', offerSdp: newOfferSdp },
               activeCall?.participantIds
@@ -2914,7 +2965,7 @@ export function CallsView() {
     } catch {
       setMediaError('Camera access is required to switch to video.');
     }
-  }, [activeCall?.callId, activeCall?.participantIds, cameraFacing, durationSec, setActiveScreen]);
+  }, [activeCall?.callId, activeCall?.participantIds, cameraFacing, setActiveScreen]);
 
   const handleEndCall = async () => {
     callAttemptIdRef.current += 1;
@@ -4931,7 +4982,7 @@ export function CallsView() {
                                 directoryProfiles.find((p) => p.uid === found.userId) || {
                                   uid: found.userId,
                                   fullName: found.fullName,
-                                  about: 'PK Chat Member',
+                                  about: 'Hey there! I am using PK Chat.',
                                   avatarUrl: '',
                                   country: found.country,
                                   countryCode: 'LK',
@@ -5073,7 +5124,7 @@ export function CallsView() {
                           const profile = prof || {
                             uid: contact.contactUid,
                             fullName: contact.displayName,
-                            about: 'PK Chat Member',
+                            about: 'Hey there! I am using PK Chat.',
                             avatarUrl: '',
                             country: contact.country,
                             countryCode: 'LK',
@@ -5220,8 +5271,16 @@ export function CallsView() {
                       <p className="text-[11px] text-slate-300 max-w-xs">
                         Voice audio &amp; real-time translation remain active. Video displays only after dual mutual consent.
                       </p>
-                      {typeof window !== 'undefined' &&
-                      window.localStorage.getItem('pk_minor_safety_mode') === 'true' ? (
+                      {(() => {
+                        try {
+                          return (
+                            typeof window !== 'undefined' &&
+                            window.localStorage.getItem('pk_minor_safety_mode') === 'true'
+                          );
+                        } catch {
+                          return false;
+                        }
+                      })() ? (
                         <span className="px-3 py-1 rounded-lg bg-rose-900/60 border border-rose-500/40 text-[11px] font-bold text-rose-200">
                           Restricted in Minor Safety Mode (&lt;18)
                         </span>

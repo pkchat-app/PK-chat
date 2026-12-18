@@ -290,6 +290,18 @@ export function ChatAttachmentSheetModal({
   const [eventLocation, setEventLocation] = useState('');
   const [eventDesc, setEventDesc] = useState('');
 
+  useEffect(() => {
+    setCatalogItems(readLocalJson(`${storagePrefix}chat_catalog`, DEFAULT_CATALOG_ITEMS));
+    setQuickReplies(readLocalJson(`${storagePrefix}quick_replies`, DEFAULT_QUICK_REPLIES));
+  }, [storagePrefix]);
+
+  useEffect(() => {
+    setFormError(null);
+    setSending(false);
+    setShowCustomContactForm(false);
+    setShowAddCatalog(false);
+  }, [mode, storagePrefix]);
+
   if (!mode) return null;
 
   const dispatchText = async (text: string) => {

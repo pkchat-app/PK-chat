@@ -29,14 +29,42 @@ function extractProjectRef(url: string): string {
   }
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+async function withTimeout<T>(promise: PromiseLike<T>, timeoutMs = 8000, label = 'Probe'): Promise<T> {
+  let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+  try {
+    return await Promise.race<T>([
+      Promise.resolve(promise),
+      new Promise<T>((_, reject) => {
+        timer = globalThis.setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) globalThis.clearTimeout(timer);
+  }
+}
+
 async function checkSupabaseAuth(): Promise<SelfTestCheckResult> {
   const started = performance.now();
   try {
     const client = getSupabaseClient();
     const { url, anonKey } = getSupabaseConfig();
     const [sessionRes, healthRes] = await Promise.all([
-      client.auth.getSession(),
-      fetch(`${url}/auth/v1/settings`, {
+      withTimeout(client.auth.getSession(), 8000, 'Supabase Auth session'),
+      fetchWithTimeout(`${url}/auth/v1/settings`, {
         headers: { apikey: anonKey },
       }),
     ]);
@@ -82,14 +110,18 @@ async function checkSupabaseDatabase(): Promise<SelfTestCheckResult> {
   const started = performance.now();
   try {
     const client = getSupabaseClient();
-    const { data: sessionData } = await client.auth.getSession();
+    const { data: sessionData } = await withTimeout(client.auth.getSession(), 8000, 'Supabase DB session');
     const isSignedIn = Boolean(sessionData.session?.user);
 
-    const [profilesRes, messagesRes, callsRes] = await Promise.all([
-      client.from('profiles').select('id').limit(1),
-      client.from('messages').select('message_id').limit(1),
-      client.from('calls').select('call_id').limit(1),
-    ]);
+    const [profilesRes, messagesRes, callsRes] = await withTimeout(
+      Promise.all([
+        client.from('profiles').select('id').limit(1),
+        client.from('messages').select('message_id').limit(1),
+        client.from('calls').select('call_id').limit(1),
+      ]),
+      8000,
+      'Supabase DB query'
+    );
     const latencyMs = Math.round(performance.now() - started);
 
     const errors = [profilesRes.error, messagesRes.error, callsRes.error].filter(Boolean);
@@ -200,10 +232,14 @@ async function checkSupabaseStorage(): Promise<SelfTestCheckResult> {
   const started = performance.now();
   try {
     const client = getSupabaseClient();
-    const [mediaRes, voiceRes] = await Promise.all([
-      client.storage.from(CHAT_MEDIA_BUCKET).list('', { limit: 1 }),
-      client.storage.from(VOICE_MESSAGES_BUCKET).list('', { limit: 1 }),
-    ]);
+    const [mediaRes, voiceRes] = await withTimeout(
+      Promise.all([
+        client.storage.from(CHAT_MEDIA_BUCKET).list('', { limit: 1 }),
+        client.storage.from(VOICE_MESSAGES_BUCKET).list('', { limit: 1 }),
+      ]),
+      8000,
+      'Supabase Storage check'
+    );
     const latencyMs = Math.round(performance.now() - started);
 
     if (!mediaRes.error && !voiceRes.error) {
@@ -248,7 +284,7 @@ async function checkWebRtcAndTurn(): Promise<SelfTestCheckResult> {
     let turnCount = 0;
     let transportsLabel = 'UDP/TCP/TLS';
     try {
-      const res = await fetch('/api/webrtc/ice-servers');
+      const res = await fetchWithTimeout('/api/webrtc/ice-servers');
       if (res.ok) {
         const data = (await res.json()) as {
           iceServers?: RTCIceServer[];
@@ -323,9 +359,9 @@ async function checkCloudRelayAndLegal(): Promise<SelfTestCheckResult> {
   const started = performance.now();
   try {
     const [healthRes, privacyRes, delRes] = await Promise.all([
-      fetch('/api/health'),
-      fetch('/privacy'),
-      fetch('/delete-account'),
+      fetchWithTimeout('/api/health'),
+      fetchWithTimeout('/privacy'),
+      fetchWithTimeout('/delete-account'),
     ]);
     const latencyMs = Math.round(performance.now() - started);
     let resilienceNote = 'Rate-limit & bounded cache guards active';
@@ -374,7 +410,7 @@ async function checkCloudRelayAndLegal(): Promise<SelfTestCheckResult> {
 async function checkAutoUpdateAndServiceWorker(): Promise<SelfTestCheckResult> {
   const started = performance.now();
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `/api/app-version?clientVersion=${encodeURIComponent(PK_CHAT_CLIENT_VERSION)}`,
       { cache: 'no-store' }
     );
@@ -427,8 +463,8 @@ async function checkPeopleFirstFeedAndFutureNetwork(): Promise<SelfTestCheckResu
   try {
     const netProfile = detectAdaptiveNetworkProfile();
     const [feedRes, routeRes] = await Promise.all([
-      fetch('/api/community/feed', { cache: 'no-store' }),
-      fetch(`/api/network/routing?generation=${encodeURIComponent(netProfile.generation === 'unknown' ? '5g' : netProfile.generation)}`),
+      fetchWithTimeout('/api/community/feed', { cache: 'no-store' }),
+      fetchWithTimeout(`/api/network/routing?generation=${encodeURIComponent(netProfile.generation === 'unknown' ? '5g' : netProfile.generation)}`),
     ]);
     const latencyMs = Math.round(performance.now() - started);
     if (!feedRes.ok || !routeRes.ok) {

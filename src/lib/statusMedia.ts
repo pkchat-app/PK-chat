@@ -560,6 +560,24 @@ function getSafeChatMediaExtension(kind: 'img' | 'vid' | 'aud' | 'doc', fileName
   return 'bin';
 }
 
+async function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    throw new Error('Upload canceled by user.');
+  }
+  await new Promise<void>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Upload canceled by user.'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 /**
  * Uploads chat photos, videos, audio, and documents directly to Supabase Storage with
  * per-attempt timeout + retry across configured buckets so cross-server & APK delivery
@@ -596,6 +614,7 @@ async function uploadChatMediaToSupabaseStorage(params: {
       if (signal?.aborted) {
         throw new Error('Upload canceled by user.');
       }
+      let timeoutId: number | undefined;
       try {
         const uploadPromise = client.storage.from(bucket).upload(objectKey, blobOrFile, {
           contentType: mimeType || 'application/octet-stream',
@@ -603,18 +622,25 @@ async function uploadChatMediaToSupabaseStorage(params: {
           upsert: false,
         });
         const timeoutPromise = new Promise<{ error: Error }>((resolve) => {
-          window.setTimeout(() => resolve({ error: new Error('Upload timed out') }), 40_000);
+          timeoutId = window.setTimeout(() => resolve({ error: new Error('Upload timed out') }), 40_000);
         });
-        const result = (await Promise.race([uploadPromise, timeoutPromise])) as {
-          error?: { message?: string } | Error | null;
-        };
+        let result: { error?: { message?: string } | Error | null };
+        try {
+          result = (await Promise.race([uploadPromise, timeoutPromise])) as {
+            error?: { message?: string } | Error | null;
+          };
+        } finally {
+          if (timeoutId !== undefined) {
+            window.clearTimeout(timeoutId);
+          }
+        }
         if (result?.error) {
           const errMsg = String(result.error.message || '');
           // If bucket doesn't exist or policy rejects this bucket, immediately try next bucket
           if (/not found|bucket|policy|permission|unauthorized|403|404/i.test(errMsg)) {
             break;
           }
-          await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+          await waitWithAbort(350 * (attempt + 1), signal);
           continue;
         }
         const { data: signedData, error: signErr } = await client.storage
@@ -626,8 +652,11 @@ async function uploadChatMediaToSupabaseStorage(params: {
             storagePath: `${bucket}/${objectKey}`,
           };
         }
-      } catch {
-        await new Promise((r) => window.setTimeout(r, 350 * (attempt + 1)));
+      } catch (err) {
+        if (signal?.aborted) {
+          throw err instanceof Error ? err : new Error('Upload canceled by user.');
+        }
+        await waitWithAbort(350 * (attempt + 1), signal);
       }
     }
   }
@@ -747,7 +776,7 @@ async function uploadChunkedToServerRelay(params: {
                 ? err
                 : new Error('Chunk upload network error.');
         }
-        await new Promise((r) => window.setTimeout(r, 400 * (attempt + 1)));
+        await waitWithAbort(400 * (attempt + 1), signal);
       }
 
       if (!uploadedChunk) {
@@ -788,13 +817,17 @@ async function uploadChunkedToServerRelay(params: {
       storedInStorage: false,
     };
   } catch (err) {
-    fetch(resolveApiUrl(`/api/media/upload/${encodeURIComponent(uploadId)}`), {
-      method: 'DELETE',
-      headers: {
-        ...bearerHeader,
-        'x-upload-token': uploadToken,
+    fetchWithTimeout(
+      resolveApiUrl(`/api/media/upload/${encodeURIComponent(uploadId)}`),
+      {
+        method: 'DELETE',
+        headers: {
+          ...bearerHeader,
+          'x-upload-token': uploadToken,
+        },
       },
-    }).catch(() => {});
+      5000
+    ).catch(() => {});
     throw err;
   }
 }
@@ -1012,11 +1045,13 @@ export async function uploadStatusMedia(params: {
     }
     if (/timed out|timeout|network|failed to fetch|offline/i.test(rawMsg)) {
       throw new Error(
-        'Video upload failed or timed out on a slow connection. Check your internet signal or try a shorter/smaller MP4 video.'
+        'Video upload failed or timed out on a slow connection. Check your internet signal or try a shorter/smaller MP4 video.',
+        { cause: err }
       );
     }
     throw new Error(
-      rawMsg || 'Unable to upload Status video right now. Please try an MP4 or WebM video under 100 MB.'
+      rawMsg || 'Unable to upload Status video right now. Please try an MP4 or WebM video under 100 MB.',
+      { cause: err }
     );
   }
 }

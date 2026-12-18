@@ -145,8 +145,12 @@ export async function refreshWeatherSnapshotIfNeeded(params: {
       const controller = new AbortController();
       const timer = window.setTimeout(() => controller.abort(), 3200);
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat.toFixed(2)}&longitude=${lng.toFixed(2)}&current_weather=true`;
-      const res = await fetch(url, { signal: controller.signal });
-      window.clearTimeout(timer);
+      let res: Response;
+      try {
+        res = await fetch(url, { signal: controller.signal });
+      } finally {
+        window.clearTimeout(timer);
+      }
       if (res.status === 429) {
         const retryAfterSec = Number(res.headers.get('Retry-After') || '0');
         const nextStrikes = Math.min(4, backoff.strikes + 1);
@@ -184,9 +188,13 @@ export async function refreshWeatherSnapshotIfNeeded(params: {
       };
       memoryBackoffUntilMs = 0;
       writeWeatherBackoff({ untilMs: 0, strikes: 0 });
-      if (typeof window !== 'undefined' && window.localStorage) {
-        window.localStorage.setItem(WEATHER_CACHE_KEY, JSON.stringify(next));
-        window.dispatchEvent(new CustomEvent<WeatherSnapshot>(WEATHER_UPDATED_EVENT, { detail: next }));
+      try {
+        if (typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.setItem(WEATHER_CACHE_KEY, JSON.stringify(next));
+          window.dispatchEvent(new CustomEvent<WeatherSnapshot>(WEATHER_UPDATED_EVENT, { detail: next }));
+        }
+      } catch {
+        // ignore storage quota errors
       }
       return next;
     } catch {

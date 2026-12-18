@@ -194,9 +194,107 @@ export async function translateSentenceWithRetry(params: {
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
       if (params.streamTokens && !params.lowBandwidth) {
-        const res = await fetch(resolveApiUrl('/api/translate/stream'), {
+        const streamController = new AbortController();
+        const streamTimer = globalThis.setTimeout(() => streamController.abort(), 14_000);
+        try {
+          const res = await fetch(resolveApiUrl('/api/translate/stream'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: streamController.signal,
+            body: JSON.stringify({
+              text: params.text,
+              targetLanguage: params.targetLanguage,
+              targetLanguageName: params.targetLanguageName,
+              sourceLanguage: effectiveSourceLanguage,
+              accentHint: params.accentHint,
+              speakingSpeed: params.speakingSpeed,
+              contextHistory: params.contextHistory?.slice(-4),
+            }),
+          });
+          if (!res.ok) {
+            const errJson = await res.json().catch(() => ({}));
+            throw new Error(errJson.error || `Stream translation error HTTP ${res.status}`);
+          }
+          const reader = res.body?.getReader();
+          if (!reader) {
+            throw new Error('Readable stream unavailable');
+          }
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let finalPayload: Record<string, unknown> | null = null;
+
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const events = buffer.split('\n\n');
+            buffer = events.pop() || '';
+            for (const ev of events) {
+              const line = ev.trim();
+              if (!line.startsWith('data:')) continue;
+              const jsonStr = line.slice(5).trim();
+              if (!jsonStr || jsonStr === '[DONE]') continue;
+              try {
+                const parsed = JSON.parse(jsonStr) as {
+                  type?: string;
+                  partialText?: string;
+                  result?: Record<string, unknown>;
+                  error?: string;
+                };
+                if (parsed.type === 'delta' && parsed.partialText) {
+                  params.onStreamPartial?.(parsed.partialText);
+                } else if (parsed.type === 'final' && parsed.result) {
+                  finalPayload = parsed.result;
+                } else if (parsed.type === 'error') {
+                  throw new Error(parsed.error || 'Streaming translation failed');
+                }
+              } catch (e) {
+                if (e instanceof Error && e.message !== 'Unexpected end of JSON input') {
+                  throw e;
+                }
+              }
+            }
+          }
+
+          if (!finalPayload) {
+            throw new Error('Incomplete translation stream response.');
+          }
+
+          const latencyMs = Math.round(performance.now() - startedAt);
+          return {
+            detectedLanguageCode: String(finalPayload.detectedLanguageCode || 'unknown'),
+            detectedLanguageName: String(finalPayload.detectedLanguageName || 'Detected'),
+            translatedText: String(finalPayload.translatedText || params.text),
+            supported: Boolean(finalPayload.supported ?? true),
+            unsupportedReason: finalPayload.unsupportedReason
+              ? String(finalPayload.unsupportedReason)
+              : undefined,
+            confidenceScore: Number(finalPayload.confidenceScore ?? 0.9),
+            confidenceLevel: (finalPayload.confidenceLevel as TranslationConfidenceLevel) || 'high',
+            clarificationNeeded: Boolean(finalPayload.clarificationNeeded ?? false),
+            clarificationPrompt: finalPayload.clarificationPrompt
+              ? String(finalPayload.clarificationPrompt)
+              : undefined,
+            preservedEntities: Array.isArray(finalPayload.preservedEntities)
+              ? finalPayload.preservedEntities.map(String)
+              : [],
+            engine: String(finalPayload.engine || 'pkc-cloud-translate-stream'),
+            latencyMs,
+            retryCount: attempt,
+          };
+        } finally {
+          globalThis.clearTimeout(streamTimer);
+        }
+      }
+
+      const jsonController = new AbortController();
+      const jsonTimer = globalThis.setTimeout(() => jsonController.abort(), 14_000);
+      let res: Response;
+      try {
+        res = await fetch(resolveApiUrl('/api/translate'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: jsonController.signal,
           body: JSON.stringify({
             text: params.text,
             targetLanguage: params.targetLanguage,
@@ -204,105 +302,32 @@ export async function translateSentenceWithRetry(params: {
             sourceLanguage: effectiveSourceLanguage,
             accentHint: params.accentHint,
             speakingSpeed: params.speakingSpeed,
+            lowBandwidth: params.lowBandwidth,
             contextHistory: params.contextHistory?.slice(-4),
           }),
         });
-        if (!res.ok) {
-          const errJson = await res.json().catch(() => ({}));
-          throw new Error(errJson.error || `Stream translation error HTTP ${res.status}`);
-        }
-        const reader = res.body?.getReader();
-        if (!reader) {
-          throw new Error('Readable stream unavailable');
-        }
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let finalPayload: Record<string, unknown> | null = null;
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          const events = buffer.split('\n\n');
-          buffer = events.pop() || '';
-          for (const ev of events) {
-            const line = ev.trim();
-            if (!line.startsWith('data:')) continue;
-            const jsonStr = line.slice(5).trim();
-            if (!jsonStr || jsonStr === '[DONE]') continue;
-            try {
-              const parsed = JSON.parse(jsonStr) as {
-                type?: string;
-                partialText?: string;
-                result?: Record<string, unknown>;
-                error?: string;
-              };
-              if (parsed.type === 'delta' && parsed.partialText) {
-                params.onStreamPartial?.(parsed.partialText);
-              } else if (parsed.type === 'final' && parsed.result) {
-                finalPayload = parsed.result;
-              } else if (parsed.type === 'error') {
-                throw new Error(parsed.error || 'Streaming translation failed');
-              }
-            } catch (e) {
-              if (e instanceof Error && e.message !== 'Unexpected end of JSON input') {
-                throw e;
-              }
-            }
-          }
-        }
-
-        if (!finalPayload) {
-          throw new Error('Incomplete translation stream response.');
-        }
-
-        const latencyMs = Math.round(performance.now() - startedAt);
-        return {
-          detectedLanguageCode: String(finalPayload.detectedLanguageCode || 'unknown'),
-          detectedLanguageName: String(finalPayload.detectedLanguageName || 'Detected'),
-          translatedText: String(finalPayload.translatedText || params.text),
-          supported: Boolean(finalPayload.supported ?? true),
-          unsupportedReason: finalPayload.unsupportedReason
-            ? String(finalPayload.unsupportedReason)
-            : undefined,
-          confidenceScore: Number(finalPayload.confidenceScore ?? 0.9),
-          confidenceLevel: (finalPayload.confidenceLevel as TranslationConfidenceLevel) || 'high',
-          clarificationNeeded: Boolean(finalPayload.clarificationNeeded ?? false),
-          clarificationPrompt: finalPayload.clarificationPrompt
-            ? String(finalPayload.clarificationPrompt)
-            : undefined,
-          preservedEntities: Array.isArray(finalPayload.preservedEntities)
-            ? finalPayload.preservedEntities.map(String)
-            : [],
-          engine: String(finalPayload.engine || 'pkc-cloud-translate-stream'),
-          latencyMs,
-          retryCount: attempt,
-        };
+      } finally {
+        globalThis.clearTimeout(jsonTimer);
       }
 
-      const res = await fetch(resolveApiUrl('/api/translate'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: params.text,
-          targetLanguage: params.targetLanguage,
-          targetLanguageName: params.targetLanguageName,
-          sourceLanguage: effectiveSourceLanguage,
-          accentHint: params.accentHint,
-          speakingSpeed: params.speakingSpeed,
-          lowBandwidth: params.lowBandwidth,
-          contextHistory: params.contextHistory?.slice(-4),
-        }),
-      });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: Partial<EnhancedTranslationOutput> & { error?: string } = {};
+      if (rawText) {
+        try {
+          data = JSON.parse(rawText) as Partial<EnhancedTranslationOutput> & { error?: string };
+        } catch {
+          data = {};
+        }
+      }
+      const dataError = typeof data.error === 'string' ? data.error : '';
       if (!res.ok) {
         // Do not retry 4xx lockdown/validation errors except 429
         if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-          const nonRetry = new Error(data.error || `HTTP ${res.status}`);
+          const nonRetry = new Error(dataError || `HTTP ${res.status}`);
           (nonRetry as Error & { nonRetryable?: boolean }).nonRetryable = true;
           throw nonRetry;
         }
-        throw new Error(data.error || `Translation service HTTP ${res.status}`);
+        throw new Error(dataError || `Translation service HTTP ${res.status}`);
       }
 
       const latencyMs = Math.round(performance.now() - startedAt);
@@ -400,28 +425,47 @@ export class TranslationAudioSyncQueue {
 
   private playOne(task: AudioQueueTask): Promise<void> {
     return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(guardTimer);
+        resolve();
+      };
+      const guardTimer = globalThis.setTimeout(() => {
+        if (this.activeAudio) {
+          try {
+            this.activeAudio.pause();
+          } catch {
+            // ignore
+          }
+          this.activeAudio = null;
+        }
+        done();
+      }, 15_000);
+
       if (task.audioBase64) {
         try {
           const audio = new Audio(`data:audio/wav;base64,${task.audioBase64}`);
           this.activeAudio = audio;
           audio.onended = () => {
             this.activeAudio = null;
-            resolve();
+            done();
           };
           audio.onerror = () => {
             this.activeAudio = null;
-            this.playBrowserFallback(task.text, task.speechLocale).then(resolve);
+            this.playBrowserFallback(task.text, task.speechLocale).then(done);
           };
           audio.play().catch(() => {
             this.activeAudio = null;
-            this.playBrowserFallback(task.text, task.speechLocale).then(resolve);
+            this.playBrowserFallback(task.text, task.speechLocale).then(done);
           });
           return;
         } catch {
           // Fall through to speech synthesis
         }
       }
-      this.playBrowserFallback(task.text, task.speechLocale).then(resolve);
+      this.playBrowserFallback(task.text, task.speechLocale).then(done);
     });
   }
 
@@ -431,14 +475,22 @@ export class TranslationAudioSyncQueue {
         resolve();
         return;
       }
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        globalThis.clearTimeout(fallbackGuard);
+        resolve();
+      };
+      const fallbackGuard = globalThis.setTimeout(done, 12_000);
       try {
         const utterance = new SpeechSynthesisUtterance(text);
         if (locale) utterance.lang = locale;
-        utterance.onend = () => resolve();
-        utterance.onerror = () => resolve();
+        utterance.onend = done;
+        utterance.onerror = done;
         window.speechSynthesis.speak(utterance);
       } catch {
-        resolve();
+        done();
       }
     });
   }

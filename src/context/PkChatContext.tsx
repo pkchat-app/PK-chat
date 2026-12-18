@@ -263,7 +263,6 @@ import {
   clearPkLocalLegacyCaches,
   getDisplayNameForUi,
   getEmergencyContactsStorageKey,
-  getNeutralProfileFallback,
   loadLocalCallRecords,
   loadLocalContacts,
   loadLocalDirectChats,
@@ -625,6 +624,9 @@ interface PkChatContextValue {
     overrideCountry?: { country?: string; countryCode?: string; global?: boolean } | null
   ) => Promise<void>;
   addEmergencyContact: (contact: Omit<EmergencyContact, 'id' | 'userId' | 'createdAt'>) => Promise<void>;
+  replaceEmergencyContacts: (
+    nextContacts: Array<Omit<EmergencyContact, 'id' | 'userId' | 'createdAt'>>
+  ) => Promise<EmergencyContact[]>;
   removeEmergencyContact: (id: string) => Promise<void>;
   clearAllEmergencyContacts: () => Promise<number>;
   triggerSosAlert: (params: {
@@ -829,12 +831,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     }
   });
   const [selectedCountry, setSelectedCountry] = useState<CountryOption>(() => {
-    let pendingSavedPhone = '';
-    try {
-      pendingSavedPhone = sessionStorage.getItem('pk_pending_phone') || '';
-    } catch {
-      pendingSavedPhone = '';
-    }
+    const pendingSavedPhone = (() => {
+      try {
+        return sessionStorage.getItem('pk_pending_phone') || '';
+      } catch {
+        return '';
+      }
+    })();
     const savedPhone = String(initialLocalProfile?.phoneNumber || pendingSavedPhone || '').replace(/[\s\-()]/g, '');
     if (savedPhone.startsWith('+')) {
       const byDial = [...COUNTRIES]
@@ -2426,6 +2429,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     realtimeReconnectEpoch,
     supabaseUser?.id,
     userAccount?.uid,
+    userProfile?.fullName,
     userProfile?.uid,
   ]);
 
@@ -3614,6 +3618,19 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const cleanAvatar = (params.avatarUrl || '').slice(0, 200000);
       const isVipPreview = isVipFounderFreeNumber(cleanPhone);
 
+      saveLocalProfileSnapshot({
+        uid,
+        fullName: cleanName,
+        hasCustomName: resolvedPreviewDisplay.hasCustomName,
+        ...(cleanPhone ? { phoneNumber: cleanPhone } : {}),
+        ...(cleanAvatar ? { avatarUrl: cleanAvatar } : {}),
+        country: countryCfg.name,
+        countryCode: countryCfg.code,
+        dialCode: countryCfg.dialCode,
+        preferredLanguage: cleanLangCode,
+        preferredLanguageName: cleanLangName,
+      });
+
       if (params.userMode) {
         setActiveUserMode(params.userMode, uid);
       }
@@ -3934,6 +3951,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setPendingLang,
       supabaseUser,
       updateAppLanguage,
+      userAccount?.phoneNumber,
       userProfile?.uid,
     ]
   );
@@ -4234,11 +4252,54 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     setOutgoingContactRequests([]);
     setRingingAckCallIds([]);
     try {
-      window.localStorage.removeItem('pkchat_session_locked_v1');
-      window.localStorage.removeItem('pkchat_local_profile_v1');
+      const keysToClear = [
+        'pkchat_session_locked_v1',
+        'pkchat_local_profile_v1',
+        'pkchat_local_phone_v1',
+        'pkchat_user_phone',
+        'pk_user_dob',
+        'pk_user_dob_confirmed',
+        'pk_minor_safety_mode',
+        'pk_autoreply_enabled',
+        'pk_autoreply_msg',
+        'pk_biometric_cred_id',
+        'pk_auto_greet_v1',
+        'pk_opened_greeting_ids',
+        'pk_deleted_for_me_ids',
+        'pk_favorite_status_uids',
+        'pkchat_official_wish_likes_v1',
+        'pkchat_official_owner_replies_v1',
+        'pkchat_composer_emoji_lang_v1',
+        'pk_chat_e2ee_priv_jwk',
+        'pk_chat_e2ee_pub_jwk',
+        'pk_chat_e2ee_device_secret_v3',
+        'pk_location_consent_v1',
+        'pk_home_location_v1',
+        'pk_status_privacy_mode',
+        'pk_status_excluded_uids',
+        'pk_status_allowed_uids',
+        'pkchat_recent_emails_v1',
+        'pk_offline_outbox_v1',
+        'pk_emergency_contacts_v1',
+        'pk_dialpad_saved_contacts',
+      ];
+      for (const k of keysToClear) {
+        window.localStorage.removeItem(k);
+      }
+      const userUid = supabaseUser?.id || userProfile?.uid || '';
+      if (userUid) {
+        const emgKey = getEmergencyContactsStorageKey(userUid);
+        if (emgKey) window.localStorage.removeItem(emgKey);
+        window.localStorage.removeItem(`pk_dialpad_saved_contacts:${userUid}`);
+        window.localStorage.removeItem(`pk_app_lock_v1_${userUid}`);
+        window.localStorage.removeItem(`pk_user_settings_v1_${userUid}`);
+        window.localStorage.removeItem(`pk_lang_settings_${userUid}`);
+        window.localStorage.removeItem(`pk_reserved_username_${userUid}`);
+      }
       window.localStorage.setItem('pkchat_logged_out_v1', '1');
       window.sessionStorage.removeItem('pk_onboarding_3step_active');
       window.sessionStorage.removeItem('pk_old_user_iris_active');
+      window.sessionStorage.removeItem('pkchat_played_ambient_v1');
     } catch {
       // Non-fatal
     }
@@ -4262,14 +4323,30 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
       // 1. Server-verified permanent account & data deletion (verifies Supabase JWT on server)
       if (accessToken && !isStaticHostedWithoutApi()) {
-        const res = await fetch(resolveApiUrl('/api/account/delete'), {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${accessToken}`,
-          },
-          body: JSON.stringify({ confirmDelete: true }),
-        });
+        const deleteController = new AbortController();
+        const deleteTimer = window.setTimeout(() => deleteController.abort(), 15000);
+        let res: Response;
+        try {
+          res = await fetch(resolveApiUrl('/api/account/delete'), {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${accessToken}`,
+            },
+            body: JSON.stringify({ confirmDelete: true }),
+            signal: deleteController.signal,
+          });
+        } catch (err) {
+          if (err instanceof Error && err.name === 'AbortError') {
+            return {
+              ok: false,
+              error: 'Account deletion request timed out. Please check your connection and try again.',
+            };
+          }
+          throw err;
+        } finally {
+          window.clearTimeout(deleteTimer);
+        }
         const resBody = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string };
         if (!res.ok || resBody.ok === false) {
           return {
@@ -5723,7 +5800,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           queueForOfflineRetry();
         });
     },
-    [directoryProfiles, globalSecurityState.status, intentionalDataOff, userProfile]
+    [directoryProfiles, globalSecurityState.status, intentionalDataOff, userAccount?.phoneNumber, userProfile]
   );
 
   const editMessage = useCallback(
@@ -5935,7 +6012,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         activity,
       });
     },
-    [directChats, groupChats, supabaseUser?.id, userAccount?.uid, userProfile?.fullName, userProfile?.uid]
+    [
+      directChats,
+      groupChats,
+      supabaseUser?.id,
+      userAccount?.phoneNumber,
+      userAccount?.uid,
+      userProfile?.fullName,
+      userProfile?.uid,
+    ]
   );
 
   const setTypingStatus = useCallback(
@@ -6232,6 +6317,58 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     return deletedCount;
   }, [activeOwnerUid, emergencyContacts.length]);
 
+  const replaceEmergencyContacts = useCallback(
+    async (
+      nextContacts: Array<Omit<EmergencyContact, 'id' | 'userId' | 'createdAt'>>
+    ): Promise<EmergencyContact[]> => {
+      if (nextContacts.length > 3) {
+        throw new Error('Maximum 3 personal SOS contacts allowed.');
+      }
+      const uid = supabaseUser?.id || userProfile?.uid || 'pkchat_local_user';
+      const nowIso = new Date().toISOString();
+      const seenPhones = new Set<string>();
+      const built: EmergencyContact[] = [];
+      for (let i = 0; i < nextContacts.length; i += 1) {
+        const item = nextContacts[i];
+        const cleanName = item.name.trim();
+        const cleanPhone = item.phone.trim();
+        const digits = cleanPhone.replace(/\D/g, '');
+        if (!cleanName || digits.length < 8) {
+          throw new Error(`Emergency Contact ${i + 1} needs a valid name and phone number.`);
+        }
+        if (isVipFounderFreeNumber(cleanPhone) || isPreseededNonUserSosNumber(cleanPhone)) {
+          throw new Error(
+            'PK Chat Personal SOS only notifies your own 3 personal contacts (VIP founder and public emergency hotlines like 119 or 1998 are excluded).'
+          );
+        }
+        const dedupeKey = digits.slice(-10);
+        if (seenPhones.has(dedupeKey)) {
+          throw new Error('Each of the 3 emergency SOS contacts must use a different phone number.');
+        }
+        seenPhones.add(dedupeKey);
+        built.push({
+          ...item,
+          name: cleanName,
+          phone: cleanPhone,
+          id: `emc_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
+          userId: uid,
+          createdAt: nowIso,
+        });
+      }
+      setEmergencyContacts(built);
+      try {
+        const storageKey = getEmergencyContactsStorageKey(uid);
+        if (storageKey) {
+          localStorage.setItem(storageKey, JSON.stringify(built));
+        }
+      } catch {
+        // ignore storage quota errors
+      }
+      return built;
+    },
+    [supabaseUser?.id, userProfile?.uid]
+  );
+
   // Standard 1-year (365-day) free usage followed by $5/year via Google Play Billing applies to all accounts.
 
   const triggerSosAlert = useCallback(
@@ -6334,6 +6471,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       isLocalPreviewSession,
       selectedCountry.code,
       supabaseUser?.id,
+      userAccount?.phoneNumber,
       userAccount?.uid,
       userProfile?.countryCode,
       userProfile?.fullName,
@@ -6549,6 +6687,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       emergencyContacts.length,
       sendMessage,
       supabaseUser?.id,
+      userAccount?.phoneNumber,
       userAccount?.uid,
       userProfile?.fullName,
       userProfile?.uid,
@@ -6817,6 +6956,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       sendMessage,
       startDirectChat,
       supabaseUser?.id,
+      userAccount?.phoneNumber,
       userProfile?.fullName,
       userProfile?.uid,
     ]
@@ -8261,6 +8401,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       statusAllowedDefault,
       statusExcludedDefault,
       statusPrivacyDefault,
+      supabaseUser?.id,
+      userAccount?.phoneNumber,
       userAccount?.uid,
       userProfile,
     ]
@@ -8288,7 +8430,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       setSharedStatuses((prev) => prev.map((s) => (s.statusId === statusId ? updated : s)));
       void updateStatusInSupabase(updated);
     },
-    [ownStatuses, profileMedia?.avatarDataUrl, sharedStatuses, userAccount?.uid, userProfile]
+    [ownStatuses, profileMedia?.avatarDataUrl, sharedStatuses, userAccount?.phoneNumber, userAccount?.uid, userProfile]
   );
 
   const reactToStatus = useCallback(
@@ -8353,7 +8495,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         });
       }
     },
-    [ownStatuses, profileMedia?.avatarDataUrl, sharedStatuses, userAccount?.uid, userProfile]
+    [ownStatuses, profileMedia?.avatarDataUrl, sharedStatuses, userAccount?.phoneNumber, userAccount?.uid, userProfile]
   );
 
   const replyToStatus = useCallback(
@@ -8895,6 +9037,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     activeAlertScope,
     refreshDisasterAlerts,
     addEmergencyContact,
+    replaceEmergencyContacts,
     removeEmergencyContact,
     clearAllEmergencyContacts,
     triggerSosAlert,

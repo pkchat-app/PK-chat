@@ -93,7 +93,8 @@ export function mergeCallRecord(existing: CallRecord | undefined, incoming: Call
     callId: existing.callId || incoming.callId,
     callerId: existing.callerId || incoming.callerId,
     callerName:
-      existing.callerName && existing.callerName !== 'PK User'
+      existing.callerName &&
+      !['PK User', 'PK Chat User', 'PK Chat Member', 'Friend'].includes(existing.callerName)
         ? existing.callerName
         : incoming.callerName || existing.callerName,
     callerPhone: incoming.callerPhone || existing.callerPhone,

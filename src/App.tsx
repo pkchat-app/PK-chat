@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect } from 'react';
+import React, { useEffect, useState } from 'react';
 import { PkChatProvider, usePkChat } from './context/PkChatContext';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { ScreenNavigator } from './components/ScreenNavigator';
@@ -53,9 +53,28 @@ function PkChatRouter() {
     userAccountLoaded,
     appLanguage,
     appLanguageName,
+    networkError,
+    retryConnection,
     startTrialWithLanguage,
   } = usePkChat();
   const hasActiveSession = Boolean(supabaseUser || isLocalPreviewSession);
+  const [hydrationStalled, setHydrationStalled] = useState(false);
+  const waitingForHydration =
+    hasActiveSession &&
+    (!userProfile || !userAccountLoaded) &&
+    activeScreen !== 'disaster_alerts' &&
+    activeScreen !== 'help_support';
+
+  useEffect(() => {
+    if (!waitingForHydration) {
+      setHydrationStalled(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setHydrationStalled(true);
+    }, 8000);
+    return () => window.clearTimeout(timer);
+  }, [waitingForHydration]);
 
   // WhatsApp-style native launch screen while persisted Supabase Auth session resolves
   // Prevents flashing onboarding screens for signed-in returning users on Android TWA/PWA
@@ -101,36 +120,45 @@ function PkChatRouter() {
     return <OnboardingFlow />;
   }
 
-  if (
-    hasActiveSession &&
-    (!userProfile || !userAccountLoaded) &&
-    activeScreen !== 'disaster_alerts' &&
-    activeScreen !== 'help_support'
-  ) {
+  if (waitingForHydration) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-[#cde9ff] via-[#e3f4ff] to-[#b5e0ff] dark:from-[#0b132b] dark:to-[#020617] px-6">
         <div className="max-w-sm w-full rounded-3xl bg-[#dff1ff]/88 dark:bg-slate-900/90 backdrop-blur-2xl border border-[#7dd3fc]/80 dark:border-slate-700 p-6 text-center space-y-4 shadow-xl">
           <div className="w-10 h-10 mx-auto rounded-full border-3 border-[#0284c7] border-t-transparent animate-spin" />
           <div className="space-y-1">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
-              Opening PK CHAT...
+              {hydrationStalled ? 'Taking Longer Than Usual...' : 'Opening PK CHAT...'}
             </h2>
             <p className="text-xs text-slate-600 dark:text-slate-300">
-              Syncing your profile with Supabase &amp; local storage.
+              {networkError ||
+                (hydrationStalled
+                  ? 'Cloud profile sync is slow or offline. You can retry sync or enter PK CHAT using local cache.'
+                  : 'Syncing your profile with Supabase & local storage.')}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() =>
-              void startTrialWithLanguage({
-                languageCode: appLanguage || 'en',
-                languageName: appLanguageName || 'English',
-              })
-            }
-            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold transition-colors"
-          >
-            Enter PK CHAT Now
-          </button>
+          <div className="space-y-2">
+            {(hydrationStalled || networkError) && (
+              <button
+                type="button"
+                onClick={() => void retryConnection()}
+                className="w-full min-h-[40px] px-4 py-2 rounded-xl border border-[#0284c7] text-[#0284c7] hover:bg-sky-50 text-xs font-bold transition-colors"
+              >
+                Retry Cloud Sync
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                void startTrialWithLanguage({
+                  languageCode: appLanguage || 'en',
+                  languageName: appLanguageName || 'English',
+                })
+              }
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-xs font-bold transition-colors"
+            >
+              Enter PK CHAT Now
+            </button>
+          </div>
         </div>
         <IncomingCallOverlay />
       </div>

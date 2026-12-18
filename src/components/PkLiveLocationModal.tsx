@@ -141,13 +141,14 @@ export function PkLiveLocationModal({
       return cachedNext;
     }
 
-    const fallback = coords || { lat: 6.9271, lng: 79.8612 };
-    setCoords(fallback);
-    if (!coords) {
-      setStatusNotice((prev) => prev || 'Enable device GPS permission for exact live coordinates.');
+    if (coords) {
+      setLoadingGps(false);
+      return coords;
     }
+
+    setStatusNotice((prev) => prev || 'Enable device GPS permission and tap Refresh GPS for exact live coordinates.');
     setLoadingGps(false);
-    return fallback;
+    return null;
   }, [coords]);
 
   useEffect(() => {
@@ -257,6 +258,10 @@ export function PkLiveLocationModal({
     setErrorMsg(null);
     try {
       const fix = coords || (await captureHighAccuracyGps());
+      if (!fix) {
+        setErrorMsg('Real GPS coordinates are required before sharing location. Enable Location access and tap Refresh GPS.');
+        return;
+      }
       let expiresAtMs: number | undefined;
       if (mode === 'live_8h') {
         expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
@@ -320,9 +325,15 @@ export function PkLiveLocationModal({
 
   if (!open) return null;
 
-  const activeLat = coords?.lat ?? 6.9271;
-  const activeLng = coords?.lng ?? 79.8612;
-  const googleMapsHref = buildGoogleMapsUrl(activeLat, activeLng);
+  const hasValidCoords = Boolean(
+    coords && Number.isFinite(coords.lat) && Number.isFinite(coords.lng)
+  );
+  const activeLat = coords?.lat;
+  const activeLng = coords?.lng;
+  const googleMapsHref =
+    typeof activeLat === 'number' && typeof activeLng === 'number'
+      ? buildGoogleMapsUrl(activeLat, activeLng)
+      : null;
   const mapMode = initialMode === 'sos' ? 'sos' : liveTrackingActive || initialMode === 'live_8h' ? 'live' : 'pin';
 
   return (
@@ -360,17 +371,29 @@ export function PkLiveLocationModal({
           </button>
         </div>
 
-        {/* Clean Interactive Free OpenStreetMap (Leaflet) */}
-        <PkOsmMap
-          lat={activeLat}
-          lng={activeLng}
-          zoom={16}
-          accuracyMeters={coords?.accuracy}
-          label={initialLabel || (liveTrackingActive ? 'Live GPS Location' : 'Current Location')}
-          mode={mapMode}
-          heightClass="h-60 sm:h-64"
-          interactive
-        />
+        {/* Clean Interactive Free OpenStreetMap (Leaflet) when genuine GPS exists */}
+        {hasValidCoords && typeof activeLat === 'number' && typeof activeLng === 'number' ? (
+          <PkOsmMap
+            lat={activeLat}
+            lng={activeLng}
+            zoom={16}
+            accuracyMeters={coords?.accuracy}
+            label={initialLabel || (liveTrackingActive ? 'Live GPS Location' : 'Current Location')}
+            mode={mapMode}
+            heightClass="h-60 sm:h-64"
+            interactive
+          />
+        ) : (
+          <div className="h-60 sm:h-64 rounded-2xl border border-[#7dd3fc]/80 dark:border-[#2a3942] bg-white/75 dark:bg-[#202c33] flex flex-col items-center justify-center text-center p-5 gap-2">
+            <MapPin className="w-7 h-7 text-[#0284c7] dark:text-[#38bdf8]" />
+            <p className="text-xs font-bold text-slate-800 dark:text-white">
+              {loadingGps ? 'Acquiring real GPS coordinates...' : 'Waiting for GPS location fix'}
+            </p>
+            <p className="text-[11px] text-slate-600 dark:text-slate-300 max-w-xs">
+              Enable Location/GPS access on your device and tap Refresh GPS to preview and share your exact position.
+            </p>
+          </div>
+        )}
 
         {/* Coordinates + Refresh GPS + One-Tap Open in Google Maps */}
         <div className="p-3.5 rounded-2xl bg-white/75 dark:bg-[#202c33] border border-[#7dd3fc]/70 dark:border-[#2a3942] space-y-3">
@@ -378,9 +401,11 @@ export function PkLiveLocationModal({
             <div className="font-mono text-[11.5px] font-semibold text-[#0369a1] dark:text-[#7dd3fc] tabular-nums">
               {loadingGps
                 ? 'Acquiring High-Accuracy GPS...'
-                : `${activeLat.toFixed(5)}, ${activeLng.toFixed(5)}${
-                    coords?.accuracy ? ` (±${coords.accuracy}m)` : ''
-                  }`}
+                : typeof activeLat === 'number' && typeof activeLng === 'number'
+                  ? `${activeLat.toFixed(5)}, ${activeLng.toFixed(5)}${
+                      coords?.accuracy ? ` (±${coords.accuracy}m)` : ''
+                    }`
+                  : 'GPS Unavailable'}
             </div>
             <div className="flex items-center gap-1.5">
               <button
@@ -392,15 +417,17 @@ export function PkLiveLocationModal({
                 <Crosshair className="w-3.5 h-3.5" />
                 <span>Refresh GPS</span>
               </button>
-              <a
-                href={googleMapsHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="min-h-[36px] px-3 py-1 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs"
-              >
-                <span>Open in Google Maps</span>
-                <ExternalLink className="w-3 h-3" />
-              </a>
+              {googleMapsHref && (
+                <a
+                  href={googleMapsHref}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[36px] px-3 py-1 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs"
+                >
+                  <span>Open in Google Maps</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
             </div>
           </div>
 

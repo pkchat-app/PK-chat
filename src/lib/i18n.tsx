@@ -581,9 +581,13 @@ export function AppI18nProvider({
       return;
     }
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 10000);
+
     fetch(resolveApiUrl('/api/languages/ui-pack'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: controller.signal,
       body: JSON.stringify({
         targetLanguage: langObj.code,
         targetLanguageName: langObj.name,
@@ -609,11 +613,14 @@ export function AppI18nProvider({
         // Gracefully keep static dictionary + English fallback
       })
       .finally(() => {
+        window.clearTimeout(timeoutId);
         if (!cancelled) setLoadingPack(false);
       });
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
+      controller.abort();
     };
   }, [langObj.code, langObj.name]);
 

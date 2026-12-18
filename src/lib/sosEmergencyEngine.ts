@@ -129,7 +129,7 @@ export function buildSosEmergencyChatMessage(params: {
   relayNote?: string;
 }): string {
   const iso = params.timestampIso || new Date().toISOString();
-  const safeName = (params.senderName || 'PK Chat User').replace(/\|/g, ' ').trim();
+  const safeName = (params.senderName || 'Friend').replace(/\|/g, ' ').trim();
   const safePhone = sanitizePhoneForTel(params.senderPhone) || (params.senderPhone || '').replace(/\|/g, ' ').trim() || 'Not provided';
   const hasCoords = typeof params.lat === 'number' && typeof params.lng === 'number' && Number.isFinite(params.lat) && Number.isFinite(params.lng);
   const latStr = hasCoords ? params.lat!.toFixed(6) : '';
@@ -167,7 +167,7 @@ export function parseSosEmergencyChatMessage(text?: string | null): ParsedSosEme
   if (parts.length < 7) return null;
 
   const alertId = parts[1] || `sos-${Date.now()}`;
-  const senderName = parts[2] || 'PK Chat User';
+  const senderName = parts[2] || 'Friend';
   const senderPhone = parts[3] || '';
   const latNum = parts[4] ? Number(parts[4]) : NaN;
   const lngNum = parts[5] ? Number(parts[5]) : NaN;

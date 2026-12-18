@@ -37,6 +37,7 @@ import { StoreDownloadModal } from './StoreDownloadModal';
 import { UserAvatar } from './UserAvatar';
 import { useOnlineStatus } from '../hooks/usePWAInstall';
 import { UiTranslationKey, useAppI18n } from '../lib/i18n';
+import { getDisplayNameForUi } from '../lib/pkLocalProfile';
 import {
   BRAND_THEME_EVENT,
   LightBrandTheme,
@@ -920,7 +921,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
               />
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
-                  {userProfile?.fullName || 'PK CHAT Member'}
+                  {getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber)}
                 </p>
                 {userAccount?.phoneNumber && (
                   <p className="text-[11px] font-mono font-medium text-[#0284c7] dark:text-[#38bdf8] truncate">

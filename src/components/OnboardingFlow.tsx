@@ -42,13 +42,11 @@ import {
   type FacePhotoDescriptor,
 } from '../lib/photoFaceMatcher';
 import {
-  isVipFounderFreeNumber,
   setActiveUserMode,
 } from '../lib/subscriptionBilling';
 import { detectExplicitSexualContent } from '../lib/securityShield';
 import { PK_APP_EXPERIENCE } from '../lib/pkExperienceController';
 import {
-  getNeutralProfileFallback,
   isPlaceholderOrHandleDisplayName,
   loadLocalProfileSnapshot,
   resolveWhatsAppStyleDisplayName,
@@ -494,6 +492,12 @@ export function OnboardingFlow() {
 
       setLocalSuccess('Eye verification saved to Supabase! Proceed to Step 3: Phone Number.');
       setNewUserStep(3);
+    } catch (err) {
+      setLocalError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to save eye verification photo right now. Please try again.'
+      );
     } finally {
       setAuthBusy(false);
     }
@@ -586,7 +590,7 @@ export function OnboardingFlow() {
       }
 
       await completeOnboardingProfile({
-        fullName: finalName,
+        fullName: trimmedName,
         avatarUrl: resolvedAvatarUrl,
         country: selectedCountry,
         preferredLanguageCode: langCode,
@@ -1844,9 +1848,7 @@ export function OnboardingFlow() {
             setLocalError(null);
             try {
               await completeOnboardingProfile({
-                fullName:
-                  fullName.trim() ||
-                  getNeutralProfileFallback(pendingPhone || userAccount?.phoneNumber),
+                fullName: fullName.trim(),
                 avatarUrl,
                 country: selectedCountry,
                 preferredLanguageCode: resolvedLang.code,

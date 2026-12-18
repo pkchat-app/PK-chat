@@ -41,6 +41,20 @@ export interface RunDiagnosticsOptions {
   silent?: boolean;
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 8000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
 export async function runPKChatSystemDiagnostics(
   options: RunDiagnosticsOptions = {}
 ): Promise<PKChatDiagnosticsReport> {
@@ -86,7 +100,7 @@ export async function runPKChatSystemDiagnostics(
   try {
     let versionInfo = `v${PK_CHAT_CLIENT_VERSION}`;
     if (options.baseUrl) {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `${options.baseUrl}/api/app/version?clientVersion=${encodeURIComponent(PK_CHAT_CLIENT_VERSION)}`
       );
       if (!res.ok) {
@@ -132,7 +146,7 @@ export async function runPKChatSystemDiagnostics(
 
     let backendPosture = 'local-buffer-verified';
     if (options.baseUrl) {
-      const healthRes = await fetch(`${options.baseUrl}/api/health`);
+      const healthRes = await fetchWithTimeout(`${options.baseUrl}/api/health`);
       if (!healthRes.ok) {
         throw new Error(`/api/health returned HTTP ${healthRes.status}`);
       }
@@ -193,8 +207,8 @@ export async function runPKChatSystemDiagnostics(
 
     if (options.baseUrl) {
       const [nearbyRes, classifyRes] = await Promise.all([
-        fetch(`${options.baseUrl}/api/emergency/nearby?lat=6.92&lng=79.86`),
-        fetch(`${options.baseUrl}/api/emergency/classify`, {
+        fetchWithTimeout(`${options.baseUrl}/api/emergency/nearby?lat=6.92&lng=79.86`),
+        fetchWithTimeout(`${options.baseUrl}/api/emergency/classify`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text: 'test' }),

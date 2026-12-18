@@ -317,7 +317,11 @@ export function SponsoredMarketplaceSection({
     if (userEmail && !contactEmail) setContactEmail(userEmail);
   }, [userEmail, contactEmail]);
 
+  const isMountedRef = useRef(true);
+  const selfieSessionTokenRef = useRef(0);
+
   const stopSelfieCamera = useCallback(() => {
+    selfieSessionTokenRef.current += 1;
     if (selfieStreamRef.current) {
       selfieStreamRef.current.getTracks().forEach((t) => t.stop());
       selfieStreamRef.current = null;
@@ -329,8 +333,18 @@ export function SponsoredMarketplaceSection({
   }, []);
 
   useEffect(() => {
-    return () => stopSelfieCamera();
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      stopSelfieCamera();
+    };
   }, [stopSelfieCamera]);
+
+  useEffect(() => {
+    if (!studioOpen) {
+      stopSelfieCamera();
+    }
+  }, [studioOpen, stopSelfieCamera]);
 
   // Escape key cleanly closes open modals
   useEffect(() => {
@@ -562,10 +576,16 @@ export function SponsoredMarketplaceSection({
       navigator.geolocation.getCurrentPosition(
         async (pos) => {
           const { latitude, longitude } = pos.coords;
+          const geoController = new AbortController();
+          const geoTimer = window.setTimeout(() => geoController.abort(), 6000);
           try {
             const resp = await fetch(
-              `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${latitude}&lon=${longitude}`
+              `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${latitude}&lon=${longitude}`,
+              { signal: geoController.signal }
             );
+            if (!resp.ok) {
+              throw new Error(`Reverse geocode error (${resp.status})`);
+            }
             const geo = (await resp.json()) as {
               address?: { city?: string; town?: string; state?: string; country?: string };
             };
@@ -582,6 +602,7 @@ export function SponsoredMarketplaceSection({
             setBizCity(`GPS ${latitude.toFixed(3)}, ${longitude.toFixed(3)}`);
             setStudioStatus('GPS coordinates captured cleanly.');
           } finally {
+            window.clearTimeout(geoTimer);
             setGpsBusy(false);
           }
         },
@@ -656,20 +677,28 @@ export function SponsoredMarketplaceSection({
       );
       return;
     }
+    stopSelfieCamera();
+    const requestToken = ++selfieSessionTokenRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
         audio: false,
       });
+      if (!isMountedRef.current || selfieSessionTokenRef.current !== requestToken) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       selfieStreamRef.current = stream;
       setSelfieCamActive(true);
       window.setTimeout(() => {
+        if (!isMountedRef.current || selfieSessionTokenRef.current !== requestToken) return;
         if (selfieVideoRef.current) {
           selfieVideoRef.current.srcObject = stream;
           void selfieVideoRef.current.play().catch(() => {});
         }
       }, 40);
     } catch {
+      if (!isMountedRef.current || selfieSessionTokenRef.current !== requestToken) return;
       setStudioError(
         'Camera permission was declined. Please allow camera access or upload a selfie.'
       );
@@ -780,9 +809,58 @@ export function SponsoredMarketplaceSection({
       const objectUrl = URL.createObjectURL(file);
       const probe = document.createElement('video');
       probe.preload = 'metadata';
-      probe.onloadedmetadata = () => {
-        const detectedSec = Math.round(probe.duration || 30);
+      let probeSettled = false;
+
+      const readFallbackVideoFile = (durationSec: number, noteText: string) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (!isMountedRef.current) return;
+          if (typeof reader.result === 'string') {
+            setAdMediaType('video');
+            setAdMediaUrl(reader.result);
+            setAdMediaMime(fallbackVideoMime);
+            setAdVideoDurationSec(durationSec);
+            setAdCompressionNote(noteText);
+          }
+        };
+        reader.onerror = () => {
+          if (!isMountedRef.current) return;
+          setStudioError('Selected video could not be read. Please try an MP4 (H.264) or WebM video.');
+          setAdCompressionNote('');
+        };
+        reader.readAsDataURL(file);
+      };
+
+      const cleanupProbe = () => {
+        window.clearTimeout(probeFallbackTimer);
+        probe.onloadedmetadata = null;
+        probe.onerror = null;
+        try {
+          probe.removeAttribute('src');
+          probe.load();
+        } catch {
+          // ignore cleanup failure
+        }
         URL.revokeObjectURL(objectUrl);
+      };
+
+      const probeFallbackTimer = window.setTimeout(() => {
+        if (probeSettled) return;
+        probeSettled = true;
+        cleanupProbe();
+        if (!isMountedRef.current) return;
+        readFallbackVideoFile(
+          30,
+          `Promo video selected (${Math.round(file.size / 1024)} KB · set duration 1–60s below).`
+        );
+      }, 5000);
+
+      probe.onloadedmetadata = () => {
+        if (probeSettled) return;
+        probeSettled = true;
+        const detectedSec = Math.round(probe.duration || 30);
+        cleanupProbe();
+        if (!isMountedRef.current) return;
         if (detectedSec > 60) {
           setStudioError(
             `Selected video is ${detectedSec}s. Maximum Paid Ad Status duration is 60 seconds (1–30s = 1 unit $5; 31–60s = 2 units $10).`
@@ -792,43 +870,20 @@ export function SponsoredMarketplaceSection({
         }
         const safeSec = Math.max(1, Math.min(60, detectedSec));
         const units = calculateAdStatusUnits('video', safeSec);
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            setAdMediaType('video');
-            setAdMediaUrl(reader.result);
-            setAdMediaMime(fallbackVideoMime);
-            setAdVideoDurationSec(safeSec);
-            setAdCompressionNote(
-              `Video selected (${safeSec}s · ${Math.round(file.size / 1024)} KB · ${units} Ad ${units === 1 ? 'Unit · $5' : 'Units · $10'}).`
-            );
-          }
-        };
-        reader.onerror = () => {
-          setStudioError('Unable to read the selected video file. Please choose an MP4 or WebM file.');
-          setAdCompressionNote('');
-        };
-        reader.readAsDataURL(file);
+        readFallbackVideoFile(
+          safeSec,
+          `Video selected (${safeSec}s · ${Math.round(file.size / 1024)} KB · ${units} Ad ${units === 1 ? 'Unit · $5' : 'Units · $10'}).`
+        );
       };
       probe.onerror = () => {
-        URL.revokeObjectURL(objectUrl);
-        const reader = new FileReader();
-        reader.onload = () => {
-          if (typeof reader.result === 'string') {
-            setAdMediaType('video');
-            setAdMediaUrl(reader.result);
-            setAdMediaMime(fallbackVideoMime);
-            setAdVideoDurationSec(30);
-            setAdCompressionNote(
-              `Promo video selected (${Math.round(file.size / 1024)} KB · set duration 1–60s below).`
-            );
-          }
-        };
-        reader.onerror = () => {
-          setStudioError('Selected video could not be read. Please try an MP4 (H.264) or WebM video.');
-          setAdCompressionNote('');
-        };
-        reader.readAsDataURL(file);
+        if (probeSettled) return;
+        probeSettled = true;
+        cleanupProbe();
+        if (!isMountedRef.current) return;
+        readFallbackVideoFile(
+          30,
+          `Promo video selected (${Math.round(file.size / 1024)} KB · set duration 1–60s below).`
+        );
       };
       probe.src = objectUrl;
       return;

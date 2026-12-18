@@ -46,11 +46,26 @@ export function ProfileImageEditorModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const cameraStreamRef = useRef<MediaStream | null>(null);
   const dragStartRef = useRef<{ x: number; y: number; origX: number; origY: number } | null>(null);
+  const isMountedRef = useRef(true);
+  const isOpenRef = useRef(open);
+  const cameraRequestIdRef = useRef(0);
+  isOpenRef.current = open;
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const stopCamera = () => {
+    cameraRequestIdRef.current += 1;
     if (cameraStreamRef.current) {
       cameraStreamRef.current.getTracks().forEach((t) => t.stop());
       cameraStreamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
     setCameraActive(false);
   };
@@ -111,8 +126,9 @@ export function ProfileImageEditorModal({
       setErrorMsg('Camera capture is not supported in this browser.');
       return;
     }
+    stopCamera();
+    const requestId = ++cameraRequestIdRef.current;
     try {
-      stopCamera();
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: mode === 'avatar' ? 'user' : 'environment',
@@ -121,15 +137,25 @@ export function ProfileImageEditorModal({
         },
         audio: false,
       });
+      if (!isMountedRef.current || !isOpenRef.current || cameraRequestIdRef.current !== requestId) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
       cameraStreamRef.current = stream;
       setCameraActive(true);
       window.setTimeout(() => {
+        if (!isMountedRef.current || !isOpenRef.current || cameraRequestIdRef.current !== requestId) {
+          return;
+        }
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           videoRef.current.play().catch(() => {});
         }
       }, 60);
     } catch (err) {
+      if (!isMountedRef.current || !isOpenRef.current || cameraRequestIdRef.current !== requestId) {
+        return;
+      }
       setErrorMsg(
         err instanceof Error
           ? `Camera permission unavailable (${err.message}). Choose a photo from Gallery instead.`

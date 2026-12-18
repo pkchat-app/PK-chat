@@ -307,13 +307,17 @@ export async function fetchPeopleFirstCommunityFeed(): Promise<CommunityFeedSnap
     const now = new Date();
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), 5000);
-    const resp = await fetch(
-      resolveApiUrl(
-        `/api/community/feed?date=${encodeURIComponent(formatDateKey(now))}&year=${now.getFullYear()}`
-      ),
-      { cache: 'no-store', signal: controller.signal }
-    );
-    window.clearTimeout(timeoutId);
+    let resp: Response;
+    try {
+      resp = await fetch(
+        resolveApiUrl(
+          `/api/community/feed?date=${encodeURIComponent(formatDateKey(now))}&year=${now.getFullYear()}`
+        ),
+        { cache: 'no-store', signal: controller.signal }
+      );
+    } finally {
+      window.clearTimeout(timeoutId);
+    }
 
     if (resp.ok && (resp.headers.get('content-type') || '').includes('application/json')) {
       const data = (await resp.json()) as Partial<CommunityFeedSnapshot>;

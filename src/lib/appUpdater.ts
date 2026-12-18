@@ -458,38 +458,44 @@ class AppUpdateManager {
       let serverPlayStoreUrl = remotePolicy.playStoreUrl || PK_CHAT_PLAY_STORE_URL;
 
       if (typeof fetch !== 'undefined' && !isStaticHostedWithoutApi()) {
-        const resp = await fetch(
-          resolveApiUrl(`/api/app-version?clientVersion=${encodeURIComponent(PK_CHAT_CLIENT_VERSION)}`),
-          { cache: 'no-store' }
-        );
-        const contentType = resp.headers.get('content-type') || '';
-        if (resp.ok && contentType.includes('application/json')) {
-          const data = (await resp.json()) as {
-            latestVersion?: string;
-            minSupportedVersion?: string;
-            updateAvailable?: boolean;
-            forceUpdate?: boolean;
-            majorStoreRelease?: boolean;
-            playStoreUrl?: string;
-            releaseNotes?: string;
-          };
-          if (data.latestVersion) {
-            latestVersion = data.latestVersion;
-            serverSaysUpdate =
-              Boolean(data.updateAvailable) ||
-              compareAppVersions(latestVersion, PK_CHAT_CLIENT_VERSION) > 0;
+        const verController = new AbortController();
+        const verTimer = globalThis.setTimeout(() => verController.abort(), 6000);
+        try {
+          const resp = await fetch(
+            resolveApiUrl(`/api/app-version?clientVersion=${encodeURIComponent(PK_CHAT_CLIENT_VERSION)}`),
+            { cache: 'no-store', signal: verController.signal }
+          );
+          const contentType = resp.headers.get('content-type') || '';
+          if (resp.ok && contentType.includes('application/json')) {
+            const data = (await resp.json()) as {
+              latestVersion?: string;
+              minSupportedVersion?: string;
+              updateAvailable?: boolean;
+              forceUpdate?: boolean;
+              majorStoreRelease?: boolean;
+              playStoreUrl?: string;
+              releaseNotes?: string;
+            };
+            if (data.latestVersion) {
+              latestVersion = data.latestVersion;
+              serverSaysUpdate =
+                Boolean(data.updateAvailable) ||
+                compareAppVersions(latestVersion, PK_CHAT_CLIENT_VERSION) > 0;
+            }
+            if (data.minSupportedVersion) {
+              serverMinSupportedVersion = data.minSupportedVersion;
+            }
+            if (data.playStoreUrl && /^https:\/\//i.test(data.playStoreUrl)) {
+              serverPlayStoreUrl = data.playStoreUrl;
+            }
+            serverForceUpdate = Boolean(data.forceUpdate);
+            serverMajorStoreRelease = Boolean(data.majorStoreRelease);
+            if (data.releaseNotes) {
+              releaseNotes = data.releaseNotes;
+            }
           }
-          if (data.minSupportedVersion) {
-            serverMinSupportedVersion = data.minSupportedVersion;
-          }
-          if (data.playStoreUrl && /^https:\/\//i.test(data.playStoreUrl)) {
-            serverPlayStoreUrl = data.playStoreUrl;
-          }
-          serverForceUpdate = Boolean(data.forceUpdate);
-          serverMajorStoreRelease = Boolean(data.majorStoreRelease);
-          if (data.releaseNotes) {
-            releaseNotes = data.releaseNotes;
-          }
+        } finally {
+          globalThis.clearTimeout(verTimer);
         }
       }
 

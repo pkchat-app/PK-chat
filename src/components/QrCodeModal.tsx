@@ -79,6 +79,10 @@ export function QrCodeModal({
   const streamRef = useRef<MediaStream | null>(null);
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const lastScannedRawRef = useRef<{ value: string; atMs: number } | null>(null);
+  const isMountedRef = useRef(true);
+  const liveNoticeTimerRef = useRef<number | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const tokenRequestSeqRef = useRef(0);
 
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -92,11 +96,51 @@ export function QrCodeModal({
   const myUid = userProfile?.uid || 'pkchat_local_user';
   const myAvatar = profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '';
 
+  const showTransientLiveNotice = useCallback((message: string, durationMs = 3500) => {
+    if (liveNoticeTimerRef.current !== null) {
+      window.clearTimeout(liveNoticeTimerRef.current);
+    }
+    setLiveScanNotice(message);
+    liveNoticeTimerRef.current = window.setTimeout(() => {
+      liveNoticeTimerRef.current = null;
+      if (isMountedRef.current) {
+        setLiveScanNotice(null);
+      }
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      if (liveNoticeTimerRef.current !== null) {
+        window.clearTimeout(liveNoticeTimerRef.current);
+        liveNoticeTimerRef.current = null;
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
+
   useEffect(() => {
     if (open) {
       setActiveTab(initialTab);
       setScanError(null);
       setActionStatusMsg(null);
+    } else {
+      tokenRequestSeqRef.current += 1;
+      if (liveNoticeTimerRef.current !== null) {
+        window.clearTimeout(liveNoticeTimerRef.current);
+        liveNoticeTimerRef.current = null;
+      }
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+      setLiveScanNotice(null);
+      setCopiedNotice(false);
     }
   }, [open, initialTab]);
 
@@ -111,6 +155,7 @@ export function QrCodeModal({
   // Fetch / sync real-time server cryptographic QR token when modal opens
   const loadOrSyncServerToken = useCallback(async () => {
     if (!open || !myUid) return;
+    const reqSeq = ++tokenRequestSeqRef.current;
     setLoadingToken(true);
     setTokenError(null);
     try {
@@ -128,12 +173,16 @@ export function QrCodeModal({
         avatarUrl: myAvatar,
         idToken,
       });
+      if (!isMountedRef.current || !open || reqSeq !== tokenRequestSeqRef.current) return;
       setTokenState(issued);
       void syncQrTokenToFirestore(issued);
     } catch (err) {
+      if (!isMountedRef.current || !open || reqSeq !== tokenRequestSeqRef.current) return;
       setTokenError(err instanceof Error ? err.message : 'Unable to load your QR code from server.');
     } finally {
-      setLoadingToken(false);
+      if (isMountedRef.current && reqSeq === tokenRequestSeqRef.current) {
+        setLoadingToken(false);
+      }
     }
   }, [
     open,
@@ -160,16 +209,16 @@ export function QrCodeModal({
     if (!open || !myUid) return;
     return subscribeQrServerStream(myUid, {
       onScanned: (evt) => {
+        if (!isMountedRef.current) return;
         setTokenState((prev) => (prev ? { ...prev, scanCount: evt.scanCount } : prev));
-        setLiveScanNotice('Verified scan detected in real time.');
-        window.setTimeout(() => setLiveScanNotice(null), 4000);
+        showTransientLiveNotice('Verified scan detected in real time.', 4000);
       },
       onRevoked: () => {
-        setLiveScanNotice('QR code reset and re-synced with server.');
-        window.setTimeout(() => setLiveScanNotice(null), 3500);
+        if (!isMountedRef.current) return;
+        showTransientLiveNotice('QR code reset and re-synced with server.', 3500);
       },
     });
-  }, [open, myUid]);
+  }, [open, myUid, showTransientLiveNotice]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -347,6 +396,7 @@ export function QrCodeModal({
 
   const handleResetQrCode = async () => {
     if (rotatingToken) return;
+    const reqSeq = ++tokenRequestSeqRef.current;
     const previousTokenId = tokenState?.tokenId;
     setRotatingToken(true);
     setTokenError(null);
@@ -365,14 +415,18 @@ export function QrCodeModal({
         about: userProfile?.about || profileMedia?.about || 'Available on PK Chat',
         idToken,
       });
+      if (!isMountedRef.current || !open || reqSeq !== tokenRequestSeqRef.current) return;
       setTokenState(next);
       void revokeQrTokenInFirestore(previousTokenId);
       void syncQrTokenToFirestore(next);
-      setLiveScanNotice('Old QR code revoked. Fresh cryptographic QR ready.');
+      showTransientLiveNotice('Old QR code revoked. Fresh cryptographic QR ready.', 3800);
     } catch (err) {
+      if (!isMountedRef.current || !open || reqSeq !== tokenRequestSeqRef.current) return;
       setTokenError(err instanceof Error ? err.message : 'Unable to reset QR code.');
     } finally {
-      setRotatingToken(false);
+      if (isMountedRef.current) {
+        setRotatingToken(false);
+      }
     }
   };
 
@@ -380,8 +434,17 @@ export function QrCodeModal({
     if (!tokenState?.token) return;
     try {
       await navigator.clipboard.writeText(tokenState.token);
+      if (!isMountedRef.current) return;
       setCopiedNotice(true);
-      window.setTimeout(() => setCopiedNotice(false), 2200);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        if (isMountedRef.current) {
+          setCopiedNotice(false);
+        }
+      }, 2200);
     } catch {
       // ignore clipboard errors
     }

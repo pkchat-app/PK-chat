@@ -412,7 +412,7 @@ export async function restoreFromBackupBundle(
           deletedForUserIds: undefined,
         };
 
-    const saved = await saveLocalFirstMessage(cleanToSave);
+    const saved = await saveLocalFirstMessage(cleanToSave, options?.ownerUid);
     if (saved) {
       restoredMessageRecords.push(cleanToSave);
       restoredMessageIds.push(cleanToSave.messageId);
@@ -440,7 +440,7 @@ export async function restoreFromBackupBundle(
       skippedExistingCalls += 1;
       continue;
     }
-    const saved = await saveLocalFirstCall(candidateCall);
+    const saved = await saveLocalFirstCall(candidateCall, options?.ownerUid);
     if (saved) {
       restoredCallRecords.push(candidateCall);
       restoredCallIds.push(candidateCall.callId);

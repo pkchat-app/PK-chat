@@ -239,10 +239,13 @@ export async function detectMultiLayerCountryContext(options?: {
 
   // Layer A: Server IP Geolocation (universal for Chromebook / Laptop / Desktop / Mobile)
   if (typeof fetch === 'function' && !isStaticHostedWithoutApi()) {
+    const ipController = new AbortController();
+    const ipTimer = globalThis.setTimeout(() => ipController.abort(), 5000);
     try {
       const ipRes = await fetch(resolveApiUrl('/api/geo/country'), {
         method: 'GET',
         headers: { Accept: 'application/json' },
+        signal: ipController.signal,
       });
       if (ipRes.ok) {
         const data = (await ipRes.json()) as {
@@ -264,6 +267,8 @@ export async function detectMultiLayerCountryContext(options?: {
       }
     } catch {
       // Graceful fallback to GPS / timezone layers
+    } finally {
+      globalThis.clearTimeout(ipTimer);
     }
   }
 
@@ -285,26 +290,32 @@ export async function detectMultiLayerCountryContext(options?: {
       const lat = pos.coords.latitude;
       const lng = pos.coords.longitude;
       if (Number.isFinite(lat) && Number.isFinite(lng) && typeof fetch === 'function') {
-        const gpsRes = await fetch(
-          resolveApiUrl(
-            `/api/geo/country?lat=${encodeURIComponent(lat.toFixed(4))}&lng=${encodeURIComponent(lng.toFixed(4))}`
-          ),
-          { headers: { Accept: 'application/json' } }
-        );
-        if (gpsRes.ok) {
-          const data = (await gpsRes.json()) as {
-            ok?: boolean;
-            countryCode?: string;
-            countryName?: string;
-          };
-          if (data.ok && data.countryCode) {
-            const meta = lookupCountryMetaByCode(data.countryCode, data.countryName);
-            layers.gps = {
-              ...meta,
-              latitude: lat,
-              longitude: lng,
+        const gpsController = new AbortController();
+        const gpsTimer = globalThis.setTimeout(() => gpsController.abort(), 5000);
+        try {
+          const gpsRes = await fetch(
+            resolveApiUrl(
+              `/api/geo/country?lat=${encodeURIComponent(lat.toFixed(4))}&lng=${encodeURIComponent(lng.toFixed(4))}`
+            ),
+            { headers: { Accept: 'application/json' }, signal: gpsController.signal }
+          );
+          if (gpsRes.ok) {
+            const data = (await gpsRes.json()) as {
+              ok?: boolean;
+              countryCode?: string;
+              countryName?: string;
             };
+            if (data.ok && data.countryCode) {
+              const meta = lookupCountryMetaByCode(data.countryCode, data.countryName);
+              layers.gps = {
+                ...meta,
+                latitude: lat,
+                longitude: lng,
+              };
+            }
           }
+        } finally {
+          globalThis.clearTimeout(gpsTimer);
         }
       }
     } catch {

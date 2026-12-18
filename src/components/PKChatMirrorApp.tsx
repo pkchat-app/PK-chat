@@ -51,8 +51,8 @@ export const PKChatMirrorApp: React.FC = () => {
     () => [
       {
         id: '1',
-        name: 'Jerad prasanth',
-        avatar: makeLocalAvatar('Jerad prasanth', '#0284C7', '#0369A1'),
+        name: 'Priya',
+        avatar: makeLocalAvatar('Priya', '#0284C7', '#0369A1'),
         lastMessage: "We're checking how your message delivery is running.",
         time: '10:08 AM',
         badgeText: '1-3',
