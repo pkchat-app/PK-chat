@@ -400,6 +400,10 @@ export async function transcribeAndTranslateAudio(params: {
   detectedLanguageCode: string;
   detectedLanguageName: string;
   translatedText: string;
+  targetLanguage?: string;
+  targetLanguageName?: string;
+  supported?: boolean;
+  unsupportedReason?: string;
   confidenceScore?: number;
   confidenceLevel?: TranslationConfidenceLevel;
   clarificationNeeded?: boolean;

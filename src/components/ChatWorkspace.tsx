@@ -29,6 +29,7 @@ import {
   Forward,
   Globe,
   Image as ImageIcon,
+  Languages,
   Loader2,
   Lock,
   MapPin,
@@ -84,7 +85,15 @@ import {
   getDialpadContactsStorageKey,
 } from '../lib/pkLocalProfile';
 import { normalizePhoneToE164 } from '../lib/phoneAuth';
-import { ChatMessage, ContactRecord, DirectChat, PhoneDirectoryEntry, UserProfile } from '../types/pkchat';
+import { findWorldLanguage, isRtlLanguage } from '../data/worldLanguages';
+import {
+  ChatMessage,
+  ContactRecord,
+  DirectChat,
+  PhoneDirectoryEntry,
+  TranslatedMessage,
+  UserProfile,
+} from '../types/pkchat';
 import {
   fetchOfficialDisasters,
   generateCelebrationGreeting,
@@ -638,18 +647,42 @@ function readAudioElementFiniteDuration(el: HTMLAudioElement | null): number {
 }
 
 function WhatsAppVoiceNoteBubble({
+  messageId,
   src,
+  mimeType: propMimeType,
   isMine,
-  targetLanguage = 'ta',
-  targetLanguageName = 'Tamil / English',
+  originalText,
+  targetLanguage = 'en',
+  targetLanguageName = 'English',
+  autoTranslateIncoming = false,
+  cachedTranslation,
+  showOriginalPref = false,
+  translatingExternal = false,
+  translationErrorExternal = null,
+  onRequestTranslate,
+  onToggleShowOriginal,
+  onPlayTranslatedTts,
+  isPlayingTts = false,
   fallbackCaption,
   timestampLabel,
   metaTrailing,
 }: {
+  messageId?: string;
   src: string;
+  mimeType?: string;
   isMine: boolean;
+  originalText?: string;
   targetLanguage?: string;
   targetLanguageName?: string;
+  autoTranslateIncoming?: boolean;
+  cachedTranslation?: TranslatedMessage;
+  showOriginalPref?: boolean;
+  translatingExternal?: boolean;
+  translationErrorExternal?: string | null;
+  onRequestTranslate?: (force?: boolean) => Promise<void>;
+  onToggleShowOriginal?: () => void;
+  onPlayTranslatedTts?: (text: string, messageId?: string) => void;
+  isPlayingTts?: boolean;
   fallbackCaption?: string;
   timestampLabel?: string;
   metaTrailing?: React.ReactNode;
@@ -661,6 +694,8 @@ function WhatsAppVoiceNoteBubble({
   );
   const rafRef = useRef<number | null>(null);
   const endResetTimerRef = useRef<number | null>(null);
+  const autoRequestedKeyRef = useRef<string | null>(null);
+  const voiceMountedRef = useRef(true);
   const durationRef = useRef<number>((safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0);
 
   const [playing, setPlaying] = useState(false);
@@ -671,6 +706,23 @@ function WhatsAppVoiceNoteBubble({
   const [transcribing, setTranscribing] = useState(false);
   const [transcriptText, setTranscriptText] = useState<string | null>(null);
   const [transcriptErr, setTranscriptErr] = useState<string | null>(null);
+  const [localShowOrig, setLocalShowOrig] = useState(false);
+  const [panelCollapsed, setPanelCollapsed] = useState(false);
+
+  const effectiveTranslating = Boolean(translatingExternal || transcribing);
+  const effectiveError = translationErrorExternal || transcriptErr;
+  const effectiveShowOriginal = onToggleShowOriginal ? showOriginalPref : localShowOrig;
+  const resolvedTargetLang = cachedTranslation?.targetLanguage || targetLanguage || 'en';
+  const resolvedTargetLangName = cachedTranslation?.targetLanguageName || targetLanguageName || 'English';
+  const cleanOriginalFallback = (() => {
+    const candidate = (originalText || fallbackCaption || '').trim();
+    if (!candidate) return '';
+    const lower = candidate.toLowerCase();
+    if (lower === 'voice message' || lower === '[voice message]' || lower.startsWith('voice note')) {
+      return '';
+    }
+    return candidate;
+  })();
 
   const updateResolvedDuration = useCallback(
     (candidate: number) => {
@@ -761,8 +813,10 @@ function WhatsAppVoiceNoteBubble({
 
   // Clean up timers, RAF, and voice-note ringtone guard on unmount
   useEffect(() => {
+    voiceMountedRef.current = true;
     const myId = instanceIdRef.current;
     return () => {
+      voiceMountedRef.current = false;
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
@@ -858,75 +912,132 @@ function WhatsAppVoiceNoteBubble({
     if (audioRef.current) audioRef.current.playbackRate = next;
   };
 
-  const handleTranscribeVoiceNote = async () => {
-    if (transcribing || !safeSrc) return;
-    setTranscribing(true);
-    setTranscriptErr(null);
-    try {
-      let audioBase64 = '';
-      let mimeType = 'audio/webm';
-      if (safeSrc.startsWith('data:')) {
-        const commaIdx = safeSrc.indexOf(',');
-        const header = safeSrc.slice(5, commaIdx);
-        mimeType = header.split(';')[0] || 'audio/webm';
-        audioBase64 = safeSrc.slice(commaIdx + 1);
-      } else {
-        const respController = new AbortController();
-        const respTimer = window.setTimeout(() => respController.abort(), 12_000);
-        let blob: Blob;
-        try {
-          const resp = await fetch(safeSrc, { signal: respController.signal });
-          if (!resp.ok) {
-            throw new Error(`Unable to fetch audio (${resp.status}).`);
+  const handleTranscribeVoiceNote = useCallback(
+    async (force = false) => {
+      if (effectiveTranslating || !safeSrc) return;
+      setPanelCollapsed(false);
+      if (onRequestTranslate) {
+        await onRequestTranslate(force);
+        return;
+      }
+      setTranscribing(true);
+      setTranscriptErr(null);
+      try {
+        let audioBase64 = '';
+        let mimeType =
+          propMimeType && propMimeType !== 'application/octet-stream'
+            ? propMimeType
+            : 'audio/webm';
+        if (safeSrc.startsWith('data:')) {
+          const commaIdx = safeSrc.indexOf(',');
+          const header = safeSrc.slice(5, commaIdx);
+          const headerMime = header.split(';')[0]?.trim();
+          if (headerMime && headerMime !== 'application/octet-stream') {
+            mimeType = headerMime;
           }
-          blob = await resp.blob();
-        } finally {
-          window.clearTimeout(respTimer);
+          audioBase64 = safeSrc.slice(commaIdx + 1);
+        } else {
+          const respController = new AbortController();
+          const respTimer = window.setTimeout(() => respController.abort(), 15_000);
+          let blob: Blob;
+          try {
+            const resp = await fetch(safeSrc, { signal: respController.signal });
+            if (!resp.ok) {
+              throw new Error(`Unable to fetch audio (${resp.status}).`);
+            }
+            blob = await resp.blob();
+          } finally {
+            window.clearTimeout(respTimer);
+          }
+          if (blob.type && blob.type !== 'application/octet-stream') {
+            mimeType = blob.type;
+          }
+          audioBase64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => {
+              const raw = typeof reader.result === 'string' ? reader.result : '';
+              resolve(raw.includes(',') ? raw.split(',')[1] : raw);
+            };
+            reader.onerror = () => reject(new Error('Audio read failed'));
+            reader.readAsDataURL(blob);
+          });
         }
-        mimeType = blob.type || 'audio/webm';
-        audioBase64 = await new Promise<string>((resolve, reject) => {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const raw = typeof reader.result === 'string' ? reader.result : '';
-            resolve(raw.includes(',') ? raw.split(',')[1] : raw);
-          };
-          reader.onerror = () => reject(new Error('Audio read failed'));
-          reader.readAsDataURL(blob);
+
+        if (!audioBase64) {
+          throw new Error('Audio unavailable for transcription.');
+        }
+
+        const res = await transcribeAndTranslateAudio({
+          audioBase64,
+          mimeType,
+          targetLanguage,
+          targetLanguageName,
         });
-      }
 
-      if (!audioBase64) {
-        throw new Error('Audio unavailable for transcription.');
+        if (!voiceMountedRef.current) return;
+        const spoken = (res?.transcript || '').trim();
+        const translated = (res?.translatedText || '').trim();
+        if (spoken && translated && spoken.toLowerCase() !== translated.toLowerCase()) {
+          setTranscriptText(`${spoken}\n↳ ${translated}`);
+        } else if (spoken || translated) {
+          setTranscriptText(spoken || translated);
+        } else if (cleanOriginalFallback) {
+          setTranscriptText(cleanOriginalFallback);
+        } else {
+          setTranscriptText('No speech detected.');
+        }
+      } catch (err) {
+        if (!voiceMountedRef.current) return;
+        if (cleanOriginalFallback) {
+          setTranscriptText(cleanOriginalFallback);
+        } else {
+          setTranscriptErr(
+            err instanceof Error && err.message
+              ? err.message
+              : 'Unable to transcribe right now.'
+          );
+        }
+      } finally {
+        if (voiceMountedRef.current) {
+          setTranscribing(false);
+        }
       }
+    },
+    [
+      cleanOriginalFallback,
+      effectiveTranslating,
+      onRequestTranslate,
+      propMimeType,
+      safeSrc,
+      targetLanguage,
+      targetLanguageName,
+    ]
+  );
 
-      const res = await transcribeAndTranslateAudio({
-        audioBase64,
-        mimeType,
-        targetLanguage,
-        targetLanguageName,
-      });
-
-      const spoken = (res.transcript || '').trim();
-      const translated = (res.translatedText || '').trim();
-      if (spoken && translated && spoken.toLowerCase() !== translated.toLowerCase()) {
-        setTranscriptText(`${spoken}\n↳ ${translated}`);
-      } else if (spoken || translated) {
-        setTranscriptText(spoken || translated);
-      } else if (fallbackCaption && !fallbackCaption.startsWith('Voice note')) {
-        setTranscriptText(fallbackCaption);
-      } else {
-        setTranscriptText('No speech detected.');
-      }
-    } catch {
-      if (fallbackCaption && !fallbackCaption.startsWith('Voice note')) {
-        setTranscriptText(fallbackCaption);
-      } else {
-        setTranscriptErr('Unable to transcribe right now.');
-      }
-    } finally {
-      setTranscribing(false);
+  // Automatically transcribe & translate incoming voice notes into recipient's selected language
+  useEffect(() => {
+    if (isMine || !autoTranslateIncoming || !safeSrc || !messageId || !onRequestTranslate) {
+      return;
     }
-  };
+    if (cachedTranslation || translatingExternal || translationErrorExternal) {
+      return;
+    }
+    const reqKey = `${messageId}::${(targetLanguage || 'en').toLowerCase()}`;
+    if (autoRequestedKeyRef.current === reqKey) return;
+    autoRequestedKeyRef.current = reqKey;
+    setPanelCollapsed(false);
+    void onRequestTranslate(false);
+  }, [
+    autoTranslateIncoming,
+    cachedTranslation,
+    isMine,
+    messageId,
+    onRequestTranslate,
+    safeSrc,
+    targetLanguage,
+    translatingExternal,
+    translationErrorExternal,
+  ]);
 
   const progressRatio = completedAtEnd
     ? 1
@@ -1100,20 +1211,36 @@ function WhatsAppVoiceNoteBubble({
               </button>
               <button
                 type="button"
-                disabled={transcribing}
+                disabled={effectiveTranslating}
                 onClick={(ev) => {
                   ev.stopPropagation();
-                  if (transcriptText) {
-                    setTranscriptText(null);
+                  if (cachedTranslation || transcriptText) {
+                    setPanelCollapsed((prev) => !prev);
                   } else {
-                    void handleTranscribeVoiceNote();
+                    void handleTranscribeVoiceNote(true);
                   }
                 }}
                 className="p-0.5 rounded text-[#0369A1]/80 dark:text-[#7DD3FC]/85 hover:text-[#0284C7] dark:hover:text-white transition-colors disabled:opacity-50"
-                title={transcriptText ? 'Hide transcript' : 'Transcribe voice note'}
-                aria-label={transcriptText ? 'Hide transcript' : 'Transcribe voice note'}
+                title={
+                  cachedTranslation || transcriptText
+                    ? panelCollapsed
+                      ? 'Show translation & transcript'
+                      : 'Hide translation & transcript'
+                    : `Translate voice note to ${resolvedTargetLangName}`
+                }
+                aria-label={
+                  cachedTranslation || transcriptText
+                    ? panelCollapsed
+                      ? 'Show translation & transcript'
+                      : 'Hide translation & transcript'
+                    : `Translate voice note to ${resolvedTargetLangName}`
+                }
               >
-                <FileText className="w-3 h-3" />
+                {effectiveTranslating ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <Languages className="w-3 h-3" />
+                )}
               </button>
             </div>
             {(timestampLabel || metaTrailing) && (
@@ -1126,15 +1253,123 @@ function WhatsAppVoiceNoteBubble({
         </div>
       </div>
 
-      {/* Expandable Inline Transcript (Only shown when explicitly requested by user) */}
-      {(transcriptText || transcriptErr) && (
-        <div className="mt-1.5 pt-1.5 border-t border-sky-900/10 dark:border-white/10 text-[11.5px] leading-snug text-[#000000] dark:text-sky-100 whitespace-pre-wrap">
-          {transcriptText && <p>{transcriptText}</p>}
-          {transcriptErr && (
-            <p className="text-[11px] text-rose-600 dark:text-rose-300">{transcriptErr}</p>
-          )}
-        </div>
-      )}
+      {/* Voice Note Transcription & 130-Language Translation Panel (Original audio + originalText fallback preserved) */}
+      {!panelCollapsed &&
+        (effectiveTranslating || cachedTranslation || transcriptText || effectiveError) && (
+          <div className="mt-1.5 pt-1.5 border-t border-sky-900/10 dark:border-white/10 text-[11.5px] leading-snug text-[#000000] dark:text-sky-100 space-y-1 select-text">
+            {effectiveTranslating && !cachedTranslation && (
+              <p className="inline-flex items-center gap-1.5 text-[11px] text-[#0369A1] dark:text-sky-200">
+                <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                <span>Translating voice note to {resolvedTargetLangName}...</span>
+              </p>
+            )}
+
+            {cachedTranslation && (() => {
+              const originalLine = (
+                cachedTranslation.transcript ||
+                cleanOriginalFallback ||
+                ''
+              ).trim();
+              const translatedLine = (
+                cachedTranslation.translatedText ||
+                cleanOriginalFallback ||
+                ''
+              ).trim();
+              const displayLine = effectiveShowOriginal
+                ? originalLine || translatedLine
+                : translatedLine || originalLine;
+              const isDisplayRtl = !effectiveShowOriginal && isRtlLanguage(resolvedTargetLang);
+              const sourceLabel =
+                cachedTranslation.detectedLanguageName ||
+                cachedTranslation.sourceLanguage ||
+                'Detected';
+              const targetLabel = resolvedTargetLangName;
+
+              return (
+                <div className="space-y-1">
+                  <p
+                    dir={isDisplayRtl ? 'rtl' : 'auto'}
+                    className="whitespace-pre-wrap break-words text-[12px] leading-relaxed"
+                  >
+                    {displayLine}
+                  </p>
+                  {cachedTranslation.clarificationNeeded && cachedTranslation.clarificationPrompt && (
+                    <p className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                      {cachedTranslation.clarificationPrompt}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5 text-[10.5px] text-[#475569] dark:text-sky-200/80">
+                    <span className="truncate font-medium">
+                      {cachedTranslation.supported === false
+                        ? 'Original transcript'
+                        : `${sourceLabel} → ${targetLabel}`}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          if (onToggleShowOriginal) {
+                            onToggleShowOriginal();
+                          } else {
+                            setLocalShowOrig((v) => !v);
+                          }
+                        }}
+                        className="underline font-semibold text-[#0369A1] dark:text-[#7DD3FC] hover:opacity-85"
+                      >
+                        {effectiveShowOriginal ? 'Show Translated' : 'Show Original'}
+                      </button>
+                      {onPlayTranslatedTts && !effectiveShowOriginal && translatedLine && (
+                        <button
+                          type="button"
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            onPlayTranslatedTts(translatedLine, messageId);
+                          }}
+                          className="inline-flex items-center gap-0.5 font-semibold text-[#0369A1] dark:text-[#7DD3FC] hover:underline"
+                          title="Read translated text aloud"
+                        >
+                          <Volume2 className="w-3 h-3" />
+                          <span>{isPlayingTts ? 'Playing...' : 'Listen'}</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {!cachedTranslation && transcriptText && (
+              <p dir="auto" className="whitespace-pre-wrap break-words">
+                {transcriptText}
+              </p>
+            )}
+
+            {effectiveError && !cachedTranslation && (
+              <div className="space-y-1">
+                {cleanOriginalFallback && (
+                  <p dir="auto" className="whitespace-pre-wrap break-words text-[12px]">
+                    {cleanOriginalFallback}
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2 text-[10.5px] text-rose-600 dark:text-rose-300">
+                  <span className="truncate">{effectiveError}</span>
+                  <button
+                    type="button"
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      void handleTranscribeVoiceNote(true);
+                    }}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100/80 dark:bg-rose-900/40 font-bold hover:opacity-90 shrink-0"
+                  >
+                    <RefreshCw className="w-2.5 h-2.5" />
+                    <span>Retry</span>
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
     </div>
   );
 }
@@ -1342,6 +1577,10 @@ export function ChatWorkspace() {
     groupChats,
     messages,
     translations,
+    voiceTranslationPendingKeys,
+    voiceTranslationErrors,
+    translateVoiceMessage,
+    worldLanguages,
     activeChatId,
     setActiveChat,
     addContact,
@@ -2111,32 +2350,34 @@ export function ChatWorkspace() {
   const allShareableContacts = useMemo(() => {
     const map = new Map<string, { uid: string; name: string; subtitle: string; avatar?: string }>();
     const myUid = userProfile?.uid;
-    contacts.forEach((c) => {
-      if (c.contactUid && c.contactUid !== myUid && !c.blocked) {
+    (Array.isArray(contacts) ? contacts : []).forEach((c) => {
+      if (c && c.contactUid && c.contactUid !== myUid && !c.blocked) {
         map.set(c.contactUid, {
           uid: c.contactUid,
-          name: c.displayName,
+          name: c.displayName || 'PK Chat Contact',
           subtitle: c.country || 'PK Chat Contact',
         });
       }
     });
-    directoryProfiles.forEach((p) => {
-      if (p.uid && p.uid !== myUid) {
+    (Array.isArray(directoryProfiles) ? directoryProfiles : []).forEach((p) => {
+      if (p && p.uid && p.uid !== myUid) {
         const existing = map.get(p.uid);
         map.set(p.uid, {
           uid: p.uid,
-          name: existing?.name || p.fullName,
+          name: existing?.name || p.fullName || 'PK Chat Contact',
           subtitle: `${p.country || 'Global'} · ${p.onlineStatus === 'online' ? 'Online' : 'Offline'}`,
           avatar: p.avatarUrl,
         });
       }
     });
-    directChats.forEach((chat) => {
-      const otherUid = chat.participantIds.find((id) => id !== myUid);
+    (Array.isArray(directChats) ? directChats : []).forEach((chat) => {
+      const otherUid = (Array.isArray(chat?.participantIds) ? chat.participantIds : []).find(
+        (id) => id !== myUid
+      );
       if (otherUid && !map.has(otherUid)) {
         map.set(otherUid, {
           uid: otherUid,
-          name: chat.title || 'Direct Contact',
+          name: chat?.title || 'Direct Contact',
           subtitle: 'Recent Chat',
         });
       }
@@ -2764,7 +3005,10 @@ export function ChatWorkspace() {
       !blocked &&
       showLastSeen &&
       (isSelf || livePresenceOnline || prof?.onlineStatus === 'online');
-    const liveLastSeenMs = partnerUid ? lastSeenByUid[partnerUid] : undefined;
+    const liveLastSeenMs =
+      partnerUid && lastSeenByUid && typeof lastSeenByUid === 'object'
+        ? lastSeenByUid[partnerUid]
+        : undefined;
     let presenceLabel: string | undefined;
     if (!blocked && showLastSeen) {
       if (isOnline) {
@@ -2824,9 +3068,14 @@ export function ChatWorkspace() {
       setRtdbPartnerTyping(false);
       return;
     }
-    return subscribeChatTypingFromRtdb(currentChatId, userProfile.uid, (isTyping) => {
-      setRtdbPartnerTyping(isTyping);
+    let cancelled = false;
+    const unsub = subscribeChatTypingFromRtdb(currentChatId, userProfile.uid, (isTyping) => {
+      if (!cancelled) setRtdbPartnerTyping(Boolean(isTyping));
     });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [currentChatId, userProfile?.uid]);
 
   useEffect(() => {
@@ -2834,14 +3083,21 @@ export function ChatWorkspace() {
       setRtdbPartnerPresence(null);
       return;
     }
-    const partnerUid = activeDirectChat.participantIds.find((id) => id !== userProfile.uid);
+    const partnerUid = (
+      Array.isArray(activeDirectChat?.participantIds) ? activeDirectChat.participantIds : []
+    ).find((id) => id !== userProfile.uid);
     if (!partnerUid) {
       setRtdbPartnerPresence(null);
       return;
     }
-    return subscribeUserPresenceFromRtdb(partnerUid, (state) => {
-      setRtdbPartnerPresence(state);
+    let cancelled = false;
+    const unsub = subscribeUserPresenceFromRtdb(partnerUid, (state) => {
+      if (!cancelled) setRtdbPartnerPresence(state);
     });
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [activeScreen, activeDirectChat, userProfile?.uid]);
 
   const triggerChatBoxWaterEffect = useCallback(() => {
@@ -3054,9 +3310,17 @@ export function ChatWorkspace() {
     ) {
       return;
     }
-    const myUid = userProfile.uid;
+    const myUid = supabaseUser?.id || userProfile.uid;
+    const isOwnSender = (sid?: string) =>
+      Boolean(
+        sid &&
+          (sid === myUid ||
+            sid === userProfile.uid ||
+            (userAccount?.uid && sid === userAccount.uid) ||
+            sid === 'pkchat_local_user')
+      );
     const unreadIncoming = activeMessages.filter(
-      (msg) => !msg.deleted && msg.senderId !== myUid && !msg.readBy?.includes(myUid)
+      (msg) => !msg.deleted && !isOwnSender(msg.senderId) && !msg.readBy?.includes(myUid)
     );
     if (
       unreadDividerCapturedChatRef.current !== currentChatId &&
@@ -3072,12 +3336,16 @@ export function ChatWorkspace() {
       }
     }
     activeMessages.forEach((msg) => {
-      if (!msg.readBy?.includes(myUid) && !markedReadIdsRef.current.has(msg.messageId)) {
+      if (
+        !isOwnSender(msg.senderId) &&
+        !msg.readBy?.includes(myUid) &&
+        !markedReadIdsRef.current.has(msg.messageId)
+      ) {
         markedReadIdsRef.current.add(msg.messageId);
         markMessageRead(msg);
       }
     });
-  }, [activeMessages, activeScreen, currentChatId, markMessageRead, userProfile?.uid]);
+  }, [activeMessages, activeScreen, currentChatId, markMessageRead, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
 
   // Auto-play receiver occasion reveals, directional mini emoji showers (bottom-to-top -> top-to-bottom),
   // and special ambient effects once when received live via Supabase Realtime or when opening a chat later.
@@ -7182,7 +7450,10 @@ export function ChatWorkspace() {
                   userSettings?.readReceipts !== false &&
                     latestOutgoing?.readBy?.some((id) => id !== latestOutgoing.senderId)
                 );
-                const liveRowActivity = chatActivities[chat.chatId];
+                const liveRowActivity =
+                  chatActivities && typeof chatActivities === 'object'
+                    ? chatActivities[chat.chatId]
+                    : undefined;
                 const partnerStatus = partner.uid ? activeStatusByUid.get(partner.uid) || null : null;
                 const sortTs = Math.max(
                   parseAnyTimestampDate(chat.updatedAt)?.getTime() || 0,
@@ -7323,26 +7594,29 @@ export function ChatWorkspace() {
 
             // 4) Group Chats — sorted by latest message / group timestamp
             if (chatFilter !== 'direct') {
-              groupChats.forEach((grp) => {
-                const groupUnreadCount = messages.filter(
+              (Array.isArray(groupChats) ? groupChats : []).forEach((grp) => {
+                if (!grp || !grp.groupId) return;
+                const safeMsgs = Array.isArray(messages) ? messages : [];
+                const groupUnreadCount = safeMsgs.filter(
                   (m) =>
+                    m &&
                     m.chatId === grp.groupId &&
                     !m.deleted &&
                     m.senderId !== myUid &&
-                    !(m.readBy || []).includes(myUid)
+                    !(Array.isArray(m.readBy) ? m.readBy : []).includes(myUid)
                 ).length;
                 const isLocked = lockedChatIds.includes(grp.groupId);
                 if (isLocked && !showLockedChatsFolder) return;
                 if (chatFilter === 'unread' && groupUnreadCount === 0) return;
                 if (
                   q &&
-                  !grp.name.toLowerCase().includes(q) &&
+                  !(grp.name || '').toLowerCase().includes(q) &&
                   !(grp.lastMessage || '').toLowerCase().includes(q)
                 ) {
                   return;
                 }
-                const latestGroupMsg = messages
-                  .filter((m) => m.chatId === grp.groupId && !m.deleted)
+                const latestGroupMsg = safeMsgs
+                  .filter((m) => m && m.chatId === grp.groupId && !m.deleted)
                   .slice(-1)[0];
                 const sortTs = Math.max(
                   parseAnyTimestampDate(grp.updatedAt)?.getTime() || 0,
@@ -7373,7 +7647,10 @@ export function ChatWorkspace() {
                           </p>
                           <p className="text-[14px] text-[#667781] dark:text-[#8696A0] truncate leading-snug">
                             {(() => {
-                              const grpAct = chatActivities[grp.groupId];
+                              const grpAct =
+                                chatActivities && typeof chatActivities === 'object'
+                                  ? chatActivities[grp.groupId]
+                                  : undefined;
                               if (grpAct?.activity === 'recording') {
                                 return (
                                   <span className="font-semibold text-[#0284C7] dark:text-[#38BDF8]">
@@ -7388,7 +7665,7 @@ export function ChatWorkspace() {
                                   </span>
                                 );
                               }
-                              return `${grp.memberIds.length} members · ${grp.lastMessage || 'Group active'}`;
+                              return `${Array.isArray(grp.memberIds) ? grp.memberIds.length : 0} members · ${grp.lastMessage || 'Group active'}`;
                             })()}
                           </p>
                         </div>
@@ -7446,27 +7723,29 @@ export function ChatWorkspace() {
         {scheduleModalNode}
         {tajTributeModalNode}
 
-        <PkLiveLocationModal
-          open={liveLocationModalState.open}
-          onClose={() => setLiveLocationModalState({ open: false })}
-          initialLat={liveLocationModalState.initialLat}
-          initialLng={liveLocationModalState.initialLng}
-          initialLabel={liveLocationModalState.initialLabel}
-          initialMode={liveLocationModalState.initialMode}
-          chatId={currentChatId || undefined}
-          sharedWith={
-            (
-              groupChats.find((g) => g.groupId === currentChatId)?.memberIds ||
-              directChats.find((c) => c.chatId === currentChatId)?.participantIds ||
-              []
-            ).filter((pid) => pid && pid !== userProfile?.uid)
-          }
-          userId={userProfile?.uid}
-          userName={userProfile?.fullName}
-          onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
-            sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
-          }
-        />
+        <SafeRenderBoundary compact label="Live Location">
+          <PkLiveLocationModal
+            open={liveLocationModalState.open}
+            onClose={() => setLiveLocationModalState({ open: false })}
+            initialLat={liveLocationModalState.initialLat}
+            initialLng={liveLocationModalState.initialLng}
+            initialLabel={liveLocationModalState.initialLabel}
+            initialMode={liveLocationModalState.initialMode}
+            chatId={currentChatId || undefined}
+            sharedWith={
+              (
+                groupChats.find((g) => g.groupId === currentChatId)?.memberIds ||
+                directChats.find((c) => c.chatId === currentChatId)?.participantIds ||
+                []
+              ).filter((pid) => pid && pid !== userProfile?.uid)
+            }
+            userId={userProfile?.uid}
+            userName={userProfile?.fullName}
+            onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
+              sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
+            }
+          />
+        </SafeRenderBoundary>
         </div>
       </div>
     );
@@ -7602,7 +7881,7 @@ export function ChatWorkspace() {
                       {grp.name}
                     </p>
                     <p className="text-[11px] text-[#667781] dark:text-[#8696A0] truncate">
-                      {grp.memberIds.length} members · {grp.lastMessage || 'Group active'}
+                      {Array.isArray(grp?.memberIds) ? grp.memberIds.length : 0} members · {grp?.lastMessage || 'Group active'}
                     </p>
                   </div>
                 </button>
@@ -7643,7 +7922,7 @@ export function ChatWorkspace() {
                   country: matchedContact?.country || matchedDir?.country,
                   isOnline: Boolean(rtdbPartnerPresence?.online || activePartner?.isOnline),
                   isGroup,
-                  memberCount: activeGroupChat?.memberIds.length || 1,
+                  memberCount: Array.isArray(activeGroupChat?.memberIds) ? activeGroupChat.memberIds.length : 1,
                   fromChatHeader: true,
                 });
               }}
@@ -7674,7 +7953,10 @@ export function ChatWorkspace() {
                 </div>
                 <p className="text-[12px] truncate flex items-center gap-1.5 leading-tight mt-0.5">
                   {(() => {
-                    const liveAct = currentChatId ? chatActivities[currentChatId] : undefined;
+                    const liveAct =
+                      currentChatId && chatActivities && typeof chatActivities === 'object'
+                        ? chatActivities[currentChatId]
+                        : undefined;
                     if (liveAct?.activity === 'recording') {
                       return (
                         <span className="font-semibold text-[#E0F2FE] animate-pulse">
@@ -7704,7 +7986,7 @@ export function ChatWorkspace() {
                     if (isGroup) {
                       return (
                         <span className="text-white/85 truncate">
-                          {`${activeGroupChat?.memberIds.length || 1} participants · Auto-translate`}
+                          {`${Array.isArray(activeGroupChat?.memberIds) ? activeGroupChat.memberIds.length : 1} participants · Auto-translate`}
                         </span>
                       );
                     }
@@ -7716,15 +7998,21 @@ export function ChatWorkspace() {
                     }
                     const partnerUid = activePartner?.uid || '';
                     const liveOnline =
-                      Boolean(partnerUid && onlineUserIds.includes(partnerUid)) ||
+                      Boolean(
+                        partnerUid &&
+                          Array.isArray(onlineUserIds) &&
+                          onlineUserIds.includes(partnerUid)
+                      ) ||
                       (rtdbPartnerPresence !== null
-                        ? rtdbPartnerPresence.online
+                        ? Boolean(rtdbPartnerPresence?.online)
                         : Boolean(activePartner?.isOnline));
                     if (liveOnline) {
                       return <span className="text-white/95 font-medium">online</span>;
                     }
                     const knownLastSeenMs =
-                      (partnerUid ? lastSeenByUid[partnerUid] : undefined) ||
+                      (partnerUid && lastSeenByUid && typeof lastSeenByUid === 'object'
+                        ? lastSeenByUid[partnerUid]
+                        : undefined) ||
                       rtdbPartnerPresence?.lastSeenMs;
                     if (knownLastSeenMs) {
                       return (
@@ -7749,7 +8037,11 @@ export function ChatWorkspace() {
               type="button"
               onClick={() => {
                 const peerUid = !isGroup
-                  ? activeDirectChat?.participantIds.find((id) => id !== userProfile?.uid)
+                  ? (
+                      Array.isArray(activeDirectChat?.participantIds)
+                        ? activeDirectChat.participantIds
+                        : []
+                    ).find((id) => id !== userProfile?.uid)
                   : undefined;
                 launchOutgoingCall({
                   targetUid: peerUid,
@@ -7771,7 +8063,11 @@ export function ChatWorkspace() {
               type="button"
               onClick={() => {
                 const peerUid = !isGroup
-                  ? activeDirectChat?.participantIds.find((id) => id !== userProfile?.uid)
+                  ? (
+                      Array.isArray(activeDirectChat?.participantIds)
+                        ? activeDirectChat.participantIds
+                        : []
+                    ).find((id) => id !== userProfile?.uid)
                   : undefined;
                 launchOutgoingCall({
                   targetUid: peerUid,
@@ -7824,7 +8120,11 @@ export function ChatWorkspace() {
                         country: isGroup ? undefined : matchedContact?.country || matchedDir?.country,
                         isOnline: Boolean(rtdbPartnerPresence?.online || activePartner?.isOnline),
                         isGroup,
-                        memberCount: isGroup ? activeGroupChat?.memberIds.length || 0 : undefined,
+                        memberCount: isGroup
+                          ? Array.isArray(activeGroupChat?.memberIds)
+                            ? activeGroupChat.memberIds.length
+                            : 0
+                          : undefined,
                         fromChatHeader: true,
                       });
                       setShowChatHeaderMenu(false);
@@ -8674,13 +8974,17 @@ export function ChatWorkspace() {
                 const isMine = Boolean(
                   msg.senderId &&
                     (msg.senderId === userProfile?.uid ||
-                      (supabaseUser?.id && msg.senderId === supabaseUser.id))
+                      (supabaseUser?.id && msg.senderId === supabaseUser.id) ||
+                      (userAccount?.uid && msg.senderId === userAccount.uid) ||
+                      msg.senderId === 'pkchat_local_user')
                 );
                 const prevIsMine = prevMsg
                   ? Boolean(
                       prevMsg.senderId &&
                         (prevMsg.senderId === userProfile?.uid ||
-                          (supabaseUser?.id && prevMsg.senderId === supabaseUser.id))
+                          (supabaseUser?.id && prevMsg.senderId === supabaseUser.id) ||
+                          (userAccount?.uid && prevMsg.senderId === userAccount.uid) ||
+                          prevMsg.senderId === 'pkchat_local_user')
                     )
                   : null;
                 const isSameSenderRun =
@@ -8689,10 +8993,21 @@ export function ChatWorkspace() {
                   prevMsg?.senderId === msg.senderId &&
                   prevIsMine === isMine;
 
-                const myTargetLang = userProfile?.preferredLanguage || 'en';
-                const translatedObj = translations.find(
-                  (t) => t.messageId === msg.messageId && t.targetLanguage === myTargetLang
+                const myTargetLangRaw = userProfile?.preferredLanguage || appLanguage || 'en';
+                const myTargetLangMeta = findWorldLanguage(myTargetLangRaw, worldLanguages);
+                const myTargetLang = myTargetLangMeta?.code || myTargetLangRaw;
+                const myTargetLangName =
+                  myTargetLangMeta?.name ||
+                  userProfile?.preferredLanguageName ||
+                  'English';
+                const translatedObj = (Array.isArray(translations) ? translations : []).find(
+                  (t) =>
+                    Boolean(t?.messageId) &&
+                    t.messageId === msg.messageId &&
+                    typeof t.targetLanguage === 'string' &&
+                    t.targetLanguage.toLowerCase() === myTargetLang.toLowerCase()
                 );
+                const voiceCacheKey = `${msg.messageId}::${myTargetLang.toLowerCase()}`;
                 const showOrig = showOriginalMap[msg.messageId] ?? globalShowOriginal;
                 const decryptedText = decryptedCache[msg.messageId];
                 const rawOriginal = msg.edited
@@ -8854,11 +9169,12 @@ export function ChatWorkspace() {
                     <PkReadReceiptTick
                       isDelivered={Boolean(
                         msg.deliveryStatus === 'delivered' ||
-                          (msg.deliveredTo && msg.deliveredTo.some((id) => id !== msg.senderId))
+                          (Array.isArray(msg.deliveredTo) &&
+                            msg.deliveredTo.some((id) => id !== msg.senderId))
                       )}
                       isSeen={Boolean(
                         (isGroup || userSettings?.readReceipts !== false) &&
-                          msg.readBy &&
+                          Array.isArray(msg.readBy) &&
                           msg.readBy.some((id) => id !== msg.senderId)
                       )}
                     />
@@ -9398,10 +9714,38 @@ export function ChatWorkspace() {
                           }
                         >
                           <WhatsAppVoiceNoteBubble
+                            messageId={msg.messageId}
                             src={typeof msg.mediaPreviewData === 'string' ? msg.mediaPreviewData : ''}
+                            mimeType={msg.mediaMimeType}
                             isMine={isMine}
+                            originalText={baseOriginal}
                             targetLanguage={myTargetLang}
-                            targetLanguageName={userProfile?.preferredLanguageName || 'Tamil / English'}
+                            targetLanguageName={myTargetLangName}
+                            autoTranslateIncoming={
+                              !isMine &&
+                              (languagePref?.voiceTranslationEnabled ?? true) &&
+                              !intentionalDataOff
+                            }
+                            cachedTranslation={translatedObj}
+                            showOriginalPref={showOrig}
+                            translatingExternal={Boolean(voiceTranslationPendingKeys[voiceCacheKey])}
+                            translationErrorExternal={voiceTranslationErrors[voiceCacheKey] || null}
+                            onRequestTranslate={async (force) => {
+                              await translateVoiceMessage({
+                                message: msg,
+                                targetLanguage: myTargetLang,
+                                targetLanguageName: myTargetLangName,
+                                force,
+                              });
+                            }}
+                            onToggleShowOriginal={() =>
+                              setShowOriginalMap((prev) => ({
+                                ...prev,
+                                [msg.messageId]: !showOrig,
+                              }))
+                            }
+                            onPlayTranslatedTts={handlePlayTranslatedTts}
+                            isPlayingTts={playingMsgId === msg.messageId}
                             fallbackCaption={displayedText}
                             timestampLabel={formatMsgTime(msg.createdAt)}
                             metaTrailing={
@@ -9877,15 +10221,22 @@ export function ChatWorkspace() {
 
                       {isMine && msg.deliveryStatus === 'failed' && !isDeleted && (
                         <div className="mt-1.5 pt-1.5 border-t border-rose-300/60 dark:border-rose-700/50 flex items-center justify-between gap-2 text-[11px] text-rose-700 dark:text-rose-300">
-                          <span
-                            className="inline-flex items-center gap-1 min-w-0 font-semibold"
+                          <div
+                            className="flex items-start gap-1 min-w-0"
                             title={msg.deliveryError || 'Message could not be delivered.'}
                           >
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                            <span className="truncate">
-                              Failed ({msg.deliveryErrorCode || 'SEND_FAILED'})
-                            </span>
-                          </span>
+                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                            <div className="min-w-0 leading-tight">
+                              <div className="font-semibold truncate">
+                                Failed ({msg.deliveryErrorCode || 'SEND_FAILED'})
+                              </div>
+                              {msg.deliveryError && (
+                                <div className="text-[10px] opacity-90 line-clamp-2 break-words">
+                                  {msg.deliveryError}
+                                </div>
+                              )}
+                            </div>
+                          </div>
                           <button
                             type="button"
                             onClick={(ev) => {
@@ -12047,32 +12398,34 @@ export function ChatWorkspace() {
       </div>
 
       {/* Fullscreen Photo & Video Media Modal with Landscape Video Rotate Control */}
-      <PkMediaModal
-        media={lightboxImage}
-        onOpenMedia={(item) => setLightboxImage(item)}
-        onClose={() => setLightboxImage(null)}
-        onDownload={(src, name) => triggerMediaDownload(src, name)}
-        onShareMedia={(src, type) => {
-          const snapshot = createCleanMediaSnapshot(type, src);
-          if (!snapshot) return;
-          setCleanMedia(snapshot.type, snapshot.src);
-          setSharePhotoResult(null);
-          setShareSelectedUids([]);
-          setSharePhotoTarget({ src: snapshot.src, type: snapshot.type, name: '' });
-        }}
-        onShareToStatus={async (src, type) => {
-          const snapshot = createCleanMediaSnapshot(type, src);
-          if (!snapshot) {
-            throw new Error('Selected media is unavailable.');
-          }
-          await publishCleanMediaToStatus(snapshot);
-          setChatSecurityToast(
-            snapshot.type === 'video'
-              ? 'Video posted to your 24-hour Status!'
-              : 'Photo posted to your 24-hour Status!'
-          );
-        }}
-      />
+      <SafeRenderBoundary compact label="Media Viewer">
+        <PkMediaModal
+          media={lightboxImage}
+          onOpenMedia={(item) => setLightboxImage(item)}
+          onClose={() => setLightboxImage(null)}
+          onDownload={(src, name) => triggerMediaDownload(src, name)}
+          onShareMedia={(src, type) => {
+            const snapshot = createCleanMediaSnapshot(type, src);
+            if (!snapshot) return;
+            setCleanMedia(snapshot.type, snapshot.src);
+            setSharePhotoResult(null);
+            setShareSelectedUids([]);
+            setSharePhotoTarget({ src: snapshot.src, type: snapshot.type, name: '' });
+          }}
+          onShareToStatus={async (src, type) => {
+            const snapshot = createCleanMediaSnapshot(type, src);
+            if (!snapshot) {
+              throw new Error('Selected media is unavailable.');
+            }
+            await publishCleanMediaToStatus(snapshot);
+            setChatSecurityToast(
+              snapshot.type === 'video'
+                ? 'Video posted to your 24-hour Status!'
+                : 'Photo posted to your 24-hour Status!'
+            );
+          }}
+        />
+      </SafeRenderBoundary>
 
       {/* Forward Message Modal */}
       {forwardMsg && (
@@ -12094,7 +12447,7 @@ export function ChatWorkspace() {
                       await sendMessage({
                         chatId: chat.chatId,
                         chatType: 'direct',
-                        participantIds: chat.participantIds,
+                        participantIds: Array.isArray(chat?.participantIds) ? chat.participantIds : [],
                         text: forwardMsg.originalText,
                         forwardedFrom: forwardMsg.senderName,
                       });
@@ -12122,27 +12475,29 @@ export function ChatWorkspace() {
       {scheduleModalNode}
       {tajTributeModalNode}
 
-      <PkLiveLocationModal
-        open={liveLocationModalState.open}
-        onClose={() => setLiveLocationModalState({ open: false })}
-        initialLat={liveLocationModalState.initialLat}
-        initialLng={liveLocationModalState.initialLng}
-        initialLabel={liveLocationModalState.initialLabel}
-        initialMode={liveLocationModalState.initialMode}
-        chatId={currentChatId || undefined}
-        sharedWith={
-          (
-            groupChats.find((g) => g.groupId === currentChatId)?.memberIds ||
-            directChats.find((c) => c.chatId === currentChatId)?.participantIds ||
-            []
-          ).filter((pid) => pid && pid !== userProfile?.uid)
-        }
-        userId={userProfile?.uid}
-        userName={userProfile?.fullName}
-        onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
-          sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
-        }
-      />
+      <SafeRenderBoundary compact label="Live Location">
+        <PkLiveLocationModal
+          open={liveLocationModalState.open}
+          onClose={() => setLiveLocationModalState({ open: false })}
+          initialLat={liveLocationModalState.initialLat}
+          initialLng={liveLocationModalState.initialLng}
+          initialLabel={liveLocationModalState.initialLabel}
+          initialMode={liveLocationModalState.initialMode}
+          chatId={currentChatId || undefined}
+          sharedWith={
+            (
+              groupChats.find((g) => g.groupId === currentChatId)?.memberIds ||
+              directChats.find((c) => c.chatId === currentChatId)?.participantIds ||
+              []
+            ).filter((pid) => pid && pid !== userProfile?.uid)
+          }
+          userId={userProfile?.uid}
+          userName={userProfile?.fullName}
+          onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
+            sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
+          }
+        />
+      </SafeRenderBoundary>
 
       {/* Mutual Consent Confirmation Modal for Blurred Sensitive Media */}
       {consentPromptMsg && (
@@ -12758,12 +13113,18 @@ export function ChatWorkspace() {
                         const targetUid = contactProfileTarget?.uid || activePartner?.uid || '';
                         const targetOnline =
                           userSettings?.lastSeenVisible !== false &&
-                          (Boolean(targetUid && onlineUserIds.includes(targetUid)) ||
+                          (Boolean(
+                            targetUid &&
+                              Array.isArray(onlineUserIds) &&
+                              onlineUserIds.includes(targetUid)
+                          ) ||
                             Boolean(rtdbPartnerPresence?.online) ||
                             Boolean(activePartner?.isOnline));
                         const targetLastSeen =
                           userSettings?.lastSeenVisible !== false
-                            ? (targetUid ? lastSeenByUid[targetUid] : undefined) ||
+                            ? (targetUid && lastSeenByUid && typeof lastSeenByUid === 'object'
+                                ? lastSeenByUid[targetUid]
+                                : undefined) ||
                               rtdbPartnerPresence?.lastSeenMs
                             : undefined;
                         if (contactProfileTarget?.about) return contactProfileTarget.about;
@@ -12775,7 +13136,7 @@ export function ChatWorkspace() {
                   </>
                 ) : (
                   <p className="text-[12px] text-[#0284C7] dark:text-[#38BDF8] font-medium">
-                    {activeGroupChat?.memberIds.length || 1} participants
+                    {Array.isArray(activeGroupChat?.memberIds) ? activeGroupChat.memberIds.length : 1} participants
                   </p>
                 )}
               </div>
@@ -13212,17 +13573,19 @@ export function ChatWorkspace() {
       )}
 
       {/* 4-Column Chat "+" Attachment Modals (Contact Sharing, Order, Catalog, Quick Replies, Event) */}
-      <ChatAttachmentSheetModal
-        mode={attachModalMode}
-        onClose={() => setAttachModalMode(null)}
-        uid={userProfile?.uid || ''}
-        contacts={contacts}
-        directoryProfiles={directoryProfiles}
-        directChats={directChats}
-        emergencyContacts={emergencyContacts}
-        onSendMessageText={handleSendAttachmentText}
-        onInsertDraftText={(draft) => setMessageInput(draft)}
-      />
+      <SafeRenderBoundary compact label="Chat Attachments">
+        <ChatAttachmentSheetModal
+          mode={attachModalMode}
+          onClose={() => setAttachModalMode(null)}
+          uid={userProfile?.uid || ''}
+          contacts={contacts}
+          directoryProfiles={directoryProfiles}
+          directChats={directChats}
+          emergencyContacts={emergencyContacts}
+          onSendMessageText={handleSendAttachmentText}
+          onInsertDraftText={(draft) => setMessageInput(draft)}
+        />
+      </SafeRenderBoundary>
 
       {/* Edit Sent Message Modal */}
       {editingMsg && (

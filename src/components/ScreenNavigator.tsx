@@ -51,6 +51,7 @@ import {
   getActivePendingRemindersCount,
 } from '../lib/rememberReminders';
 import { OFFICIAL_READ_CHANGED_EVENT, getReadOfficialIds } from '../lib/officialInboxEngine';
+import { SafeRenderBoundary } from './ErrorBoundary';
 
 const PRIMARY_NAV: Array<{
   id: ScreenId;
@@ -124,8 +125,28 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
   const [sosFeedbackToast, setSosFeedbackToast] = useState<string | null>(null);
   const quickMenuRef = useRef<HTMLDivElement | null>(null);
   const swipeStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
+  const mountedRef = useRef(true);
+  const pendingTimersRef = useRef<number[]>([]);
   const isOnline = useOnlineStatus();
   const { t } = useAppI18n();
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      pendingTimersRef.current.forEach((id) => window.clearTimeout(id));
+      pendingTimersRef.current = [];
+    };
+  }, []);
+
+  const scheduleSafeTimeout = (fn: () => void, ms: number) => {
+    const id = window.setTimeout(() => {
+      pendingTimersRef.current = pendingTimersRef.current.filter((tId) => tId !== id);
+      if (mountedRef.current) fn();
+    }, ms);
+    pendingTimersRef.current.push(id);
+    return id;
+  };
 
   const SWIPEABLE_SCREENS: ScreenId[] = ['chat_list', 'status_updates', 'audio_call'];
   const isFullScreenMobileChat =
@@ -176,7 +197,9 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
   const unreadDisasterAlertsCount = React.useMemo(() => {
     void officialReadTick;
     const readSet = new Set(getReadOfficialIds(userProfile?.uid));
-    return disasterAlerts.filter((a) => !readSet.has(`disaster_${a.alertId}`)).length;
+    return (Array.isArray(disasterAlerts) ? disasterAlerts : []).filter(
+      (a) => a && a.alertId && !readSet.has(`disaster_${a.alertId}`)
+    ).length;
   }, [disasterAlerts, officialReadTick, userProfile?.uid]);
 
   useEffect(() => {
@@ -216,7 +239,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
         pendingCall;
       setDialPadModeActive(false);
       setActiveScreen(callType === 'video' ? 'video_call' : 'audio_call');
-      window.setTimeout(() => {
+      scheduleSafeTimeout(() => {
         window.dispatchEvent(new CustomEvent('pkchat-start-outgoing-call', { detail: pendingCall }));
       }, 40);
     };
@@ -280,7 +303,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
       win.__pkPendingOutgoingCall = pendingCall;
       setDialPadModeActive(false);
       setActiveScreen(normalizedType === 'video' ? 'video_call' : 'audio_call');
-      window.setTimeout(() => {
+      scheduleSafeTimeout(() => {
         window.dispatchEvent(new CustomEvent('pkchat-start-outgoing-call', { detail: pendingCall }));
       }, 40);
     };
@@ -361,8 +384,9 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
   }, [quickMenuOpen]);
 
   const showTemporarySosToast = (msg: string) => {
+    if (!mountedRef.current) return;
     setSosFeedbackToast(msg);
-    window.setTimeout(() => {
+    scheduleSafeTimeout(() => {
       setSosFeedbackToast((curr) => (curr === msg ? null : curr));
     }, 5200);
   };
@@ -772,23 +796,37 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
         </div>
       )}
 
-      <GlobalSecurityOverlay />
-      <EmergencySosIncomingOverlay />
-      <IncomingCallOverlay />
-      <RememberDueOverlay />
-      <RememberModal
-        open={rememberModalOpen}
-        userId={userProfile?.uid || 'local_user'}
-        draft={rememberDraft}
-        onClose={() => setRememberModalOpen(false)}
-        onSaved={() => setPendingRemindersCount(getActivePendingRemindersCount(userProfile?.uid))}
-      />
-      <StoreDownloadModal open={storeOpen} onClose={() => setStoreOpen(false)} />
-      <QrCodeModal
-        open={Boolean(qrModalTab)}
-        initialTab={qrModalTab || 'my_code'}
-        onClose={() => setQrModalTab(null)}
-      />
+      <SafeRenderBoundary compact label="Security Overlay" fallback={null}>
+        <GlobalSecurityOverlay />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Emergency Alert">
+        <EmergencySosIncomingOverlay />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Incoming Call">
+        <IncomingCallOverlay />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Reminder Alert" fallback={null}>
+        <RememberDueOverlay />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Remember Modal" fallback={null}>
+        <RememberModal
+          open={rememberModalOpen}
+          userId={userProfile?.uid || 'local_user'}
+          draft={rememberDraft}
+          onClose={() => setRememberModalOpen(false)}
+          onSaved={() => setPendingRemindersCount(getActivePendingRemindersCount(userProfile?.uid))}
+        />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Store Download" fallback={null}>
+        <StoreDownloadModal open={storeOpen} onClose={() => setStoreOpen(false)} />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="QR Code" fallback={null}>
+        <QrCodeModal
+          open={Boolean(qrModalTab)}
+          initialTab={qrModalTab || 'my_code'}
+          onClose={() => setQrModalTab(null)}
+        />
+      </SafeRenderBoundary>
 
       {/* Main Workspace with Desktop Sidebar + Viewport (no stacking trap so full-screen overlays cover 100vw x 100vh) */}
       <div className="relative flex-1 flex max-w-[1440px] w-full mx-auto">

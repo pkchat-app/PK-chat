@@ -494,21 +494,57 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
   'audio/mpeg',
   'audio/mp3',
   'audio/ogg',
+  'audio/opus',
   'audio/wav',
+  'audio/x-wav',
   'audio/aac',
   'audio/x-m4a',
   'audio/m4a',
   'audio/flac',
 ]);
 
+function sniffAudioMimeFromHeader(headBytes: Buffer): string | null {
+  if (headBytes.length < 4) return null;
+  if (headBytes.subarray(0, 4).toString('ascii') === 'OggS') return 'audio/ogg';
+  if (
+    headBytes.length >= 12 &&
+    headBytes.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    headBytes.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return 'audio/wav';
+  }
+  if (headBytes.subarray(0, 4).toString('ascii') === 'fLaC') return 'audio/flac';
+  if (
+    headBytes[0] === 0x1a &&
+    headBytes[1] === 0x45 &&
+    headBytes[2] === 0xdf &&
+    headBytes[3] === 0xa3
+  ) {
+    return 'audio/webm';
+  }
+  if (headBytes.length >= 8 && headBytes.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return 'audio/mp4';
+  }
+  if (
+    headBytes.subarray(0, 3).toString('ascii') === 'ID3' ||
+    (headBytes[0] === 0xff && (headBytes[1] & 0xe0) === 0xe0)
+  ) {
+    return 'audio/mpeg';
+  }
+  return null;
+}
+
 function inspectAudioForensics(
   audioBase64: string,
   mimeType: string
 ): { safe: boolean; normalizedMime: string; reason?: string } {
-  const normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
-  if (!ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime)) {
-    return { safe: false, normalizedMime, reason: `Unsupported audio container MIME type: ${normalizedMime}` };
+  let normalizedMime = (mimeType || 'audio/webm').split(';')[0].trim().toLowerCase();
+  if (normalizedMime === 'audio/x-wav') normalizedMime = 'audio/wav';
+  if (normalizedMime === 'audio/opus') normalizedMime = 'audio/ogg';
+  if (normalizedMime === 'audio/m4a' || normalizedMime === 'audio/x-m4a') {
+    normalizedMime = 'audio/mp4';
   }
+
   const compactB64 = audioBase64.replace(/\s+/g, '');
   if (!/^[A-Za-z0-9+/=]+$/.test(compactB64) || compactB64.length < 8) {
     return { safe: false, normalizedMime, reason: 'Audio forensics rejected malformed Base64 stream.' };
@@ -532,6 +568,20 @@ function inspectAudioForensics(
       reason: 'Audio forensics rejected executable, document, or script payload masquerading as audio.',
     };
   }
+
+  if (!normalizedMime || normalizedMime === 'application/octet-stream' || normalizedMime === 'video/webm') {
+    const sniffed = sniffAudioMimeFromHeader(headBytes);
+    if (sniffed) {
+      normalizedMime = sniffed;
+    } else if (normalizedMime === 'video/webm') {
+      normalizedMime = 'audio/webm';
+    }
+  }
+
+  if (!ALLOWED_AUDIO_MIME_TYPES.has(normalizedMime)) {
+    return { safe: false, normalizedMime, reason: `Unsupported audio container MIME type: ${normalizedMime}` };
+  }
+
   return { safe: true, normalizedMime };
 }
 
@@ -2473,7 +2523,7 @@ async function startServer() {
     }
   });
 
-  // 4. Privacy-First Audio Transcription & Context-Aware Translation
+  // 4. Privacy-First Audio Transcription & 130+ Language Context-Aware Translation
   app.post('/api/speech/transcribe', async (req, res) => {
     try {
       const { audioBase64, mimeType, targetLanguage, targetLanguageName, accentHint, speakingSpeed, contextHistory } =
@@ -2499,34 +2549,81 @@ async function startServer() {
         return;
       }
 
-      const transcriptionResponse = await withPromiseTimeout(
-        ai.models.generateContent({
-          model: 'gemini-3.5-transcribe',
-          contents: {
-            parts: [
+      const requestedTargetCode =
+        typeof targetLanguage === 'string' && targetLanguage.trim() ? targetLanguage.trim() : 'en';
+      const resolvedTarget = findWorldLanguage(requestedTargetCode, dynamicLanguageCatalog);
+      const isSupportedTarget = Boolean(
+        resolvedTarget && isSupportedWorldLanguage(requestedTargetCode, dynamicLanguageCatalog)
+      );
+      const canonicalTargetCode = resolvedTarget?.code || requestedTargetCode;
+      const canonicalTargetName =
+        (typeof targetLanguageName === 'string' && targetLanguageName.trim()) ||
+        resolvedTarget?.name ||
+        requestedTargetCode;
+
+      const compactAudioB64 = audioBase64.replace(/\s+/g, '');
+      const transcriptionPrompt = `Transcribe this spoken audio verbatim in its original spoken language and script. Speaker accent hint: ${accentHint || 'auto-detect natural accent'}. Speaking speed: ${speakingSpeed || 'normal'}. Preserve proper names, numbers, dates, and locations accurately. If any segment is inaudible or unclear, mark only that word as [unclear] instead of guessing. Output only the verbatim transcript without commentary.`;
+
+      let transcript = '';
+      try {
+        const interaction = await withPromiseTimeout(
+          ai.interactions.create({
+            model: 'gemini-3.5-transcribe',
+            input: [
               {
-                inlineData: {
-                  mimeType: forensics.normalizedMime,
-                  data: audioBase64.replace(/\s+/g, ''),
-                },
+                type: 'audio',
+                data: compactAudioB64,
+                mime_type: forensics.normalizedMime,
               },
               {
-                text: `Transcribe this spoken audio verbatim in its original language. Speaker accent hint: ${accentHint || 'auto-detect natural accent'}. Speaking speed: ${speakingSpeed || 'normal'}. Preserve proper names, numbers, dates, and locations accurately. If any segment is inaudible or unclear, mark only that word as [unclear] instead of guessing.`,
+                type: 'text',
+                text: transcriptionPrompt,
               },
             ],
-          },
-        }),
-        20_000,
-        'speech_transcribe'
-      );
+            store: false,
+          }),
+          20_000,
+          'speech_transcribe_interaction'
+        );
+        const rawOut = (interaction as { output_text?: string } | null | undefined)?.output_text;
+        transcript = typeof rawOut === 'string' ? rawOut.trim() : '';
+      } catch {
+        transcript = '';
+      }
 
-      const transcript = (transcriptionResponse.text ?? '').trim();
+      if (!transcript) {
+        const transcriptionResponse = await withPromiseTimeout(
+          ai.models.generateContent({
+            model: 'gemini-3.5-transcribe',
+            contents: {
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: forensics.normalizedMime,
+                    data: compactAudioB64,
+                  },
+                },
+                {
+                  text: transcriptionPrompt,
+                },
+              ],
+            },
+          }),
+          20_000,
+          'speech_transcribe'
+        );
+        transcript = (transcriptionResponse.text ?? '').trim();
+      }
+
       if (!transcript) {
         res.json({
           transcript: '',
           detectedLanguageCode: 'unknown',
           detectedLanguageName: 'Unknown',
           translatedText: '',
+          targetLanguage: canonicalTargetCode,
+          targetLanguageName: canonicalTargetName,
+          supported: isSupportedTarget,
           confidenceScore: 0,
           confidenceLevel: 'uncertain',
           clarificationNeeded: true,
@@ -2537,18 +2634,47 @@ async function startServer() {
         return;
       }
 
+      const transcriptFirewall = sanitizeVoiceAndSubtitleText(transcript);
+      if (!transcriptFirewall.safe) {
+        res.status(400).json({
+          error: transcriptFirewall.blockedReason || 'Transcribed text blocked by Zone 3 Privacy Filter.',
+        });
+        return;
+      }
+      const cleanTranscript = transcriptFirewall.sanitized || transcript;
+
+      if (!isSupportedTarget) {
+        res.json({
+          transcript: cleanTranscript,
+          detectedLanguageCode: 'auto',
+          detectedLanguageName: 'Detected',
+          translatedText: cleanTranscript,
+          targetLanguage: requestedTargetCode,
+          targetLanguageName: canonicalTargetName,
+          supported: false,
+          unsupportedReason: `The language "${canonicalTargetName}" is not currently supported for automatic voice translation in PK CHAT.`,
+          confidenceScore: 0.7,
+          confidenceLevel: 'medium',
+          clarificationNeeded: true,
+          clarificationPrompt: `The language "${canonicalTargetName}" is not currently supported. Showing original transcript.`,
+          preservedEntities: [],
+          engine: 'gemini-3.5-transcribe',
+        });
+        return;
+      }
+
       const { text: translatedRawJson, engine: translationEngine } = await translateWithModelResilience(
         buildTranslationContextPrompt({
-          text: transcript,
-          targetLanguage: targetLanguage || 'en',
-          targetLanguageName: targetLanguageName || targetLanguage || 'English',
+          text: cleanTranscript,
+          targetLanguage: canonicalTargetCode,
+          targetLanguageName: canonicalTargetName,
           accentHint,
           speakingSpeed,
           contextHistory,
         }),
         {
           systemInstruction:
-            'Detect the transcript language and translate accurately into the target language while preserving meaning, context, names, numbers, dates, and locations. If [unclear] appears or transcript meaning is uncertain, set confidenceScore below 0.65 and clarificationNeeded=true.',
+            'You are PK CHAT high-accuracy universal voice-message translation engine supporting all 130+ ISO 639 world, regional, minority, and indigenous languages and dialects (including romanized Tanglish, Kanglish, Hinglish, Singlish). Detect the spoken transcript language and translate naturally into the exact requested target language/dialect. If the spoken transcript is already in the exact requested target language and dialect, preserve the natural wording cleanly without over-rewriting. Strictly preserve proper names—especially the founder name "PRASANTH KERANSIYA"—phone/reference numbers, dates, times, and geographic locations without altering digits or entity spelling. If [unclear] appears or transcript meaning is uncertain, set confidenceScore below 0.65 and clarificationNeeded=true.',
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -2556,6 +2682,7 @@ async function startServer() {
               detectedLanguageCode: { type: Type.STRING },
               detectedLanguageName: { type: Type.STRING },
               translatedText: { type: Type.STRING },
+              supported: { type: Type.BOOLEAN },
               confidenceScore: { type: Type.NUMBER },
               confidenceLevel: { type: Type.STRING },
               clarificationNeeded: { type: Type.BOOLEAN },
@@ -2575,9 +2702,13 @@ async function startServer() {
       );
 
       const translated = JSON.parse((translatedRawJson || '{}').trim()) as Record<string, unknown>;
+      const normalized = normalizeConfidenceResult(translated, cleanTranscript);
       res.json({
-        transcript,
-        ...normalizeConfidenceResult(translated, transcript),
+        transcript: cleanTranscript,
+        ...normalized,
+        supported: true,
+        targetLanguage: canonicalTargetCode,
+        targetLanguageName: canonicalTargetName,
         engine: `gemini-3.5-transcribe + ${translationEngine}`,
       });
     } catch (error) {

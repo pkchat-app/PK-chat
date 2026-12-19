@@ -1507,6 +1507,7 @@ export function subscribeStatusesFromSupabase(handlers: {
 }
 
 function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | null {
+  if (!row || typeof row !== 'object') return null;
   const messageId = String(row.message_id || row.id || '').trim();
   const chatId = String(row.chat_id || '').trim();
   const senderId = String(row.sender_id || '').trim();
@@ -1891,10 +1892,49 @@ export async function publishMessageToSupabaseDetailed(msg: {
   }
 
   const client = getSupabaseClient();
-  const { data: sessionData, error: sessionError } = await client.auth
-    .getSession()
-    .catch((err) => ({ data: null, error: err }));
-  const sessionUid = sessionData?.session?.user?.id || '';
+  const resolveSessionUid = async (forceRefresh = false): Promise<{
+    sessionUid: string;
+    sessionError: unknown;
+  }> => {
+    if (forceRefresh) {
+      const { data: refreshed, error: refreshErr } = await client.auth
+        .refreshSession()
+        .catch((err) => ({ data: null, error: err }));
+      return {
+        sessionUid: refreshed?.session?.user?.id || '',
+        sessionError: refreshErr || null,
+      };
+    }
+    const { data: sessionData, error: sessionErr } = await client.auth
+      .getSession()
+      .catch((err) => ({ data: null, error: err }));
+    const existingSession = sessionData?.session;
+    const nowSec = Math.floor(Date.now() / 1000);
+    const expiresAt = typeof existingSession?.expires_at === 'number' ? existingSession.expires_at : 0;
+    if (existingSession && expiresAt > 0 && expiresAt - nowSec < 30) {
+      const { data: refreshed, error: refreshErr } = await client.auth
+        .refreshSession()
+        .catch((err) => ({ data: null, error: err }));
+      if (refreshed?.session?.user?.id) {
+        return { sessionUid: refreshed.session.user.id, sessionError: null };
+      }
+      if (refreshErr) {
+        return { sessionUid: existingSession.user?.id || '', sessionError: null };
+      }
+    }
+    return {
+      sessionUid: existingSession?.user?.id || '',
+      sessionError: sessionErr || null,
+    };
+  };
+
+  let { sessionUid, sessionError } = await resolveSessionUid(false);
+  if (!sessionUid && !sessionError) {
+    const refreshed = await resolveSessionUid(true);
+    sessionUid = refreshed.sessionUid;
+    sessionError = refreshed.sessionError;
+  }
+
   if (sessionError || !sessionUid) {
     return {
       ok: false,
@@ -1910,7 +1950,7 @@ export async function publishMessageToSupabaseDetailed(msg: {
       dbOk: false,
       broadcastOk: false,
       errorCode: 'AUTH_UID_MISMATCH',
-      errorMessage: `Sender ID mismatch against active session.`,
+      errorMessage: 'Sender ID mismatch against active Supabase session.',
     };
   }
 
@@ -1926,10 +1966,13 @@ export async function publishMessageToSupabaseDetailed(msg: {
       ? new Date(msg.expiresAtMs).toISOString()
       : null;
 
-  // Ensure senderId is always present in participant_ids so RLS messages_insert_sender passes cleanly
-  const normalizedParticipants = Array.from(
-    new Set([msg.senderId, ...(msg.participantIds || []).filter(Boolean)])
-  ).slice(0, 100);
+  // Ensure active sessionUid is always present in participant_ids so RLS messages_insert_sender passes cleanly
+  const cleanParticipants = (msg.participantIds || []).filter(
+    (p) => Boolean(p) && p !== 'pkchat_local_user' && p !== 'pkchat_preview_user'
+  );
+  const normalizedParticipants = Array.from(new Set([sessionUid, ...cleanParticipants]))
+    .sort()
+    .slice(0, 100);
 
   const rowPayload: SupabaseMessageRow = buildLightweightServerPayload(
     {
@@ -1937,7 +1980,7 @@ export async function publishMessageToSupabaseDetailed(msg: {
       chat_id: msg.chatId.slice(0, 128),
       chat_type: msg.chatType === 'group' ? 'group' : 'direct',
       participant_ids: normalizedParticipants,
-      sender_id: msg.senderId.slice(0, 128),
+      sender_id: sessionUid.slice(0, 128),
       sender_name: msg.senderName.slice(0, 100),
       sender_language: msg.senderLanguage.slice(0, 16),
       message_type: msg.messageType || 'text',
@@ -1949,13 +1992,99 @@ export async function publishMessageToSupabaseDetailed(msg: {
       reply_to_text: msg.replyToText ? msg.replyToText.slice(0, 300) : null,
       ...(msg.replyToSender ? { reply_to_sender: msg.replyToSender.slice(0, 100) } : {}),
       ...(msg.occasionKey ? { occasion_key: msg.occasionKey.slice(0, 64) } : {}),
-      delivered_to: [msg.senderId],
-      read_by: [msg.senderId],
+      delivered_to: [sessionUid],
+      read_by: [sessionUid],
       ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
       created_at: createdAt,
     },
     mediaSanitizeOpts
   );
+
+  const classifyDbError = (errObj: { code?: string | null; message?: string | null }): {
+    errorCode: string;
+    errorMessage: string;
+  } => {
+    const rawCode = String(errObj.code || '').trim();
+    const rawMsg = String(errObj.message || '').trim();
+    if (rawCode === '42501' || /row-level security|permission denied/i.test(rawMsg)) {
+      return {
+        errorCode: '42501',
+        errorMessage: rawMsg || 'Permission denied by row-level security policy.',
+      };
+    }
+    if (rawCode === 'PGRST301' || /jwt expired|invalid jwt|not authenticated/i.test(rawMsg)) {
+      return {
+        errorCode: 'AUTH_REQUIRED',
+        errorMessage: 'Session token expired. Please sign in and retry.',
+      };
+    }
+    if (
+      !rawCode &&
+      /failed to fetch|network|fetch|timeout|abort|econnrefused|err_internet|load failed/i.test(rawMsg)
+    ) {
+      return {
+        errorCode: 'NETWORK_ERROR',
+        errorMessage: rawMsg || 'Network connection error while sending.',
+      };
+    }
+    return {
+      errorCode: rawCode || 'DB_INSERT_FAILED',
+      errorMessage: rawMsg || 'Database insert failed.',
+    };
+  };
+
+  const insertMessageRow = async (payloadToWrite: SupabaseMessageRow) => {
+    let { error } = await client.from('messages').insert(payloadToWrite);
+    if (
+      error &&
+      (error.code === 'PGRST301' ||
+        error.code === '42501' ||
+        /jwt expired|invalid jwt/i.test(error.message || ''))
+    ) {
+      const refreshed = await resolveSessionUid(true);
+      if (refreshed.sessionUid === sessionUid) {
+        const retried = await client.from('messages').insert(payloadToWrite);
+        error = retried.error;
+      }
+    }
+    if (!error || error.code === '23505') {
+      return { ok: true as const };
+    }
+    if (error.code === '42703' || error.code === 'PGRST204') {
+      const fallbackRow = { ...payloadToWrite };
+      delete fallbackRow.reply_to_sender;
+      delete fallbackRow.occasion_key;
+      if (expiresAtIso) delete fallbackRow.expires_at;
+      const retry = await client.from('messages').insert(fallbackRow);
+      if (!retry.error || retry.error.code === '23505') {
+        return { ok: true as const };
+      }
+      return { ok: false as const, ...classifyDbError(retry.error) };
+    }
+    return { ok: false as const, ...classifyDbError(error) };
+  };
+
+  let dbOutcome: { ok: boolean; errorCode?: string; errorMessage?: string };
+  try {
+    dbOutcome = await insertMessageRow(rowPayload);
+  } catch (err) {
+    const msgText = err instanceof Error ? err.message : String(err || 'Network error');
+    dbOutcome = {
+      ok: false,
+      errorCode: 'NETWORK_ERROR',
+      errorMessage: msgText,
+    };
+  }
+
+  if (!dbOutcome.ok) {
+    return {
+      ok: false,
+      dbOk: false,
+      broadcastOk: false,
+      errorCode: dbOutcome.errorCode || 'DB_WRITE_FAILED',
+      errorMessage: dbOutcome.errorMessage || 'Message could not be saved to server.',
+    };
+  }
 
   const chatBroadcastTask = (async (): Promise<boolean> => {
     try {
@@ -1998,64 +2127,14 @@ export async function publishMessageToSupabaseDetailed(msg: {
     }
   })();
 
-  const dbWriteTask = (async (): Promise<{ ok: boolean; errorCode?: string; errorMessage?: string }> => {
-    try {
-      const { error } = await client.from('messages').insert(rowPayload);
-      if (!error || error.code === '23505') {
-        return { ok: true };
-      }
-      if (error.code === '42703' || error.code === 'PGRST204') {
-        const fallbackRow = { ...rowPayload };
-        delete fallbackRow.reply_to_sender;
-        delete fallbackRow.occasion_key;
-        if (expiresAtIso) delete fallbackRow.expires_at;
-        const retry = await client.from('messages').insert(fallbackRow);
-        if (!retry.error || retry.error.code === '23505') {
-          return { ok: true };
-        }
-        return {
-          ok: false,
-          errorCode: String(retry.error.code || 'DB_INSERT_FAILED'),
-          errorMessage: retry.error.message || 'Database insert failed.',
-        };
-      }
-      return {
-        ok: false,
-        errorCode: String(error.code || 'DB_INSERT_FAILED'),
-        errorMessage: error.message || 'Database insert failed.',
-      };
-    } catch (err) {
-      const msgText = err instanceof Error ? err.message : String(err || 'Network error');
-      return {
-        ok: false,
-        errorCode: 'NETWORK_ERROR',
-        errorMessage: msgText,
-      };
-    }
-  })();
-
-  const [chatRes, inboxRes, dbRes] = await Promise.allSettled([
-    chatBroadcastTask,
-    inboxBroadcastTask,
-    dbWriteTask,
-  ]);
+  const [chatRes, inboxRes] = await Promise.allSettled([chatBroadcastTask, inboxBroadcastTask]);
   const chatOk = chatRes.status === 'fulfilled' && chatRes.value;
   const inboxOk = inboxRes.status === 'fulfilled' && inboxRes.value;
-  const dbOutcome =
-    dbRes.status === 'fulfilled'
-      ? dbRes.value
-      : { ok: false, errorCode: 'NETWORK_ERROR', errorMessage: 'Database request rejected.' };
 
   return {
-    ok: dbOutcome.ok,
-    dbOk: dbOutcome.ok,
+    ok: true,
+    dbOk: true,
     broadcastOk: chatOk || inboxOk,
-    ...(dbOutcome.ok
-      ? {}
-      : {
-          errorCode: dbOutcome.errorCode || 'DB_WRITE_FAILED',
-          errorMessage: dbOutcome.errorMessage || 'Message could not be saved to server.',
-        }),
   };
 }
 
@@ -2777,12 +2856,14 @@ export function subscribeChatMessagesFromSupabase(
   const safeFilterChatId = String(chatId || '').trim().replace(/[^a-zA-Z0-9_:@.-]/g, '');
   const sharedTopic = `pkchat:chat:${safeChatId}`;
   const client = getSupabaseClient();
+  let disposed = false;
   let activeViewerUid =
     viewerUid && viewerUid !== 'pkchat_local_user' ? viewerUid.trim() : '';
 
   void client.auth
     .getSession()
     .then(({ data }) => {
+      if (disposed) return;
       const sessionUid = data?.session?.user?.id || '';
       if (sessionUid && sessionUid !== 'pkchat_local_user') {
         activeViewerUid = sessionUid;
@@ -2802,13 +2883,13 @@ export function subscribeChatMessagesFromSupabase(
   };
 
   const handleIncomingMessage = (mapped: ChatMessage | null) => {
-    if (!mapped || mapped.chatId !== chatId) return;
+    if (disposed || !mapped || mapped.chatId !== chatId) return;
     if (!isAuthorizedParticipant(mapped.senderId, mapped.participantIds)) return;
     onMessage(mapped);
   };
 
   const handleReceiptPayload = (raw: Record<string, unknown>) => {
-    if (!onReadReceipt || !activeViewerUid) return;
+    if (disposed || !onReadReceipt || !activeViewerUid || !raw || typeof raw !== 'object') return;
     const messageId = String(raw.message_id || raw.id || '').trim();
     if (!messageId) return;
     const participantIds = Array.isArray(raw.participant_ids)
@@ -2827,14 +2908,14 @@ export function subscribeChatMessagesFromSupabase(
     onReadReceipt({ messageId, deliveredTo, readBy });
   };
   const handleActivityPayload = (raw: Record<string, unknown>) => {
-    if (!onActivity || !activeViewerUid) return;
+    if (disposed || !onActivity || !activeViewerUid || !raw || typeof raw !== 'object') return;
     const parsed = parseChatActivityPayload(raw);
     if (parsed && parsed.chatId === chatId && parsed.userId !== activeViewerUid) {
       onActivity(parsed);
     }
   };
   const handleMutationPayload = (raw: Record<string, unknown>) => {
-    if (!onMessageMutation || !activeViewerUid) return;
+    if (disposed || !onMessageMutation || !activeViewerUid || !raw || typeof raw !== 'object') return;
     const parsed = parseMessageMutationPayload(raw);
     if (!parsed || parsed.chatId !== chatId) return;
     if (
@@ -2860,7 +2941,8 @@ export function subscribeChatMessagesFromSupabase(
         filter: `chat_id=eq.${safeFilterChatId}`,
       },
       (payload) => {
-        const mapped = mapSupabaseRowToChatMessage((payload.new || {}) as SupabaseMessageRow);
+        if (disposed) return;
+        const mapped = mapSupabaseRowToChatMessage((payload?.new || {}) as SupabaseMessageRow);
         handleIncomingMessage(mapped);
       }
     )
@@ -2873,9 +2955,9 @@ export function subscribeChatMessagesFromSupabase(
         filter: `chat_id=eq.${safeFilterChatId}`,
       },
       (payload) => {
-        if (!activeViewerUid) return;
-        const nextRow = (payload.new || {}) as Record<string, unknown>;
-        const oldRow = (payload.old || {}) as Record<string, unknown>;
+        if (disposed || !activeViewerUid) return;
+        const nextRow = (payload?.new || {}) as Record<string, unknown>;
+        const oldRow = (payload?.old || {}) as Record<string, unknown>;
         handleReceiptPayload(nextRow);
         if (onMessageMutation) {
           const messageId = String(nextRow.message_id || nextRow.id || '').trim();
@@ -2939,7 +3021,6 @@ export function subscribeChatMessagesFromSupabase(
       });
     });
 
-  let disposed = false;
   const handleChannelStatus = (status: string, tag: string) => {
     if (disposed) return;
     if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
@@ -3026,6 +3107,7 @@ export function subscribeAllUserMessagesFromSupabase(
   const client = getSupabaseClient();
   const inboxTopic = `pkchat:inbox:${safeUid}`;
 
+  let disposed = false;
   const belongsToUser = (mapped: ChatMessage | null): mapped is ChatMessage => {
     if (!mapped) return false;
     if (mapped.senderId === cleanUid) return true;
@@ -3033,7 +3115,7 @@ export function subscribeAllUserMessagesFromSupabase(
   };
 
   const handleReceiptPayload = (raw: Record<string, unknown>) => {
-    if (!onReadReceipt) return;
+    if (disposed || !onReadReceipt || !raw || typeof raw !== 'object') return;
     const messageId = String(raw.message_id || raw.id || '').trim();
     if (!messageId) return;
     const participantIds = Array.isArray(raw.participant_ids)
@@ -3053,7 +3135,7 @@ export function subscribeAllUserMessagesFromSupabase(
   };
 
   const handleMutationPayload = (raw: Record<string, unknown>) => {
-    if (!onMessageMutation) return;
+    if (disposed || !onMessageMutation || !raw || typeof raw !== 'object') return;
     const parsed = parseMessageMutationPayload(raw);
     if (!parsed) return;
     if (
@@ -3077,7 +3159,8 @@ export function subscribeAllUserMessagesFromSupabase(
         table: 'messages',
       },
       (payload) => {
-        const mapped = mapSupabaseRowToChatMessage((payload.new || {}) as SupabaseMessageRow);
+        if (disposed) return;
+        const mapped = mapSupabaseRowToChatMessage((payload?.new || {}) as SupabaseMessageRow);
         if (belongsToUser(mapped)) onMessage(mapped);
       }
     )
@@ -3089,8 +3172,9 @@ export function subscribeAllUserMessagesFromSupabase(
         table: 'messages',
       },
       (payload) => {
-        const nextRow = (payload.new || {}) as Record<string, unknown>;
-        const oldRow = (payload.old || {}) as Record<string, unknown>;
+        if (disposed) return;
+        const nextRow = (payload?.new || {}) as Record<string, unknown>;
+        const oldRow = (payload?.old || {}) as Record<string, unknown>;
         handleReceiptPayload(nextRow);
         if (onMessageMutation) {
           const messageId = String(nextRow.message_id || nextRow.id || '').trim();
@@ -3133,7 +3217,6 @@ export function subscribeAllUserMessagesFromSupabase(
       }
     );
 
-  let disposed = false;
   const handleInboxStatus = (status: string, tag: string) => {
     if (disposed) return;
     if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
@@ -3152,15 +3235,17 @@ export function subscribeAllUserMessagesFromSupabase(
       config: { broadcast: { self: false } },
     })
     .on('broadcast', { event: 'new-message' }, (payload) => {
-      const mapped = mapSupabaseRowToChatMessage((payload.payload || {}) as SupabaseMessageRow);
+      if (disposed) return;
+      const mapped = mapSupabaseRowToChatMessage((payload?.payload || {}) as SupabaseMessageRow);
       if (belongsToUser(mapped)) onMessage(mapped);
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
-      handleReceiptPayload((payload.payload || {}) as Record<string, unknown>);
+      if (disposed) return;
+      handleReceiptPayload((payload?.payload || {}) as Record<string, unknown>);
     })
     .on('broadcast', { event: 'chat-activity' }, (payload) => {
-      if (!onActivity) return;
-      const parsed = parseChatActivityPayload((payload.payload || {}) as Record<string, unknown>);
+      if (disposed || !onActivity) return;
+      const parsed = parseChatActivityPayload((payload?.payload || {}) as Record<string, unknown>);
       if (parsed && parsed.userId !== cleanUid) {
         onActivity(parsed);
       }
@@ -3576,6 +3661,7 @@ function normalizeCallStatus(raw?: string | null): CallRecord['status'] {
 }
 
 export function mapSupabaseRowToCallRecord(row: SupabaseCallRow): CallRecord | null {
+  if (!row || typeof row !== 'object') return null;
   const callId = String(row.call_id || row.id || '').trim();
   const callerId = String(row.caller_id || '').trim();
   if (!callId || !callerId) return null;
@@ -3890,11 +3976,13 @@ export function subscribeUserCallSignalsFromSupabase(
   const channelsToRemove: RealtimeChannel[] = [];
   const topicsToDelete: string[] = [topic];
 
+  let disposed = false;
   const attachBroadcastListeners = (ch: RealtimeChannel): RealtimeChannel => {
     let cur = ch;
     for (const eventName of ALL_CALL_SIGNAL_EVENTS) {
       cur = cur.on('broadcast', { event: eventName }, (msg) => {
-        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (disposed) return;
+        const payload = (msg?.payload || {}) as SupabaseCallSignalPayload;
         if (!payload.callId || !payload.senderId || payload.senderId === uid) return;
         const record = mapSupabaseSignalToCallRecord(eventName, payload, uid);
         onSignal(eventName, payload, record);
@@ -3903,7 +3991,6 @@ export function subscribeUserCallSignalsFromSupabase(
     return cur;
   };
 
-  let disposed = false;
   const handleCallSignalStatus = (status: string, tag: string) => {
     if (disposed) return;
     if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
@@ -3947,6 +4034,7 @@ export function subscribeUserCallSignalsFromSupabase(
       'postgres_changes',
       { event: '*', schema: 'public', table: 'calls' },
       (change) => {
+        if (disposed) return;
         if (change.eventType !== 'INSERT' && change.eventType !== 'UPDATE') return;
         const record = mapSupabaseRowToCallRecord((change.new || {}) as SupabaseCallRow);
         if (!record) return;

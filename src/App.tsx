@@ -3,26 +3,52 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useEffect, useState } from 'react';
+import React, { Suspense, useEffect, useState } from 'react';
 import { PkChatProvider, usePkChat } from './context/PkChatContext';
 import { OnboardingFlow } from './components/OnboardingFlow';
 import { ScreenNavigator } from './components/ScreenNavigator';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { CallsView } from './components/CallsView';
-import { SafetyAndDisasterView } from './components/SafetyAndDisasterView';
-import { SettingsAndBillingView } from './components/SettingsAndBillingView';
-import { AdminDashboardView } from './components/AdminDashboardView';
-import { StatusUpdatesView } from './components/StatusUpdatesView';
 import { AppLockOverlay } from './components/AppLockOverlay';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { SecurityShieldOverlay } from './components/SecurityShieldOverlay';
-import { ErrorBoundary, SafeRenderBoundary } from './components/ErrorBoundary';
-import { PKChatMirrorApp } from './components/PKChatMirrorApp';
+import {
+  ClassicBlueRouteLoadingCard,
+  ErrorBoundary,
+  SafeRenderBoundary,
+  lazyWithRetry,
+} from './components/ErrorBoundary';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
 import { AppI18nProvider } from './lib/i18n';
 import { BRAND_LOGO_URL, PK_WORLD_PEACE_WALLPAPER_URL } from './data/constants';
 import { initRemoteAppConfigSync } from './lib/remoteAppConfig';
 import { initRuntimeSelfHealShield } from './lib/runtimeSelfHealShield';
+
+const SafetyAndDisasterView = lazyWithRetry(() =>
+  import('./components/SafetyAndDisasterView').then((m) => ({
+    default: m.SafetyAndDisasterView,
+  }))
+);
+const SettingsAndBillingView = lazyWithRetry(() =>
+  import('./components/SettingsAndBillingView').then((m) => ({
+    default: m.SettingsAndBillingView,
+  }))
+);
+const AdminDashboardView = lazyWithRetry(() =>
+  import('./components/AdminDashboardView').then((m) => ({
+    default: m.AdminDashboardView,
+  }))
+);
+const StatusUpdatesView = lazyWithRetry(() =>
+  import('./components/StatusUpdatesView').then((m) => ({
+    default: m.StatusUpdatesView,
+  }))
+);
+const PKChatMirrorApp = lazyWithRetry(() =>
+  import('./components/PKChatMirrorApp').then((m) => ({
+    default: m.PKChatMirrorApp,
+  }))
+);
 
 const ONBOARDING_SCREENS = new Set([
   'splash',
@@ -36,9 +62,15 @@ function LocalizedAppShell() {
   const { appLanguage, worldLanguages } = usePkChat();
   return (
     <AppI18nProvider appLanguageCode={appLanguage} dynamicLanguages={worldLanguages}>
-      <PkChatRouter />
-      <SecurityShieldOverlay />
-      <AppUpdateBanner />
+      <SafeRenderBoundary label="PK Chat">
+        <PkChatRouter />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Security Shield" fallback={null}>
+        <SecurityShieldOverlay />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="App Update" fallback={null}>
+        <AppUpdateBanner />
+      </SafeRenderBoundary>
     </AppI18nProvider>
   );
 }
@@ -112,12 +144,20 @@ function PkChatRouter() {
   // Onboarding screens (1-7) or unauthenticated states
   if (ONBOARDING_SCREENS.has(activeScreen)) {
     // Allow viewing official disaster feeds or help even before full login if navigated directly
-    return <OnboardingFlow />;
+    return (
+      <ErrorBoundary label="PK Chat Onboarding">
+        <OnboardingFlow />
+      </ErrorBoundary>
+    );
   }
 
   // If user clicked into app screens before signing in, route cleanly to onboarding unless viewing public disaster/help screens
   if (!hasActiveSession && activeScreen !== 'disaster_alerts' && activeScreen !== 'help_support') {
-    return <OnboardingFlow />;
+    return (
+      <ErrorBoundary label="PK Chat Onboarding">
+        <OnboardingFlow />
+      </ErrorBoundary>
+    );
   }
 
   if (waitingForHydration) {
@@ -160,7 +200,9 @@ function PkChatRouter() {
             </button>
           </div>
         </div>
-        <IncomingCallOverlay />
+        <SafeRenderBoundary compact label="Incoming Call">
+          <IncomingCallOverlay />
+        </SafeRenderBoundary>
       </div>
     );
   }
@@ -172,19 +214,51 @@ function PkChatRouter() {
       case 'chat_list':
       case 'individual_chat':
       case 'group_chat':
-        return <ChatWorkspace />;
+        return (
+          <SafeRenderBoundary label="Chats Workspace">
+            <ChatWorkspace />
+          </SafeRenderBoundary>
+        );
       case 'status_updates':
-        return <StatusUpdatesView />;
+        return (
+          <SafeRenderBoundary label="Status Updates">
+            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Status Updates..." />}>
+              <StatusUpdatesView />
+            </Suspense>
+          </SafeRenderBoundary>
+        );
       case 'audio_call':
       case 'video_call':
-        return <CallsView />;
+        return (
+          <SafeRenderBoundary label="Calls & Dialer">
+            <CallsView />
+          </SafeRenderBoundary>
+        );
       case 'sos_emergency':
       case 'disaster_alerts':
-        return <SafetyAndDisasterView />;
+        return (
+          <SafeRenderBoundary label="Safety & Alerts">
+            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Safety & Alerts..." />}>
+              <SafetyAndDisasterView />
+            </Suspense>
+          </SafeRenderBoundary>
+        );
       case 'mirror_preview':
-        return <PKChatMirrorApp />;
+        return (
+          <SafeRenderBoundary label="Mobile Mirror View">
+            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Mobile Mirror View..." />}>
+              <PKChatMirrorApp />
+            </Suspense>
+          </SafeRenderBoundary>
+        );
       case 'admin_dashboard':
-        return <AdminDashboardView />;
+        return (
+          <SafeRenderBoundary label="Admin Console">
+            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Admin Console..." />}>
+              <AdminDashboardView />
+            </Suspense>
+          </SafeRenderBoundary>
+        );
       case 'translation_settings':
       case 'wallpaper_gallery':
       case 'subscription':
@@ -194,17 +268,32 @@ function PkChatRouter() {
       case 'app_lock':
       case 'help_support':
       default:
-        return <SettingsAndBillingView />;
+        return (
+          <SafeRenderBoundary label="Settings & Account">
+            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Settings..." />}>
+              <SettingsAndBillingView />
+            </Suspense>
+          </SafeRenderBoundary>
+        );
     }
   };
 
+  const renderBoundaryKey =
+    activeScreen === 'audio_call' || activeScreen === 'video_call'
+      ? 'calls_view'
+      : activeScreen;
+
   return (
-    <ScreenNavigator>
-      <SafeRenderBoundary key={activeScreen} label="PK Chat View">
-        {renderMainScreen()}
-      </SafeRenderBoundary>
-      <AppLockOverlay />
-    </ScreenNavigator>
+    <ErrorBoundary label="PK Chat Navigation">
+      <ScreenNavigator>
+        <SafeRenderBoundary key={renderBoundaryKey} label="PK Chat View">
+          {renderMainScreen()}
+        </SafeRenderBoundary>
+        <SafeRenderBoundary compact label="App Lock" fallback={null}>
+          <AppLockOverlay />
+        </SafeRenderBoundary>
+      </ScreenNavigator>
+    </ErrorBoundary>
   );
 }
 
@@ -223,7 +312,7 @@ export default function App() {
   }, []);
 
   return (
-    <ErrorBoundary>
+    <ErrorBoundary label="PK CHAT">
       <PkChatProvider>
         <LocalizedAppShell />
       </PkChatProvider>

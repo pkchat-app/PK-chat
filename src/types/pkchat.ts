@@ -208,8 +208,17 @@ export interface TranslatedMessage {
   targetUserId: string;
   participantIds: string[];
   sourceLanguage: string;
+  detectedLanguageName?: string;
   targetLanguage: string;
+  targetLanguageName?: string;
   translatedText: string;
+  transcript?: string;
+  confidenceScore?: number;
+  confidenceLevel?: TranslationConfidenceLevel;
+  clarificationNeeded?: boolean;
+  clarificationPrompt?: string;
+  supported?: boolean;
+  unsupportedReason?: string;
   engine: string;
   createdAt?: unknown;
 }

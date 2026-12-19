@@ -92,13 +92,23 @@ export function IncomingCallOverlay() {
     isSimulated: boolean;
   } | null>(null);
   const activeOsNotificationRef = useRef<Notification | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const onRingState = (ev: Event) => {
+      if (!mountedRef.current) return;
       const active = (ev as CustomEvent<{ active?: boolean }>).detail?.active;
       setRingingNow(typeof active === 'boolean' ? active : isRingingActive());
     };
     const onSimulateIncoming = (ev: Event) => {
+      if (!mountedRef.current) return;
       const detail = (ev as CustomEvent<Partial<SimulatedIncomingCall> | undefined>).detail;
       setMutedRing(false);
       setDismissedCallId(null);
@@ -111,6 +121,7 @@ export function IncomingCallOverlay() {
       });
     };
     const onNativeIncomingPush = (ev: Event) => {
+      if (!mountedRef.current) return;
       const detail = (
         ev as CustomEvent<{
           callId?: string;
@@ -141,15 +152,17 @@ export function IncomingCallOverlay() {
     };
   }, []);
 
+  const safeCallRecords = Array.isArray(callRecords) ? callRecords : [];
+  const safeContacts = Array.isArray(contacts) ? contacts : [];
   const currentUid = supabaseUser?.id || userProfile?.uid;
   const realIncomingCall = currentUid
-    ? callRecords.find((c) => isFreshIncomingCall(c, currentUid, dismissedCallId)) || null
+    ? safeCallRecords.find((c) => c && isFreshIncomingCall(c, currentUid, dismissedCallId)) || null
     : null;
 
   const matchedContact = realIncomingCall
-    ? contacts.find((c) => c.contactUid === realIncomingCall.callerId)
+    ? safeContacts.find((c) => c && c.contactUid === realIncomingCall.callerId)
     : nativePushCall?.callerId
-      ? contacts.find((c) => c.contactUid === nativePushCall.callerId)
+      ? safeContacts.find((c) => c && c.contactUid === nativePushCall.callerId)
       : null;
 
   const activeIncoming = realIncomingCall
@@ -284,11 +297,11 @@ export function IncomingCallOverlay() {
     lastRingingRef.current = null;
     if (handledCallIdsRef.current.has(prev.callId)) return;
 
-    const latestRec = callRecords.find((c) => c.callId === prev.callId);
+    const latestRec = safeCallRecords.find((c) => c && c.callId === prev.callId);
     if (!prev.isSimulated && (!latestRec || latestRec.status === 'missed' || latestRec.status === 'ended')) {
       triggerMissedCallAlertRef.current(prev);
     }
-  }, [activeIncoming, callRecords]);
+  }, [activeIncoming, safeCallRecords]);
 
   useEffect(() => {
     if (!activeCallKey) {
@@ -329,6 +342,7 @@ export function IncomingCallOverlay() {
     const missedTimer = window.setTimeout(() => {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
+      if (!mountedRef.current) return;
       const snapshot = lastRingingRef.current;
       if (incomingMetaRef.current.activeCallIsSimulated) {
         setSimulatedCall(null);

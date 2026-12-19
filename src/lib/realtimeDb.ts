@@ -471,8 +471,10 @@ export function subscribeChatTypingFromRtdb(
   const typingMap = new Map<string, number>();
   const client = getSupabaseClient();
   let expiryTimer: ReturnType<typeof setTimeout> | null = null;
+  let disposed = false;
 
   const evaluateTyping = () => {
+    if (disposed) return;
     const now = Date.now();
     for (const [uidKey, ts] of typingMap.entries()) {
       if (now - ts >= 8000) typingMap.delete(uidKey);
@@ -493,7 +495,8 @@ export function subscribeChatTypingFromRtdb(
       config: { broadcast: { self: false } },
     })
     .on('broadcast', { event: 'typing' }, (msg) => {
-      const payload = (msg.payload || {}) as { uid?: string; isTyping?: boolean };
+      if (disposed) return;
+      const payload = (msg?.payload || {}) as { uid?: string; isTyping?: boolean };
       if (!payload.uid || payload.uid === currentUid) return;
       if (payload.isTyping) {
         typingMap.set(payload.uid, Date.now());
@@ -508,6 +511,7 @@ export function subscribeChatTypingFromRtdb(
     })
     .subscribe();
   return () => {
+    disposed = true;
     if (expiryTimer) clearTimeout(expiryTimer);
     void client.removeChannel(ch);
   };
