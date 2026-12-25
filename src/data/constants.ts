@@ -189,10 +189,10 @@ export const INTEGRATION_CHECKLIST: IntegrationChecklistItem[] = [
     notes: '100% Supabase architecture with row-level security, beard-invariant eye verification storage, and Realtime sync across chats, statuses, calls, and SOS.',
   },
   {
-    area: 'Identity & Eye Verification',
-    component: 'Supabase Email OTP + Live Camera Eye Liveness & Beard-Invariant Matching',
+    area: 'Identity & Authentication',
+    component: 'Supabase Email & Password Authentication',
     status: 'configured',
-    notes: '3-step New User flow (Email OTP -> Live Eye Verification -> Phone) and instant Old User eye/email sign-in with zero gallery uploads.',
+    notes: 'Email + Password sign-in, sign-up, and Forgot Password reset with a 60-second cooldown.',
   },
   {
     area: 'Security Shield & Lockdown',

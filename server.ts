@@ -80,8 +80,8 @@ const PKCHAT_DATA_DIR = path.resolve(
 const SERVER_SUPABASE_URL = (
   process.env.SUPABASE_URL ||
   process.env.VITE_SUPABASE_URL ||
-  'https://qhyicdzlwtfhpaeglxfs.supabase.co'
-).replace(/\/+$/, '');
+  ''
+).trim().replace(/\/+$/, '');
 const SERVER_SUPABASE_SERVICE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
 
 function ensureDurableDataDir() {
@@ -8406,9 +8406,10 @@ Rules:
   // =========================================================================
   const SERVER_SUPABASE_PUBLIC_KEY = (
     process.env.SUPABASE_ANON_KEY ||
+    process.env.SUPABASE_PUBLISHABLE_KEY ||
     process.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
     process.env.VITE_SUPABASE_ANON_KEY ||
-    'sb_publishable__eLJklMSBFXq_jXt42hZvA_Xwb9MaGn'
+    ''
   ).trim();
 
   async function verifySupabaseBearerUser(
@@ -8593,6 +8594,178 @@ Rules:
         turnCount: 0,
         ttlSeconds: 60,
       });
+    }
+  });
+
+  // 1b. Group Call SFU / Room Token Provisioning (LiveKit HS256 JWT + TURN Mesh Fallback)
+  const buildDynamicIceServers = () => {
+    const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
+    ];
+    const rawTurnUrl = (process.env.TURN_URL || process.env.TURN_URLS || '').trim();
+    let turnUsername = (process.env.TURN_USERNAME || '').trim();
+    let turnCredential = (process.env.TURN_CREDENTIAL || '').trim();
+    const turnSharedSecret = (process.env.TURN_SECRET || '').trim();
+    if (turnSharedSecret && !turnCredential) {
+      const expiryUnix = Math.floor(Date.now() / 1000) + 3600;
+      turnUsername = `${expiryUnix}:${turnUsername || 'pkchat'}`;
+      turnCredential = crypto
+        .createHmac('sha1', turnSharedSecret)
+        .update(turnUsername)
+        .digest('base64');
+    }
+    let hasTurnRelay = false;
+    if (rawTurnUrl) {
+      const expandedUrls: string[] = [];
+      for (const raw of rawTurnUrl.split(',')) {
+        const u = raw.trim();
+        if (!/^(turns?|stuns?):/i.test(u)) continue;
+        expandedUrls.push(u);
+        if (/^turn:/i.test(u) && !/[?&]transport=/i.test(u)) {
+          expandedUrls.push(`${u}${u.includes('?') ? '&' : '?'}transport=udp`);
+          expandedUrls.push(`${u}${u.includes('?') ? '&' : '?'}transport=tcp`);
+        } else if (/^turns:/i.test(u) && !/[?&]transport=/i.test(u)) {
+          expandedUrls.push(`${u}${u.includes('?') ? '&' : '?'}transport=tcp`);
+        }
+      }
+      const uniqueUrls = Array.from(new Set(expandedUrls));
+      if (uniqueUrls.length > 0) {
+        const entry: { urls: string | string[]; username?: string; credential?: string } = {
+          urls: uniqueUrls.length === 1 ? uniqueUrls[0] : uniqueUrls,
+        };
+        if (turnUsername) entry.username = turnUsername;
+        if (turnCredential) entry.credential = turnCredential;
+        iceServers.push(entry);
+        hasTurnRelay = uniqueUrls.some((u) => /^turns?:/i.test(u));
+      }
+    }
+    return { iceServers, hasTurnRelay };
+  };
+
+  const base64UrlEncode = (input: string | Buffer): string =>
+    Buffer.from(input)
+      .toString('base64')
+      .replace(/=/g, '')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_');
+
+  const mintLiveKitAccessToken = (opts: {
+    apiKey: string;
+    apiSecret: string;
+    roomName: string;
+    identity: string;
+    displayName: string;
+    ttlSeconds?: number;
+  }): { token: string; expiresAtIso: string } => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const ttl = Math.max(300, Math.min(21600, opts.ttlSeconds ?? 7200));
+    const exp = nowSec + ttl;
+    const header = { alg: 'HS256', typ: 'JWT' };
+    const payload = {
+      iss: opts.apiKey,
+      sub: opts.identity,
+      name: opts.displayName,
+      nbf: nowSec - 10,
+      exp,
+      video: {
+        room: opts.roomName,
+        roomJoin: true,
+        canPublish: true,
+        canSubscribe: true,
+        canPublishData: true,
+      },
+    };
+    const signingInput = `${base64UrlEncode(JSON.stringify(header))}.${base64UrlEncode(
+      JSON.stringify(payload)
+    )}`;
+    const sig = crypto
+      .createHmac('sha256', opts.apiSecret)
+      .update(signingInput)
+      .digest();
+    return {
+      token: `${signingInput}.${base64UrlEncode(sig)}`,
+      expiresAtIso: new Date(exp * 1000).toISOString(),
+    };
+  };
+
+  app.post('/api/calls/room-token', async (req, res) => {
+    try {
+      const ip = String(req.ip || req.socket.remoteAddress || 'unknown');
+      if (!checkRateLimit(`call_room_token:${ip}`, 60, 60_000)) {
+        res.status(429).json({ error: 'Too many room token requests. Please retry shortly.' });
+        return;
+      }
+
+      const verified = await verifySupabaseBearerUser(req);
+      if (!verified.ok || !verified.uid) {
+        res.status(401).json({ error: 'Valid Supabase sign-in session required for room tokens.' });
+        return;
+      }
+
+      const body = (req.body || {}) as Record<string, unknown>;
+      const rawRoom = String(body.roomName || body.callId || '').trim();
+      const roomName = rawRoom.replace(/[^a-zA-Z0-9_:@.-]/g, '').slice(0, 128);
+      if (!roomName || roomName.length < 3) {
+        res.status(400).json({ error: 'Valid roomName or callId is required.' });
+        return;
+      }
+
+      const displayName = String(body.displayName || verified.email || 'PK Chat User')
+        .trim()
+        .slice(0, 100);
+      const callType = body.callType === 'video' ? 'video' : 'audio';
+
+      const { iceServers, hasTurnRelay } = buildDynamicIceServers();
+      const livekitUrl = (process.env.LIVEKIT_URL || '').trim();
+      const livekitKey = (process.env.LIVEKIT_API_KEY || '').trim();
+      const livekitSecret = (process.env.LIVEKIT_API_SECRET || '').trim();
+
+      if (livekitUrl && livekitKey && livekitSecret && /^wss?:\/\//i.test(livekitUrl)) {
+        const { token, expiresAtIso } = mintLiveKitAccessToken({
+          apiKey: livekitKey,
+          apiSecret: livekitSecret,
+          roomName,
+          identity: verified.uid,
+          displayName,
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          mode: 'livekit_sfu',
+          configured: true,
+          url: livekitUrl,
+          token,
+          roomName,
+          identity: verified.uid,
+          displayName,
+          callType,
+          expiresAt: expiresAtIso,
+          iceServers,
+          hasTurnRelay,
+        });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        mode: 'webrtc_mesh_turn',
+        configured: hasTurnRelay,
+        roomName,
+        identity: verified.uid,
+        displayName,
+        callType,
+        iceServers,
+        hasTurnRelay,
+        note: 'Set LIVEKIT_URL, LIVEKIT_API_KEY, and LIVEKIT_API_SECRET on the server to enable managed LiveKit SFU group routing; falling back to WebRTC STUN/TURN.',
+      });
+    } catch (err) {
+      recordServerError(
+        '/api/calls/room-token',
+        500,
+        err instanceof Error ? err.message : 'Unable to issue call room token'
+      );
+      res.status(500).json({ error: 'Unable to issue group call room token.' });
     }
   });
 

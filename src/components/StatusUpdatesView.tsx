@@ -1842,7 +1842,6 @@ export function StatusUpdatesView() {
         userCountryCode={userProfile?.countryCode || 'LK'}
         userLanguage={userProfile?.preferredLanguageName || 'English'}
         userPhone={userAccount?.phoneNumber || supabaseUser?.phone || undefined}
-        userEmail={userAccount?.email || supabaseUser?.email || undefined}
       />
 
       {/* WhatsApp Floating Action Buttons (Bottom-Right 16px: 44x44 Frosted Sky Pencil + 16px Gap + 56x56 Sky-Blue Glass Camera) */}

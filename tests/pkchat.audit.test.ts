@@ -4842,12 +4842,12 @@ async function main() {
 
     // 1. Supabase public client config & voice-messages Storage bucket
     const cfg = sbClientMod.getSupabaseConfig();
-    assert.equal(cfg.url, 'https://qhyicdzlwtfhpaeglxfs.supabase.co');
+    assert.equal(cfg.url, 'https://galepcoruxlshfihnvgw.supabase.co');
     assert.ok(cfg.anonKey.startsWith('sb_publishable_'));
     assert.equal(sbClientMod.VOICE_MESSAGES_BUCKET, 'voice-messages');
 
     // 2. Security validation: HTTPS-only media URLs and path-traversal-proof channel/path sanitizer
-    assert.equal(sbRtMod.isValidHttpsMediaUrl('https://qhyicdzlwtfhpaeglxfs.supabase.co/storage/v1/object/public/voice-messages/a.webm'), true);
+    assert.equal(sbRtMod.isValidHttpsMediaUrl('https://galepcoruxlshfihnvgw.supabase.co/storage/v1/object/public/voice-messages/a.webm'), true);
     assert.equal(sbRtMod.isValidHttpsMediaUrl('http://insecure.example.com/a.webm'), false);
     assert.equal(sbRtMod.isValidHttpsMediaUrl('javascript:alert(1)'), false);
     assert.equal(sbRtMod.isValidHttpsMediaUrl('data:audio/webm;base64,AAAA'), false);

@@ -19,6 +19,8 @@ import {
   lazyWithRetry,
 } from './components/ErrorBoundary';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
+import { AuthReloginModal } from './components/AuthReloginModal';
+import { getSupabaseConfigStatus } from './lib/supabaseClient';
 import { AppI18nProvider } from './lib/i18n';
 import { BRAND_LOGO_URL, PK_WORLD_PEACE_WALLPAPER_URL } from './data/constants';
 import { initRemoteAppConfigSync } from './lib/remoteAppConfig';
@@ -60,8 +62,17 @@ const ONBOARDING_SCREENS = new Set([
 
 function LocalizedAppShell() {
   const { appLanguage, worldLanguages } = usePkChat();
+  const supabaseConfigError = getSupabaseConfigStatus().error;
   return (
     <AppI18nProvider appLanguageCode={appLanguage} dynamicLanguages={worldLanguages}>
+      {supabaseConfigError && (
+        <div
+          role="alert"
+          className="fixed top-0 inset-x-0 z-[1300] bg-rose-700 text-white text-xs font-medium px-4 py-2 text-center shadow-md"
+        >
+          {supabaseConfigError}
+        </div>
+      )}
       <SafeRenderBoundary label="PK Chat">
         <PkChatRouter />
       </SafeRenderBoundary>
@@ -70,6 +81,9 @@ function LocalizedAppShell() {
       </SafeRenderBoundary>
       <SafeRenderBoundary compact label="App Update" fallback={null}>
         <AppUpdateBanner />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Session Sign In" fallback={null}>
+        <AuthReloginModal />
       </SafeRenderBoundary>
     </AppI18nProvider>
   );
@@ -93,6 +107,7 @@ function PkChatRouter() {
   const [hydrationStalled, setHydrationStalled] = useState(false);
   const waitingForHydration =
     hasActiveSession &&
+    !ONBOARDING_SCREENS.has(activeScreen) &&
     (!userProfile || !userAccountLoaded) &&
     activeScreen !== 'disaster_alerts' &&
     activeScreen !== 'help_support';

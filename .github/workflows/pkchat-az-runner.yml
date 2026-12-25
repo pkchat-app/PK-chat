@@ -1,0 +1,31 @@
+name: PK Chat A-Z Runner (Until 10 AM)
+
+on:
+  schedule:
+    - cron: '25 * * * *'
+  workflow_dispatch:
+
+jobs:
+  az-check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Check forbidden strings & app name
+        run: |
+          {
+            echo "=== A-Z AUDIT REPORT ==="
+            date -u
+            grep -rnE "PKZ|PK Zat|live.?class|119|1998" src/ app/ lib/ 2>/dev/null || echo "Clean: no forbidden legacy strings"
+          } > az_report.txt
+
+      - name: Check pk.chat reachability
+        run: |
+          curl -sI --max-time 10 https://pk.chat | head -n 5 >> az_report.txt || echo "Domain check failed" >> az_report.txt
+
+      - name: Upload report artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkchat-az-report-${{ github.run_id }}
+          path: az_report.txt

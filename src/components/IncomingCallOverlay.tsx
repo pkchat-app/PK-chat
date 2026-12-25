@@ -462,6 +462,7 @@ export function IncomingCallOverlay() {
     setNativePushCall(null);
     stopRingingLoop();
     stopOutgoingRingbackLoop();
+    console.log('[PKCHAT Call] Incoming call accepted — stopped ringtone/signaling audio immediately:', activeIncoming.callId);
     // Kick off Android mic/camera permission prompt & browser permission check immediately on user gesture
     void ensureFeaturePermissions(activeIncoming.callType === 'video' ? 'call_video' : 'call_audio').catch(() => {});
     void checkCallMediaPermissions(activeIncoming.callType === 'video').catch(() => {});
@@ -507,8 +508,8 @@ export function IncomingCallOverlay() {
       undefined,
       { targetLanguage: myUnderstandLang },
       orderedParticipants
-    ).catch(() => {
-      // Navigate immediately even if status update completes asynchronously
+    ).catch((err) => {
+      console.warn('[PKCHAT Call] Async active status update failed after Accept:', activeIncoming.callId, err);
     });
   };
 

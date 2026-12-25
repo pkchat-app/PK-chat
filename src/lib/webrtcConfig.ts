@@ -16,6 +16,53 @@ export interface CallIceCandidateRecord {
   createdAt?: unknown;
 }
 
+const LOCAL_TURN_CONFIG_KEY = 'pkchat_turn_config_v1';
+
+interface LocalTurnConfig {
+  url?: string;
+  username?: string;
+  credential?: string;
+}
+
+function readLocalTurnConfig(): LocalTurnConfig {
+  if (typeof window === 'undefined' || !window.localStorage) return {};
+  try {
+    const raw = window.localStorage.getItem(LOCAL_TURN_CONFIG_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as LocalTurnConfig;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveLocalTurnConfig(cfg: LocalTurnConfig): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.setItem(
+      LOCAL_TURN_CONFIG_KEY,
+      JSON.stringify({
+        url: String(cfg.url || '').trim(),
+        username: String(cfg.username || '').trim(),
+        credential: String(cfg.credential || '').trim(),
+      })
+    );
+    clearServerIceCache();
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function clearLocalTurnConfig(): void {
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    window.localStorage.removeItem(LOCAL_TURN_CONFIG_KEY);
+    clearServerIceCache();
+  } catch {
+    // ignore
+  }
+}
+
 function readTurnEnv(
   overrideEnv?: Record<string, string | undefined>
 ): Record<string, string | undefined> {
@@ -23,9 +70,12 @@ function readTurnEnv(
   const metaEnv =
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
   const remoteTurn = getRemoteTurnConfig();
+  const localTurn = readLocalTurnConfig();
   return {
-    VITE_TURN_URL: metaEnv.VITE_TURN_URL || remoteTurn.turnUrl || undefined,
-    VITE_TURN_USERNAME: metaEnv.VITE_TURN_USERNAME || remoteTurn.turnUsername || undefined,
+    VITE_TURN_URL: metaEnv.VITE_TURN_URL || localTurn.url || remoteTurn.turnUrl || undefined,
+    VITE_TURN_USERNAME:
+      metaEnv.VITE_TURN_USERNAME || localTurn.username || remoteTurn.turnUsername || undefined,
+    VITE_TURN_CREDENTIAL: metaEnv.VITE_TURN_CREDENTIAL || localTurn.credential || undefined,
   };
 }
 
@@ -69,15 +119,16 @@ export function buildRtcIceServers(
   const env = readTurnEnv(overrideEnv);
   const turnUrl = env.VITE_TURN_URL?.trim();
   const turnUsername = env.VITE_TURN_USERNAME?.trim();
+  const turnCredential = overrideEnv?.VITE_TURN_CREDENTIAL?.trim() || env.VITE_TURN_CREDENTIAL?.trim();
 
-  if (turnUrl && overrideEnv?.VITE_TURN_CREDENTIAL) {
+  if (turnUrl && turnCredential) {
     const urls = expandTurnTransportUrls(turnUrl.split(','));
     if (urls.length > 0) {
       const turnEntry: RTCIceServer = {
         urls: urls.length === 1 ? urls[0] : urls,
       };
       if (turnUsername) turnEntry.username = turnUsername;
-      turnEntry.credential = overrideEnv.VITE_TURN_CREDENTIAL;
+      turnEntry.credential = turnCredential;
       iceServers.push(turnEntry);
     }
   }
@@ -90,6 +141,7 @@ export function buildRtcPeerConfiguration(
 ): RTCConfiguration {
   return {
     iceServers: buildRtcIceServers(overrideEnv),
+    iceTransportPolicy: 'all',
     iceCandidatePoolSize: 6,
     bundlePolicy: 'max-bundle',
     rtcpMuxPolicy: 'require',
@@ -216,3 +268,28 @@ export function waitForIceGatheringComplete(
     pc.addEventListener('icegatheringstatechange', onState);
   });
 }
+
+/**
+ * Verifies WebRTC DTLS-SRTP media encryption markers inside an SDP offer/answer
+ * (`a=fingerprint:` + `UDP/TLS/RTP/SAVPF` or `SAVP` secure profile).
+ */
+export function hasSecureDtlsSrtpSdp(sdp?: string | null): {
+  encrypted: boolean;
+  hasFingerprint: boolean;
+  hasSrtpProfile: boolean;
+  fingerprintAlgo?: string;
+} {
+  if (!sdp || typeof sdp !== 'string') {
+    return { encrypted: false, hasFingerprint: false, hasSrtpProfile: false };
+  }
+  const fpMatch = sdp.match(/a=fingerprint:([a-z0-9-]+)\s+[0-9A-F:]+/i);
+  const hasFingerprint = Boolean(fpMatch);
+  const hasSrtpProfile = /UDP\/TLS\/RTP\/SAVPF|RTP\/SAVPF|RTP\/SAVP/i.test(sdp);
+  return {
+    encrypted: hasFingerprint && hasSrtpProfile,
+    hasFingerprint,
+    hasSrtpProfile,
+    ...(fpMatch?.[1] ? { fingerprintAlgo: fpMatch[1].toLowerCase() } : {}),
+  };
+}
+

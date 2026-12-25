@@ -113,17 +113,22 @@ export function PkLiveLocationModal({
             ? Number((geoErr as { code?: unknown }).code)
             : 0;
         if (errCode === 1) {
+          console.warn('[PKCHAT LiveLocation] Geolocation permission denied (code 1).');
           setErrorMsg(
             'Location permission is denied. Enable Location access in your browser site settings or Android Settings -> Apps -> PK Chat -> Permissions -> Location, then tap Refresh GPS.'
           );
         } else if (errCode === 2) {
+          console.warn('[PKCHAT LiveLocation] GPS position unavailable (code 2).');
           setStatusNotice(
             'GPS signal is currently unavailable. Move near a window or turn on device Location/GPS and tap Refresh GPS.'
           );
         } else if (errCode === 3) {
+          console.warn('[PKCHAT LiveLocation] High-accuracy GPS timed out (code 3).');
           setStatusNotice(
             'High-accuracy GPS timed out. Using cached fix if available — tap Refresh GPS to retry.'
           );
+        } else {
+          console.warn('[PKCHAT LiveLocation] Geolocation error:', errCode, geoErr);
         }
       }
     }
@@ -238,15 +243,31 @@ export function PkLiveLocationModal({
                   ? pos.coords.heading
                   : undefined,
               expiresAtMs: liveExpiresAtMs,
-            });
+            })
+              .then((syncRes) => {
+                if (syncRes && !syncRes.dbOk && syncRes.errorMessage) {
+                  console.warn('[PKCHAT LiveLocation] Background upsert failed:', syncRes.errorCode, syncRes.errorMessage);
+                  setErrorMsg(`Live location sync issue: ${syncRes.errorMessage}`);
+                }
+              })
+              .catch((err) => {
+                console.warn('[PKCHAT LiveLocation] Background upsert threw:', err);
+              });
           }
         }
       },
       (geoErr) => {
         if (geoErr?.code === 1) {
+          console.warn('[PKCHAT LiveLocation] watchPosition permission denied.');
           setErrorMsg(
             'Live GPS tracking paused because Location permission is denied. Allow Location access in device/browser settings.'
           );
+        } else if (geoErr?.code === 2) {
+          console.warn('[PKCHAT LiveLocation] watchPosition unavailable.');
+          setStatusNotice('GPS signal temporarily unavailable. Waiting for satellite lock...');
+        } else if (geoErr?.code === 3) {
+          console.warn('[PKCHAT LiveLocation] watchPosition timeout.');
+          setStatusNotice('GPS update timed out — retrying automatically.');
         }
       },
       { enableHighAccuracy: true, maximumAge: 3000, timeout: 10000 }
@@ -281,8 +302,15 @@ export function PkLiveLocationModal({
         })
           .then((syncRes) => {
             if (syncRes?.id) setLiveLocationId(syncRes.id);
+            if (syncRes && !syncRes.dbOk && syncRes.errorMessage) {
+              console.warn('[PKCHAT LiveLocation] Initial upsert failed:', syncRes.errorCode, syncRes.errorMessage);
+              setErrorMsg(`Live location could not sync to server: ${syncRes.errorMessage}`);
+            } else if (syncRes?.dbOk) {
+              console.log('[PKCHAT LiveLocation] Initial 8h live location synced:', syncRes.id);
+            }
           })
-          .catch(() => {
+          .catch((err) => {
+            console.warn('[PKCHAT LiveLocation] Initial upsert threw:', err);
             // Keep local 8-hour live sharing active even if Supabase sync is offline
           });
       }

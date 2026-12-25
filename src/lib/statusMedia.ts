@@ -7,8 +7,14 @@ import {
   uploadStatusMediaToSupabaseStorage,
   uploadVoiceMessageToSupabase,
 } from './supabaseRealtime';
-import { CHAT_MEDIA_BUCKET, getSupabaseClient, VOICE_MESSAGES_BUCKET } from './supabaseClient';
-import { resolveApiUrl } from './api';
+import {
+  CHAT_MEDIA_BUCKET,
+  getSupabaseClient,
+  MEDIA_BUCKET,
+  STATUSES_BUCKET,
+  VOICE_MESSAGES_BUCKET,
+} from './supabaseClient';
+import { isStaticHostedWithoutApi, resolveApiUrl } from './api';
 import { inspectMagicBytesBuffer } from './securityShield';
 import { StatusPrivacyMode, StatusUpdate } from '../types/pkchat';
 
@@ -504,7 +510,13 @@ export interface MediaUploadProgressDetail {
 const CHUNKED_UPLOAD_SLICE_BYTES = 2 * 1024 * 1024;
 const MEDIA_REQUEST_TIMEOUT_MS = 45_000;
 const SUPABASE_DIRECT_UPLOAD_MAX_BYTES = 50 * 1024 * 1024; // 50 MB direct Supabase Storage cap
-const CHAT_MEDIA_STORAGE_BUCKETS = [CHAT_MEDIA_BUCKET, 'statuses', VOICE_MESSAGES_BUCKET] as const;
+const CHAT_MEDIA_STORAGE_BUCKETS = [
+  MEDIA_BUCKET,
+  CHAT_MEDIA_BUCKET,
+  STATUSES_BUCKET,
+  VOICE_MESSAGES_BUCKET,
+] as const;
+const CHUNKED_RELAY_UNAVAILABLE_CODE = 'CHUNKED_RELAY_404';
 
 async function fetchWithTimeout(
   input: string,
@@ -590,8 +602,10 @@ async function uploadChatMediaToSupabaseStorage(params: {
   fileName: string;
   mimeType: string;
   signal?: AbortSignal;
+  onProgress?: (pct: number) => void;
+  onProgressDetail?: (detail: MediaUploadProgressDetail) => void;
 }): Promise<{ publicUrl: string; storagePath: string } | null> {
-  const { uid, kind, blobOrFile, fileName, mimeType, signal } = params;
+  const { uid, kind, blobOrFile, fileName, mimeType, signal, onProgress, onProgressDetail } = params;
   if (!uid || !blobOrFile || blobOrFile.size === 0 || blobOrFile.size > SUPABASE_DIRECT_UPLOAD_MAX_BYTES) {
     return null;
   }
@@ -606,14 +620,22 @@ async function uploadChatMediaToSupabaseStorage(params: {
 
   const bucketOrder: readonly string[] =
     kind === 'aud'
-      ? [VOICE_MESSAGES_BUCKET, CHAT_MEDIA_BUCKET, 'statuses']
+      ? [VOICE_MESSAGES_BUCKET, MEDIA_BUCKET, CHAT_MEDIA_BUCKET, STATUSES_BUCKET]
       : CHAT_MEDIA_STORAGE_BUCKETS;
 
-  for (const bucket of bucketOrder) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+  for (let bIdx = 0; bIdx < bucketOrder.length; bIdx += 1) {
+    const bucket = bucketOrder[bIdx];
+    for (let attempt = 0; attempt < 3; attempt += 1) {
       if (signal?.aborted) {
         throw new Error('Upload canceled by user.');
       }
+      const pct = Math.min(90, 22 + bIdx * 14 + attempt * 6);
+      onProgress?.(pct);
+      onProgressDetail?.({
+        pct,
+        loadedBytes: Math.round((blobOrFile.size * pct) / 100),
+        totalBytes: blobOrFile.size,
+      });
       let timeoutId: number | undefined;
       try {
         const uploadPromise = client.storage.from(bucket).upload(objectKey, blobOrFile, {
@@ -649,6 +671,13 @@ async function uploadChatMediaToSupabaseStorage(params: {
         if (!signErr && signedData?.signedUrl && signedData.signedUrl.startsWith('https://')) {
           return {
             publicUrl: signedData.signedUrl,
+            storagePath: `${bucket}/${objectKey}`,
+          };
+        }
+        const { data: pubData } = client.storage.from(bucket).getPublicUrl(objectKey);
+        if (pubData?.publicUrl && pubData.publicUrl.startsWith('https://')) {
+          return {
+            publicUrl: pubData.publicUrl,
             storagePath: `${bucket}/${objectKey}`,
           };
         }
@@ -693,6 +722,10 @@ async function uploadChunkedToServerRelay(params: {
     // No active session token available
   }
 
+  if (isStaticHostedWithoutApi()) {
+    throw new Error(CHUNKED_RELAY_UNAVAILABLE_CODE);
+  }
+
   onProgress?.(1);
   onProgressDetail?.({ pct: 1, loadedBytes: 0, totalBytes: blobOrFile.size });
 
@@ -709,13 +742,17 @@ async function uploadChunkedToServerRelay(params: {
     }),
   });
 
+  if (initRes.status === 404 || initRes.status === 405) {
+    throw new Error(CHUNKED_RELAY_UNAVAILABLE_CODE);
+  }
+
   const initData = (await initRes.json().catch(() => ({}))) as {
     uploadId?: string;
     uploadToken?: string;
     error?: string;
   };
   if (!initRes.ok || !initData.uploadId || !initData.uploadToken) {
-    throw new Error(initData.error || `Unable to start chunked upload (HTTP ${initRes.status}).`);
+    throw new Error(initData.error || `Unable to start media upload (HTTP ${initRes.status}).`);
   }
 
   const { uploadId, uploadToken } = initData;
@@ -887,6 +924,7 @@ export async function uploadStatusMedia(params: {
       mimeType,
       mediaType: 'image',
       signal,
+      onProgress,
     });
     if (supabaseUploaded) {
       onStageChange?.('Finalizing Status photo...');
@@ -981,6 +1019,7 @@ export async function uploadStatusMedia(params: {
     mimeType: safeMime,
     mediaType: 'video',
     signal,
+    onProgress,
   });
   if (supabaseVideo) {
     onStageChange?.('Finalizing Status video...');
@@ -995,9 +1034,33 @@ export async function uploadStatusMedia(params: {
     };
   }
 
+  onStageChange?.('Retrying Status video upload to Supabase Storage...');
+  const retryVideo = await uploadChatMediaToSupabaseStorage({
+    uid,
+    kind: 'vid',
+    blobOrFile: fileOrBlob,
+    fileName: `status_${Date.now()}.${ext}`,
+    mimeType: safeMime,
+    signal,
+    onProgress,
+    onProgressDetail,
+  });
+  if (retryVideo) {
+    onStageChange?.('Finalizing Status video...');
+    onProgress?.(100);
+    onProgressDetail?.({ pct: 100, loadedBytes: fileOrBlob.size, totalBytes: fileOrBlob.size });
+    return {
+      mediaUrl: retryVideo.publicUrl,
+      mediaMimeType: safeMime,
+      storagePath: retryVideo.storagePath,
+      storedInStorage: true,
+      ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
+    };
+  }
+
   if (fileOrBlob.size <= 185 * 1024) {
     onStageChange?.('Saving compact Status video...');
-    onProgress?.(55);
+    onProgress?.(75);
     const dataUrl = await readAsDataUrl(fileOrBlob);
     if (dataUrl.length <= SAFE_INLINE_MEDIA_CHARS) {
       const localRes = await saveCompressedStatusImageToRtdb({
@@ -1018,7 +1081,7 @@ export async function uploadStatusMedia(params: {
     }
   }
 
-  onStageChange?.('Slow or restricted cloud link — uploading video in chunks...');
+  onStageChange?.('Trying alternate upload relay...');
   try {
     const relay = await uploadChunkedToServerRelay({
       uid,
@@ -1042,6 +1105,12 @@ export async function uploadStatusMedia(params: {
     const rawMsg = err instanceof Error ? err.message : '';
     if (/canceled|cancelled/i.test(rawMsg)) {
       throw err instanceof Error ? err : new Error('Video upload canceled.');
+    }
+    if (rawMsg === CHUNKED_RELAY_UNAVAILABLE_CODE) {
+      throw new Error(
+        'Status video could not upload to Supabase Storage (verify "statuses" or "media" bucket policies). Try a smaller MP4/WebM video.',
+        { cause: err }
+      );
     }
     if (/timed out|timeout|network|failed to fetch|offline/i.test(rawMsg)) {
       throw new Error(
@@ -1096,13 +1165,14 @@ export async function uploadChatMediaFile(params: {
     totalBytes: blobOrFile.size,
   });
 
-  // 1. For audio clips, try dedicated Supabase voice-messages helper first
+  // 1. For audio clips, try dedicated Supabase voice-messages helper first (with auto-retry across voice-messages/media/chat-media/statuses)
   if (kind === 'aud') {
     const sbUploaded = await uploadVoiceMessageToSupabase({
       uid,
       chatId: 'direct_voice',
       blob: blobOrFile,
       mimeType: cleanMime,
+      onProgress,
     });
     if (sbUploaded?.publicUrl) {
       onProgress?.(100);
@@ -1113,12 +1183,6 @@ export async function uploadChatMediaFile(params: {
 
   // 2. Try cross-server Supabase Storage directly for photos, videos, audio, and documents (up to 50 MB)
   if (blobOrFile.size <= SUPABASE_DIRECT_UPLOAD_MAX_BYTES) {
-    onProgress?.(45);
-    onProgressDetail?.({
-      pct: 45,
-      loadedBytes: Math.round(blobOrFile.size * 0.45),
-      totalBytes: blobOrFile.size,
-    });
     const directSb = await uploadChatMediaToSupabaseStorage({
       uid,
       kind,
@@ -1126,6 +1190,8 @@ export async function uploadChatMediaFile(params: {
       fileName,
       mimeType: cleanMime,
       signal,
+      onProgress,
+      onProgressDetail,
     });
     if (directSb?.publicUrl) {
       onProgress?.(100);
@@ -1136,7 +1202,7 @@ export async function uploadChatMediaFile(params: {
 
   // 3. Inline fallback for compact media (<= 185 KB) when offline or bucket unavailable
   if (blobOrFile.size <= 185 * 1024) {
-    onProgress?.(70);
+    onProgress?.(78);
     const dataUrl = await readAsDataUrl(blobOrFile);
     if (dataUrl.length <= SAFE_INLINE_MEDIA_CHARS) {
       if (kind !== 'img') {
@@ -1154,17 +1220,43 @@ export async function uploadChatMediaFile(params: {
     }
   }
 
-  // 4. Timeout-protected chunked server relay for large videos/files (>50 MB or relay fallback)
-  return uploadChunkedToServerRelay({
-    uid,
-    kind,
-    blobOrFile,
-    fileName,
-    mimeType: cleanMime,
-    onProgress,
-    onProgressDetail,
-    signal,
-  });
+  // 4. Optional server relay fallback (gracefully skips HTTP 404 when no relay endpoint is mounted)
+  try {
+    return await uploadChunkedToServerRelay({
+      uid,
+      kind,
+      blobOrFile,
+      fileName,
+      mimeType: cleanMime,
+      onProgress,
+      onProgressDetail,
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.message === CHUNKED_RELAY_UNAVAILABLE_CODE) {
+      // Retry direct Supabase Storage once more before surfacing a clear plain message
+      const retrySb = await uploadChatMediaToSupabaseStorage({
+        uid,
+        kind,
+        blobOrFile,
+        fileName,
+        mimeType: cleanMime,
+        signal,
+        onProgress,
+        onProgressDetail,
+      });
+      if (retrySb?.publicUrl) {
+        onProgress?.(100);
+        onProgressDetail?.({ pct: 100, loadedBytes: blobOrFile.size, totalBytes: blobOrFile.size });
+        return { url: retrySb.publicUrl, mimeType: cleanMime, storedInStorage: true };
+      }
+      throw new Error(
+        'Media could not upload to Supabase Storage (check "media", "chat-media", "voice-messages", or "statuses" bucket policies).',
+        { cause: err }
+      );
+    }
+    throw err;
+  }
 }
 
 export async function uploadEmergencyMedia(params: {

@@ -27,11 +27,24 @@ export function SixDigitOtpInput({
   idPrefix = 'pk-otp-digit',
 }: SixDigitOtpInputProps) {
   const inputRefs = useRef<Array<HTMLInputElement | null>>([]);
+  const onCompleteRef = useRef(onComplete);
+  const onChangeRef = useRef(onChange);
+  const didInitialFocusRef = useRef(false);
   const lastCompletedRef = useRef<string>('');
   const digits = Array.from({ length: 6 }, (_, idx) => value[idx] || '');
 
   useEffect(() => {
-    if (!autoFocus || disabled) return;
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
+
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  // Focus box 1 only once on initial mount (never steal focus when disabled toggles after errors)
+  useEffect(() => {
+    if (!autoFocus || disabled || didInitialFocusRef.current) return;
+    didInitialFocusRef.current = true;
     const timer = window.setTimeout(() => {
       inputRefs.current[0]?.focus();
     }, 60);
@@ -63,7 +76,7 @@ export function SixDigitOtpInput({
         if (!rawCode) return;
         const clean = extractSixDigitCode(rawCode);
         if (clean.length === 6) {
-          onChange(clean);
+          onChangeRef.current(clean);
         }
       })
       .catch(() => {
@@ -77,25 +90,33 @@ export function SixDigitOtpInput({
         // Safe cleanup
       }
     };
-  }, [disabled, onChange]);
+  }, [disabled]);
 
+  // Fire onComplete only once per distinct 6-digit value; never re-fire on unrelated parent re-renders
   useEffect(() => {
     if (value.length < 6) {
       lastCompletedRef.current = '';
       return;
     }
-    if (value.length === 6 && onComplete && lastCompletedRef.current !== value && !disabled) {
+    if (
+      value.length === 6 &&
+      onCompleteRef.current &&
+      lastCompletedRef.current !== value &&
+      !disabled
+    ) {
       lastCompletedRef.current = value;
-      onComplete(value);
+      onCompleteRef.current(value);
     }
-  }, [value, onComplete, disabled]);
+  }, [value, disabled]);
 
   const applyPastedOrAutofilled = (rawText: string) => {
     const clean = extractSixDigitCode(rawText);
     if (!clean) return;
-    onChange(clean);
-    const focusIdx = Math.min(clean.length, 5);
-    inputRefs.current[focusIdx]?.focus();
+    onChangeRef.current(clean);
+    const focusIdx = Math.min(clean.length - 1, 5);
+    if (focusIdx >= 0) {
+      inputRefs.current[focusIdx]?.focus();
+    }
   };
 
   const handleDigitChange = (idx: number, rawVal: string) => {
@@ -109,7 +130,7 @@ export function SixDigitOtpInput({
     const nextArr = [...digits];
     nextArr[idx] = onlyDigits;
     const nextCode = nextArr.join('');
-    onChange(nextCode);
+    onChangeRef.current(nextCode);
     if (onlyDigits && idx < 5) {
       inputRefs.current[idx + 1]?.focus();
     }
@@ -120,11 +141,11 @@ export function SixDigitOtpInput({
       if (digits[idx]) {
         const nextArr = [...digits];
         nextArr[idx] = '';
-        onChange(nextArr.join(''));
+        onChangeRef.current(nextArr.join(''));
       } else if (idx > 0) {
         const nextArr = [...digits];
         nextArr[idx - 1] = '';
-        onChange(nextArr.join(''));
+        onChangeRef.current(nextArr.join(''));
         inputRefs.current[idx - 1]?.focus();
       }
       e.preventDefault();

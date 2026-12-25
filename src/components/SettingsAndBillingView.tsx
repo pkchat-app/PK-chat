@@ -809,7 +809,7 @@ export function SettingsAndBillingView() {
                   Log Out of PK Chat?
                 </h3>
                 <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                  You will return to the Welcome screen and can sign back in anytime with Email OTP or Old User photo verification.
+                  You will return to the Welcome screen and can sign back in anytime with your Email and Password.
                 </p>
               </div>
             </div>
@@ -4552,7 +4552,7 @@ export function SettingsAndBillingView() {
               )}
             </div>
             <p className="text-slate-600 dark:text-slate-400">
-              Register this device&apos;s biometric passkey so Old User Eye/Face Recovery can verify your device hardware rapidly.
+              Register this device&apos;s biometric passkey for faster local device verification.
             </p>
             <button
               type="button"

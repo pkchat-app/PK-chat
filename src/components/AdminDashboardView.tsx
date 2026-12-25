@@ -51,7 +51,7 @@ export function AdminDashboardView() {
     adminMfaVerified,
     setAdminMfaVerified,
     supabaseUser,
-    signInWithGoogle,
+    logoutUser,
     directoryProfiles,
     contacts,
     sosAlerts,
@@ -203,7 +203,7 @@ export function AdminDashboardView() {
           </p>
           <button
             type="button"
-            onClick={() => signInWithGoogle()}
+            onClick={() => void logoutUser()}
             className="px-5 py-2.5 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold transition-colors"
           >
             Owner Sign-In (Admin Only)

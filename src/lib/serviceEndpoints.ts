@@ -155,6 +155,7 @@ export function getSeparatedServiceEndpoint(domain: PkServiceDomain): ServiceEnd
 
 export const SERVICE_ENDPOINT_PATHS = {
   webrtcIceServers: '/api/webrtc/ice-servers',
+  callsRoomToken: '/api/calls/room-token',
   deliveryAckCleanup: '/api/delivery-ack/cleanup',
   accountDelete: '/api/account/delete',
   pushRegisterToken: '/api/push/register-token',

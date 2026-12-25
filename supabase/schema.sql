@@ -261,10 +261,16 @@ create table if not exists public.messages (
   sender_name text not null default 'PK User',
   sender_language text not null default 'en',
   message_type text not null default 'text',
+  msg_type text not null default 'text',
   original_text text not null default '',
+  encrypted_payload text,
+  iv text,
   media_url text,
   media_name text,
   media_mime_type text,
+  media_size bigint,
+  media_duration double precision,
+  thumbnail_url text,
   reply_to_id text,
   reply_to_text text,
   reply_to_sender text,
@@ -283,10 +289,16 @@ alter table if exists public.messages add column if not exists sender_id text no
 alter table if exists public.messages add column if not exists sender_name text not null default 'PK User';
 alter table if exists public.messages add column if not exists sender_language text not null default 'en';
 alter table if exists public.messages add column if not exists message_type text not null default 'text';
+alter table if exists public.messages add column if not exists msg_type text not null default 'text';
 alter table if exists public.messages add column if not exists original_text text not null default '';
+alter table if exists public.messages add column if not exists encrypted_payload text;
+alter table if exists public.messages add column if not exists iv text;
 alter table if exists public.messages add column if not exists media_url text;
 alter table if exists public.messages add column if not exists media_name text;
 alter table if exists public.messages add column if not exists media_mime_type text;
+alter table if exists public.messages add column if not exists media_size bigint;
+alter table if exists public.messages add column if not exists media_duration double precision;
+alter table if exists public.messages add column if not exists thumbnail_url text;
 alter table if exists public.messages add column if not exists reply_to_id text;
 alter table if exists public.messages add column if not exists reply_to_text text;
 alter table if exists public.messages add column if not exists reply_to_sender text;
@@ -426,6 +438,47 @@ alter table if exists public.calls add column if not exists created_at timestamp
 alter table if exists public.calls add column if not exists updated_at timestamptz not null default now();
 
 create index if not exists idx_calls_updated_at on public.calls (updated_at desc);
+
+-- ============================================================================
+-- 5b. public.call_participants (1-to-1 & Group Call Roster + SFU/Room State)
+-- ============================================================================
+create table if not exists public.call_participants (
+  id text primary key default gen_random_uuid()::text,
+  call_id text not null,
+  user_id text not null,
+  display_name text not null default 'PK Chat User',
+  role text not null default 'participant' check (role in ('host', 'participant')),
+  status text not null default 'invited' check (status in ('invited', 'ringing', 'joined', 'declined', 'left')),
+  is_muted boolean not null default false,
+  is_video_enabled boolean not null default false,
+  room_name text,
+  joined_at timestamptz,
+  left_at timestamptz,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table if exists public.call_participants add column if not exists call_id text not null default '';
+alter table if exists public.call_participants add column if not exists user_id text not null default '';
+alter table if exists public.call_participants add column if not exists display_name text not null default 'PK Chat User';
+alter table if exists public.call_participants add column if not exists role text not null default 'participant';
+alter table if exists public.call_participants add column if not exists status text not null default 'invited';
+alter table if exists public.call_participants add column if not exists is_muted boolean not null default false;
+alter table if exists public.call_participants add column if not exists is_video_enabled boolean not null default false;
+alter table if exists public.call_participants add column if not exists room_name text;
+alter table if exists public.call_participants add column if not exists joined_at timestamptz;
+alter table if exists public.call_participants add column if not exists left_at timestamptz;
+alter table if exists public.call_participants add column if not exists created_at timestamptz not null default now();
+alter table if exists public.call_participants add column if not exists updated_at timestamptz not null default now();
+
+create unique index if not exists idx_call_participants_call_user
+  on public.call_participants (call_id, user_id);
+create index if not exists idx_call_participants_call_status
+  on public.call_participants (call_id, status);
+create index if not exists idx_call_participants_user_updated
+  on public.call_participants (user_id, updated_at desc);
+
+alter table public.call_participants enable row level security;
 
 -- ============================================================================
 -- 6. public.rooms (Legacy Fallback Room Table)
@@ -1222,6 +1275,71 @@ create policy "calls_update_participants"
     or auth.uid()::text = any(participant_ids)
   );
 
+-- call_participants
+drop policy if exists "call_participants_select_members" on public.call_participants;
+create policy "call_participants_select_members"
+  on public.call_participants for select
+  to authenticated
+  using (
+    auth.uid()::text = user_id::text
+    or exists (
+      select 1 from public.calls c
+      where c.call_id = call_participants.call_id
+        and (
+          auth.uid()::text = c.caller_id::text
+          or auth.uid()::text = c.callee_id::text
+          or auth.uid()::text = any(c.participant_ids)
+        )
+    )
+  );
+
+drop policy if exists "call_participants_insert_self_or_host" on public.call_participants;
+create policy "call_participants_insert_self_or_host"
+  on public.call_participants for insert
+  to authenticated
+  with check (
+    auth.uid()::text = user_id::text
+    or exists (
+      select 1 from public.calls c
+      where c.call_id = call_participants.call_id
+        and auth.uid()::text = c.caller_id::text
+    )
+  );
+
+drop policy if exists "call_participants_update_self_or_host" on public.call_participants;
+create policy "call_participants_update_self_or_host"
+  on public.call_participants for update
+  to authenticated
+  using (
+    auth.uid()::text = user_id::text
+    or exists (
+      select 1 from public.calls c
+      where c.call_id = call_participants.call_id
+        and auth.uid()::text = c.caller_id::text
+    )
+  )
+  with check (
+    auth.uid()::text = user_id::text
+    or exists (
+      select 1 from public.calls c
+      where c.call_id = call_participants.call_id
+        and auth.uid()::text = c.caller_id::text
+    )
+  );
+
+drop policy if exists "call_participants_delete_self_or_host" on public.call_participants;
+create policy "call_participants_delete_self_or_host"
+  on public.call_participants for delete
+  to authenticated
+  using (
+    auth.uid()::text = user_id::text
+    or exists (
+      select 1 from public.calls c
+      where c.call_id = call_participants.call_id
+        and auth.uid()::text = c.caller_id::text
+    )
+  );
+
 -- rooms (legacy fallback)
 drop policy if exists "rooms_select_authenticated" on public.rooms;
 create policy "rooms_select_authenticated"
@@ -1486,6 +1604,7 @@ values
   ('eye-verification', 'eye-verification', false),
   ('profile-photos', 'profile-photos', false),
   ('chat-media', 'chat-media', false),
+  ('media', 'media', false),
   ('voice-messages', 'voice-messages', false),
   ('statuses', 'statuses', false)
 on conflict (id) do update
@@ -1532,13 +1651,13 @@ create policy "pkchat_eye_verification_delete_own"
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 
--- Private app media buckets (profile-photos, chat-media, statuses, voice-messages)
+-- Private app media buckets (profile-photos, chat-media, media, statuses, voice-messages)
 drop policy if exists "pkchat_storage_select_authorized" on storage.objects;
 create policy "pkchat_storage_select_authorized"
   on storage.objects for select
   to authenticated
   using (
-    bucket_id in ('profile-photos', 'chat-media', 'statuses', 'voice-messages')
+    bucket_id in ('profile-photos', 'chat-media', 'media', 'statuses', 'voice-messages')
   );
 
 drop policy if exists "pkchat_storage_insert_own" on storage.objects;
@@ -1546,7 +1665,7 @@ create policy "pkchat_storage_insert_own"
   on storage.objects for insert
   to authenticated
   with check (
-    bucket_id in ('profile-photos', 'chat-media', 'statuses', 'voice-messages')
+    bucket_id in ('profile-photos', 'chat-media', 'media', 'statuses', 'voice-messages')
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 
@@ -1555,11 +1674,11 @@ create policy "pkchat_storage_update_own"
   on storage.objects for update
   to authenticated
   using (
-    bucket_id in ('profile-photos', 'chat-media', 'statuses', 'voice-messages')
+    bucket_id in ('profile-photos', 'chat-media', 'media', 'statuses', 'voice-messages')
     and (storage.foldername(name))[1] = auth.uid()::text
   )
   with check (
-    bucket_id in ('profile-photos', 'chat-media', 'statuses', 'voice-messages')
+    bucket_id in ('profile-photos', 'chat-media', 'media', 'statuses', 'voice-messages')
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 
@@ -1568,7 +1687,7 @@ create policy "pkchat_storage_delete_own"
   on storage.objects for delete
   to authenticated
   using (
-    bucket_id in ('profile-photos', 'chat-media', 'statuses', 'voice-messages')
+    bucket_id in ('profile-photos', 'chat-media', 'media', 'statuses', 'voice-messages')
     and (storage.foldername(name))[1] = auth.uid()::text
   );
 
@@ -1586,6 +1705,7 @@ begin
       'statuses',
       'status_likes',
       'calls',
+      'call_participants',
       'rooms',
       'live_classes',
       'live_class_participants',
@@ -1622,3 +1742,64 @@ create table if not exists public.pkchat_server_state (
 alter table public.pkchat_server_state enable row level security;
 -- No anon or authenticated policies: accessible strictly via server-side SUPABASE_SERVICE_ROLE_KEY.
 
+-- ============================================================================
+-- 12. public.user_keys (E2EE Public Keys Only — Private Keys NEVER Stored Here)
+-- ============================================================================
+create table if not exists public.user_keys (
+  user_id text primary key,
+  key_id text not null,
+  public_key text not null,
+  fingerprint text not null default '',
+  algorithm text not null default 'ECDH-P256',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+alter table if exists public.user_keys add column if not exists key_id text not null default '';
+alter table if exists public.user_keys add column if not exists public_key text not null default '';
+alter table if exists public.user_keys add column if not exists fingerprint text not null default '';
+alter table if exists public.user_keys add column if not exists algorithm text not null default 'ECDH-P256';
+alter table if exists public.user_keys add column if not exists updated_at timestamptz not null default now();
+
+alter table public.user_keys enable row level security;
+
+drop policy if exists "user_keys_select_authenticated" on public.user_keys;
+create policy "user_keys_select_authenticated"
+  on public.user_keys for select
+  to authenticated
+  using (true);
+
+drop policy if exists "user_keys_insert_own" on public.user_keys;
+create policy "user_keys_insert_own"
+  on public.user_keys for insert
+  to authenticated
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "user_keys_update_own" on public.user_keys;
+create policy "user_keys_update_own"
+  on public.user_keys for update
+  to authenticated
+  using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "user_keys_delete_own" on public.user_keys;
+create policy "user_keys_delete_own"
+  on public.user_keys for delete
+  to authenticated
+  using (auth.uid()::text = user_id::text);
+
+alter table if exists public.messages add column if not exists sender_key_id text;
+alter table if exists public.messages add column if not exists recipient_key_id text;
+
+do $$
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    if not exists (
+      select 1 from pg_publication_tables
+      where pubname = 'supabase_realtime' and schemaname = 'public' and tablename = 'user_keys'
+    ) then
+      execute 'alter publication supabase_realtime add table public.user_keys';
+    end if;
+  end if;
+end
+$$;

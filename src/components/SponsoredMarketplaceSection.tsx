@@ -123,7 +123,6 @@ interface SponsoredMarketplaceSectionProps {
   userCountryCode: string;
   userLanguage: string;
   userPhone?: string;
-  userEmail?: string;
 }
 
 function ProgressiveBlueStars({
@@ -194,7 +193,6 @@ export function SponsoredMarketplaceSection({
   userCountryCode,
   userLanguage,
   userPhone,
-  userEmail,
 }: SponsoredMarketplaceSectionProps) {
   const [userMode, setUserMode] = useState<PkChatUserMode>(() => getActiveUserMode(uid));
   const [pricingConfig, setPricingConfig] = useState<RemoteAdPricingConfig | null>(null);
@@ -232,7 +230,7 @@ export function SponsoredMarketplaceSection({
   const [bizCountry, setBizCountry] = useState(userCountry || 'Sri Lanka');
   const [bizLanguage, setBizLanguage] = useState(userLanguage || 'English');
   const [contactPhone, setContactPhone] = useState(userPhone || '');
-  const [contactEmail, setContactEmail] = useState(userEmail || '');
+  const [contactEmail, setContactEmail] = useState('');
   const [enableDirectCall, setEnableDirectCall] = useState(true);
   const [enableLiveClass, setEnableLiveClass] = useState(false);
   const [gpsBusy, setGpsBusy] = useState(false);
@@ -312,10 +310,6 @@ export function SponsoredMarketplaceSection({
   useEffect(() => {
     if (userPhone && !contactPhone) setContactPhone(userPhone);
   }, [userPhone, contactPhone]);
-
-  useEffect(() => {
-    if (userEmail && !contactEmail) setContactEmail(userEmail);
-  }, [userEmail, contactEmail]);
 
   const isMountedRef = useRef(true);
   const selfieSessionTokenRef = useRef(0);
@@ -732,7 +726,7 @@ export function SponsoredMarketplaceSection({
         ownerUid: uid,
         selfieDataUrl: dataUrl,
         phoneNumber: contactPhone.trim() || userPhone,
-        email: contactEmail.trim() || userEmail,
+        email: contactEmail.trim() || undefined,
       });
       setBizProfile(res.profile);
       setStudioStatus(
@@ -923,7 +917,7 @@ export function SponsoredMarketplaceSection({
         enableDirectCall,
         enableLiveClass,
         privatePhone: contactPhone.trim() || userPhone,
-        privateEmail: contactEmail.trim() || userEmail,
+        privateEmail: contactEmail.trim() || undefined,
       });
       setBizProfile(profile);
       setStudioStatus('Business Ad Card & contact checks saved ($0 upfront charge).');
@@ -1067,7 +1061,7 @@ export function SponsoredMarketplaceSection({
       const publishedRes = await publishSponsoredAd({
         sellerUid: uid,
         sellerPhone: contactPhone.trim() || userPhone,
-        sellerEmail: contactEmail.trim() || userEmail,
+        sellerEmail: contactEmail.trim() || undefined,
         businessName: bizName.trim() || bizProfile?.businessName || 'My Business',
         category: bizCategory,
         title: adTitle.trim(),
@@ -3400,7 +3394,7 @@ export function SponsoredMarketplaceSection({
       {/* ================================================================= */}
       <GooglePlayBillingCheckoutModal
         product={checkoutProduct}
-        accountLabel={contactEmail.trim() || userEmail || userName}
+        accountLabel={contactEmail.trim() || userName}
         onClose={() => {
           setCheckoutProduct(null);
           setCheckoutIntent(null);

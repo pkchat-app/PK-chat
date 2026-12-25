@@ -266,6 +266,108 @@ function bytesToBase64Chunked(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+function base64ToBytes(rawB64: string): Uint8Array {
+  const binary = atob(rawB64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+export interface EncryptedE2eeEnvelope {
+  encryptedPayload: string;
+  iv: string;
+  version: 'v2' | 'v3';
+}
+
+/**
+ * Encrypts plaintext strictly client-side with AES-256-GCM and returns detached
+ * `encryptedPayload` (versioned base64 ciphertext) and `iv` (base64 12-byte nonce)
+ * so servers/DB never receive plaintext or need to parse a combined blob.
+ */
+export async function encryptE2eePayload(
+  plaintext: string,
+  chatId: string,
+  peerPublicKeyBase64?: string
+): Promise<EncryptedE2eeEnvelope> {
+  const subtle = requireSubtleCrypto();
+  const v2Key = await deriveEcdhChannelAesKeyV2(chatId, peerPublicKeyBase64);
+  const key = v2Key || (await deriveDeviceChannelAesKeyV3(chatId));
+  const version: 'v2' | 'v3' = v2Key ? 'v2' : 'v3';
+  const iv = getRandomBytes(12);
+  const encoded = new TextEncoder().encode(plaintext);
+  try {
+    const cipherBuffer = await subtle.encrypt(
+      { name: 'AES-GCM', iv: iv as Uint8Array<ArrayBuffer> },
+      key,
+      encoded
+    );
+    const cipherBytes = new Uint8Array(cipherBuffer);
+    const encryptedPayload = `${version}:${bytesToBase64Chunked(cipherBytes)}`;
+    const ivBase64 = bytesToBase64Chunked(iv);
+    secureShredUint8Array(cipherBytes);
+    secureShredUint8Array(iv);
+    return {
+      encryptedPayload,
+      iv: ivBase64,
+      version,
+    };
+  } finally {
+    secureShredUint8Array(encoded);
+  }
+}
+
+/**
+ * Decrypts either a detached `{ encryptedPayload, iv }` envelope OR a legacy
+ * combined `v1`/`v2:`/`v3:` payload where the 12-byte IV is prepended.
+ */
+export async function decryptE2eePayload(params: {
+  encryptedPayload: string;
+  iv?: string | null;
+  chatId: string;
+  peerPublicKeyBase64?: string;
+}): Promise<string> {
+  const { encryptedPayload, iv: detachedIv, chatId, peerPublicKeyBase64 } = params;
+  const subtle = requireSubtleCrypto();
+  const isV2 = encryptedPayload.startsWith('v2:');
+  const isV3 = encryptedPayload.startsWith('v3:');
+  const rawB64 = isV2 || isV3 ? encryptedPayload.slice(3) : encryptedPayload;
+
+  let ivBytes: Uint8Array;
+  let cipherBytes: Uint8Array;
+  let combinedBytes: Uint8Array | null = null;
+
+  if (detachedIv && detachedIv.trim().length > 0) {
+    ivBytes = base64ToBytes(detachedIv.trim());
+    cipherBytes = base64ToBytes(rawB64);
+  } else {
+    combinedBytes = base64ToBytes(rawB64);
+    ivBytes = combinedBytes.slice(0, 12);
+    cipherBytes = combinedBytes.slice(12);
+  }
+
+  const key = isV2
+    ? (await deriveEcdhChannelAesKeyV2(chatId, peerPublicKeyBase64)) ||
+      (await deriveDeviceChannelAesKeyV3(chatId))
+    : isV3
+      ? await deriveDeviceChannelAesKeyV3(chatId)
+      : await deriveLegacyReadOnlyAesKeyV1(chatId);
+
+  try {
+    const plainBuffer = await subtle.decrypt(
+      { name: 'AES-GCM', iv: ivBytes as Uint8Array<ArrayBuffer> },
+      key,
+      cipherBytes as Uint8Array<ArrayBuffer>
+    );
+    return new TextDecoder().decode(plainBuffer);
+  } finally {
+    if (combinedBytes) secureShredUint8Array(combinedBytes);
+    secureShredUint8Array(ivBytes);
+    secureShredUint8Array(cipherBytes);
+  }
+}
+
 export async function encryptE2eeText(
   plaintext: string,
   chatId: string,
@@ -294,26 +396,11 @@ export async function decryptE2eeText(
   chatId: string,
   peerPublicKeyBase64?: string
 ): Promise<string> {
-  const subtle = requireSubtleCrypto();
-  const isV2 = payloadBase64.startsWith('v2:');
-  const isV3 = payloadBase64.startsWith('v3:');
-  const rawB64 = isV2 || isV3 ? payloadBase64.slice(3) : payloadBase64;
-  const binary = atob(rawB64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  const iv = bytes.slice(0, 12);
-  const ciphertext = bytes.slice(12);
-  const key = isV2
-    ? (await deriveEcdhChannelAesKeyV2(chatId, peerPublicKeyBase64)) ||
-      (await deriveDeviceChannelAesKeyV3(chatId))
-    : isV3
-      ? await deriveDeviceChannelAesKeyV3(chatId)
-      : await deriveLegacyReadOnlyAesKeyV1(chatId);
-  const plainBuffer = await subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
-  secureShredUint8Array(bytes);
-  return new TextDecoder().decode(plainBuffer);
+  return decryptE2eePayload({
+    encryptedPayload: payloadBase64,
+    chatId,
+    peerPublicKeyBase64,
+  });
 }
 
 /**

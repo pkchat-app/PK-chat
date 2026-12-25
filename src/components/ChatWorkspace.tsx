@@ -245,7 +245,11 @@ import {
   toggleMutedChatId,
   toggleStarredMessageId,
 } from '../lib/chatThemes';
-import { decryptE2eeText, secureShredMediaObjectUrl } from '../lib/crypto';
+import { decryptE2eePayload, secureShredMediaObjectUrl } from '../lib/crypto';
+import {
+  decryptE2eeMessageEnvelope,
+  fetchPeerPublicKeyFromSupabase,
+} from '../lib/e2eeKeyStore';
 import { useAppI18n } from '../lib/i18n';
 import { getSubscriptionEntitlement } from '../lib/subscriptionBilling';
 import {
@@ -256,6 +260,7 @@ import {
 import { beginVoiceNotePlayback, endVoiceNotePlayback } from '../lib/audioTones';
 import { UserAvatar, sanitizeUserAvatarUrl } from './UserAvatar';
 import { ChatAttachmentSheetModal, ChatAttachModalMode } from './ChatAttachmentSheetModal';
+import { SafetyNumberModal } from './SafetyNumberModal';
 import { PkEcgWaveform } from './PkEcgWaveform';
 import {
   BRAND_THEME_EVENT,
@@ -2153,6 +2158,7 @@ export function ChatWorkspace() {
   const markedReadIdsRef = useRef<Set<string>>(new Set());
 
   const [showAttachMenu, setShowAttachMenu] = useState(false);
+  const [showSafetyNumberModal, setShowSafetyNumberModal] = useState(false);
   const [attachModalMode, setAttachModalMode] = useState<ChatAttachModalMode | null>(null);
   const [attachingBusy, setAttachingBusy] = useState(false);
   const [mediaUploadProgress, setMediaUploadProgress] = useState<{
@@ -3791,7 +3797,8 @@ export function ChatWorkspace() {
         chatType: activeScreen === 'group_chat' ? 'group' : 'direct',
         participantIds,
         text: localizedText,
-        messageType: 'text',
+        messageType: effectToTrigger ? 'animation' : 'text',
+        msgType: effectToTrigger ? 'animation' : 'text',
         e2eeEnabled:
           activeScreen === 'individual_chat' ? Boolean(activeDirectChat?.e2eeEnabled) : false,
       });
@@ -4774,11 +4781,17 @@ export function ChatWorkspace() {
       const myUid = supabaseUser?.id || userProfile?.uid || '';
       const chatDoc = directChats.find((c) => c.chatId === msg.chatId);
       const peerUid = chatDoc?.participantIds.find((id) => id !== myUid);
-      const peerPubKey = peerUid
-        ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
-        : undefined;
-      const plain = await decryptE2eeText(msg.encryptedPayload, msg.chatId, peerPubKey);
-      setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: plain }));
+      const remoteKey = peerUid ? await fetchPeerPublicKeyFromSupabase(peerUid) : null;
+      const peerPubKey =
+        remoteKey?.publicKeyBase64 ||
+        (peerUid ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey : undefined);
+      const decrypted = await decryptE2eeMessageEnvelope({
+        encryptedPayload: msg.encryptedPayload,
+        iv: msg.iv,
+        chatId: msg.chatId,
+        peerPublicKeyBase64: peerPubKey,
+      });
+      setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: decrypted.text }));
     } catch {
       if (msg.originalText && msg.originalText.trim().length > 0) {
         setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: msg.originalText }));
@@ -7510,12 +7523,7 @@ export function ChatWorkspace() {
                             {!liveRowActivity &&
                               (chat.lastSenderId === userProfile?.uid ||
                                 (Boolean(supabaseUser?.id) && chat.lastSenderId === supabaseUser?.id)) && (
-                                latestChatMessage?.deliveryStatus === 'failed' ? (
-                                  <AlertCircle
-                                    className="w-3.5 h-3.5 text-rose-500 shrink-0"
-                                    aria-label="Failed to send"
-                                  />
-                                ) : latestChatMessage?.deliveryStatus === 'sending' ? (
+                                latestChatMessage?.deliveryStatus === 'sending' ? (
                                   <Loader2
                                     className="w-3 h-3 text-[#0284C7] animate-spin shrink-0"
                                     aria-label="Sending"
@@ -7943,9 +7951,18 @@ export function ChatWorkspace() {
                     {currentTitle}
                   </h1>
                   {!isGroup && activeDirectChat?.e2eeEnabled && (
-                    <span title="End-to-End Encrypted" className="inline-flex shrink-0">
-                      <Lock className="w-3 h-3 text-white/85" />
-                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setShowSafetyNumberModal(true);
+                      }}
+                      title="End-to-End Encrypted — Tap to verify Safety Number"
+                      aria-label="Verify Safety Number"
+                      className="inline-flex shrink-0 p-0.5 rounded hover:bg-white/15 transition-colors"
+                    >
+                      <Lock className="w-3 h-3 text-white/90" />
+                    </button>
                   )}
                   {currentChatId && mutedChatIds.includes(currentChatId) && (
                     <BellOff className="w-3.5 h-3.5 text-white/85 shrink-0" />
@@ -9137,19 +9154,7 @@ export function ChatWorkspace() {
 
                 const showBubbleTail = !isFramelessCardBubble && !isSameSenderRun;
                 const receiptNode = isMine ? (
-                  msg.deliveryStatus === 'failed' ? (
-                    <span
-                      className="inline-flex items-center gap-0.5 text-[10px] text-rose-600 dark:text-rose-400 font-semibold"
-                      title={
-                        msg.deliveryError
-                          ? `Error (${msg.deliveryErrorCode || 'SEND_FAILED'}): ${msg.deliveryError}`
-                          : `Message failed (${msg.deliveryErrorCode || 'SEND_FAILED'})`
-                      }
-                      aria-label="Failed to deliver"
-                    >
-                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-                    </span>
-                  ) : msg.pendingOfflineSync || msg.deliveryStatus === 'queued' ? (
+                  msg.pendingOfflineSync || msg.deliveryStatus === 'queued' ? (
                     <span
                       className="inline-flex items-center gap-0.5 text-[10px] text-amber-600 dark:text-amber-300 font-semibold"
                       title="Queued offline — sends automatically when online"
@@ -9170,12 +9175,14 @@ export function ChatWorkspace() {
                       isDelivered={Boolean(
                         msg.deliveryStatus === 'delivered' ||
                           (Array.isArray(msg.deliveredTo) &&
-                            msg.deliveredTo.some((id) => id !== msg.senderId))
+                            msg.deliveredTo.some((id) => Boolean(id) && id !== msg.senderId)) ||
+                          (Array.isArray(msg.readBy) &&
+                            msg.readBy.some((id) => Boolean(id) && id !== msg.senderId))
                       )}
                       isSeen={Boolean(
                         (isGroup || userSettings?.readReceipts !== false) &&
                           Array.isArray(msg.readBy) &&
-                          msg.readBy.some((id) => id !== msg.senderId)
+                          msg.readBy.some((id) => Boolean(id) && id !== msg.senderId)
                       )}
                     />
                   )
@@ -10217,38 +10224,6 @@ export function ChatWorkspace() {
                         {receiptNode}
                         </div>
                       </div>
-                      )}
-
-                      {isMine && msg.deliveryStatus === 'failed' && !isDeleted && (
-                        <div className="mt-1.5 pt-1.5 border-t border-rose-300/60 dark:border-rose-700/50 flex items-center justify-between gap-2 text-[11px] text-rose-700 dark:text-rose-300">
-                          <div
-                            className="flex items-start gap-1 min-w-0"
-                            title={msg.deliveryError || 'Message could not be delivered.'}
-                          >
-                            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                            <div className="min-w-0 leading-tight">
-                              <div className="font-semibold truncate">
-                                Failed ({msg.deliveryErrorCode || 'SEND_FAILED'})
-                              </div>
-                              {msg.deliveryError && (
-                                <div className="text-[10px] opacity-90 line-clamp-2 break-words">
-                                  {msg.deliveryError}
-                                </div>
-                              )}
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={(ev) => {
-                              ev.stopPropagation();
-                              void retryFailedMessage(msg.messageId);
-                            }}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-semibold shrink-0 transition-colors"
-                          >
-                            <RefreshCw className="w-3 h-3" />
-                            <span>Retry</span>
-                          </button>
-                        </div>
                       )}
                     </div>
 
@@ -13645,6 +13620,28 @@ export function ChatWorkspace() {
             </div>
           </form>
         </div>
+      )}
+      {!isGroup && (
+        <SafetyNumberModal
+          open={showSafetyNumberModal}
+          onClose={() => setShowSafetyNumberModal(false)}
+          ownUid={supabaseUser?.id || userProfile?.uid || ''}
+          peerUid={
+            activeDirectChat?.participantIds?.find(
+              (id) => id !== (supabaseUser?.id || userProfile?.uid || '')
+            ) || ''
+          }
+          peerName={currentTitle}
+          peerFallbackPublicKey={
+            directoryProfiles.find(
+              (p) =>
+                p.uid ===
+                activeDirectChat?.participantIds?.find(
+                  (id) => id !== (supabaseUser?.id || userProfile?.uid || '')
+                )
+            )?.e2eePublicKey
+          }
+        />
       )}
     </div>
   );

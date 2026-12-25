@@ -9,11 +9,16 @@ export interface OfflineQueuedMessageRecord {
   senderName: string;
   senderLanguage: string;
   messageType: ChatMessage['messageType'];
+  msgType?: string;
   originalText: string;
   encryptedPayload?: string;
+  iv?: string;
   e2eeEnabled: boolean;
   mediaName?: string;
   mediaMimeType?: string;
+  mediaSize?: number;
+  mediaDuration?: number;
+  thumbnailUrl?: string;
   mediaPreviewData?: string;
   replyToId?: string;
   replyToText?: string;
