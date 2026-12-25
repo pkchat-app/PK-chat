@@ -276,6 +276,7 @@ import {
   loadLocalStatuses,
   saveLocalStatuses,
   toEpochMs,
+  uploadOriginalStatusMedia,
   uploadStatusMedia,
 } from '../lib/statusMedia';
 import {
@@ -812,6 +813,26 @@ interface PkChatContextValue {
     onStageChange?: (stage: string) => void;
     signal?: AbortSignal;
   }) => Promise<StatusUpdate>;
+  enqueueStatusUpdates: (
+    items: Array<{
+      mediaType: 'text' | 'image' | 'video';
+      fileOrBlob?: File | Blob;
+      mimeTypeOverride?: string;
+      thumbnailDataUrl?: string;
+      textContent?: string;
+      backgroundColor?: string;
+      fontStyle?: 'sans' | 'serif' | 'mono';
+      caption?: string;
+      trimStartSec?: number;
+      trimEndSec?: number;
+      originalFileSizeBytes?: number;
+      originalDurationSec?: number;
+      privacyMode?: StatusPrivacyMode;
+      excludedViewerIds?: string[];
+      allowedViewerIds?: string[];
+    }>
+  ) => StatusUpdate[];
+  retryStatusUpload: (statusId: string) => void;
   markStatusViewed: (statusId: string) => Promise<void>;
   reactToStatus: (statusId: string, emoji: string) => Promise<void>;
   replyToStatus: (status: StatusUpdate, replyText: string) => Promise<string>;
@@ -1232,6 +1253,24 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const [sharedStatuses, setSharedStatuses] = useState<StatusUpdate[]>([]);
   const [statusNowMs, setStatusNowMs] = useState<number>(() => Date.now());
   const [msgNowMs, setMsgNowMs] = useState<number>(() => Date.now());
+  const pendingStatusUploadsRef = useRef<
+    Map<
+      string,
+      {
+        statusId: string;
+        uid: string;
+        mediaType: 'text' | 'image' | 'video';
+        fileOrBlob?: File | Blob;
+        mimeTypeOverride?: string;
+        thumbnailDataUrl?: string;
+        localPreviewUrl?: string;
+        statusSnapshot: StatusUpdate;
+        abortController?: AbortController;
+      }
+    >
+  >(new Map());
+  const statusUploadQueueRef = useRef<string[]>([]);
+  const statusUploadWorkerRunningRef = useRef(false);
   const [statusPrivacyDefault, setStatusPrivacyDefault] = useState<StatusPrivacyMode>(() => {
     try {
       const saved = localStorage.getItem('pk_status_privacy_mode');
@@ -3035,11 +3074,23 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const mergeStatusPreservingThumb = (
         prevItem: StatusUpdate | undefined,
         nextItem: StatusUpdate
-      ): StatusUpdate => ({
-        ...nextItem,
-        mediaUrl: nextItem.mediaUrl || prevItem?.mediaUrl,
-        thumbnailUrl: nextItem.thumbnailUrl || prevItem?.thumbnailUrl,
-      });
+      ): StatusUpdate => {
+        const keepLocalState =
+          prevItem?.uploadState === 'uploading' || prevItem?.uploadState === 'failed';
+        return {
+          ...nextItem,
+          mediaUrl: keepLocalState ? prevItem?.mediaUrl : nextItem.mediaUrl || prevItem?.mediaUrl,
+          thumbnailUrl: nextItem.thumbnailUrl || prevItem?.thumbnailUrl,
+          localPreviewUrl: prevItem?.localPreviewUrl,
+          uploadState: keepLocalState ? prevItem?.uploadState : nextItem.uploadState ?? prevItem?.uploadState,
+          uploadProgress: keepLocalState ? prevItem?.uploadProgress : undefined,
+          uploadError: keepLocalState ? prevItem?.uploadError : undefined,
+          trimStartSec: nextItem.trimStartSec ?? prevItem?.trimStartSec,
+          trimEndSec: nextItem.trimEndSec ?? prevItem?.trimEndSec,
+          originalFileSizeBytes: nextItem.originalFileSizeBytes ?? prevItem?.originalFileSizeBytes,
+          originalDurationSec: nextItem.originalDurationSec ?? prevItem?.originalDurationSec,
+        };
+      };
       setOwnStatuses((prev) => {
         const byId = new Map<string, StatusUpdate>();
         prev.filter((s) => isStatusActive(s, now)).forEach((s) => byId.set(s.statusId, s));
@@ -9732,6 +9783,290 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     ]
   );
 
+  const drainStatusUploadQueue = useCallback(async () => {
+    if (statusUploadWorkerRunningRef.current) return;
+    statusUploadWorkerRunningRef.current = true;
+    try {
+      while (statusUploadQueueRef.current.length > 0) {
+        const nextId = statusUploadQueueRef.current.shift();
+        if (!nextId) continue;
+        const job = pendingStatusUploadsRef.current.get(nextId);
+        if (!job) continue;
+
+        const controller = new AbortController();
+        job.abortController = controller;
+
+        let lastReportedPct = -1;
+        const updateProgress = (pct: number) => {
+          const rounded = Math.max(0, Math.min(100, Math.round(pct)));
+          if (rounded === lastReportedPct || (rounded < 100 && rounded - lastReportedPct < 5)) {
+            return;
+          }
+          lastReportedPct = rounded;
+          if (!pendingStatusUploadsRef.current.has(nextId)) return;
+          setOwnStatuses((prev) =>
+            prev.map((s) =>
+              s.statusId === nextId && s.uploadState === 'uploading'
+                ? { ...s, uploadProgress: rounded }
+                : s
+            )
+          );
+        };
+
+        try {
+          let finalStatus: StatusUpdate = {
+            ...job.statusSnapshot,
+            uploadState: 'uploaded',
+            uploadProgress: 100,
+            uploadError: undefined,
+          };
+
+          if (job.mediaType !== 'text' && job.fileOrBlob) {
+            const uploaded = await uploadOriginalStatusMedia({
+              uid: job.uid,
+              mediaType: job.mediaType,
+              fileOrBlob: job.fileOrBlob,
+              mimeTypeOverride: job.mimeTypeOverride,
+              thumbnailDataUrl: job.thumbnailDataUrl,
+              onProgress: updateProgress,
+              signal: controller.signal,
+            });
+            if (!pendingStatusUploadsRef.current.has(nextId)) {
+              // Deleted by user while uploading; clean up orphaned uploaded object
+              if (uploaded.storagePath) {
+                void deleteStatusMediaFromStorage(uploaded.storagePath).catch(() => {});
+              }
+              continue;
+            }
+            finalStatus = {
+              ...finalStatus,
+              mediaUrl: uploaded.mediaUrl,
+              mediaMimeType: uploaded.mediaMimeType,
+              storagePath: uploaded.storagePath,
+              ...(uploaded.thumbnailUrl ? { thumbnailUrl: uploaded.thumbnailUrl } : {}),
+              localPreviewUrl: job.localPreviewUrl,
+            };
+          }
+
+          // Persist to Supabase `statuses` + broadcast (without localPreviewUrl)
+          const { localPreviewUrl: _dropPreview, uploadProgress: _dropProg, uploadError: _dropErr, ...remotePayload } =
+            finalStatus;
+          const published = await publishStatusToSupabase(remotePayload);
+          if (!published && job.mediaType !== 'text') {
+            throw new Error('Status uploaded, but could not sync right now. Tap Retry.');
+          }
+
+          if (pendingStatusUploadsRef.current.has(nextId)) {
+            setOwnStatuses((prev) =>
+              prev.map((s) => (s.statusId === nextId ? { ...s, ...finalStatus } : s))
+            );
+            // Keep job removed on success; localPreviewUrl stays valid until deleted/unmounted
+            pendingStatusUploadsRef.current.delete(nextId);
+          }
+        } catch (err) {
+          if (controller.signal.aborted || !pendingStatusUploadsRef.current.has(nextId)) {
+            continue;
+          }
+          const message =
+            err instanceof Error
+              ? err.message
+              : `Unable to upload ${job.mediaType} status. Tap Retry.`;
+          setOwnStatuses((prev) =>
+            prev.map((s) =>
+              s.statusId === nextId
+                ? { ...s, uploadState: 'failed', uploadError: message }
+                : s
+            )
+          );
+        } finally {
+          job.abortController = undefined;
+        }
+      }
+    } finally {
+      statusUploadWorkerRunningRef.current = false;
+      // If items were added right as the loop exited, re-run immediately
+      if (statusUploadQueueRef.current.length > 0) {
+        void drainStatusUploadQueue();
+      }
+    }
+  }, []);
+
+  const enqueueStatusUpdates = useCallback(
+    (
+      items: Array<{
+        mediaType: 'text' | 'image' | 'video';
+        fileOrBlob?: File | Blob;
+        mimeTypeOverride?: string;
+        thumbnailDataUrl?: string;
+        textContent?: string;
+        backgroundColor?: string;
+        fontStyle?: 'sans' | 'serif' | 'mono';
+        caption?: string;
+        trimStartSec?: number;
+        trimEndSec?: number;
+        originalFileSizeBytes?: number;
+        originalDurationSec?: number;
+        privacyMode?: StatusPrivacyMode;
+        excludedViewerIds?: string[];
+        allowedViewerIds?: string[];
+      }>
+    ): StatusUpdate[] => {
+      if (globalSecurityState.status === 'LOCKDOWN') {
+        throw new Error('Posting Status updates is paused during Emergency Security Lockdown.');
+      }
+      if (!Array.isArray(items) || items.length === 0) return [];
+
+      const uid =
+        supabaseUser?.id ||
+        userProfile?.uid ||
+        userAccount?.uid ||
+        'pkchat_local_user';
+      const baseNowMs = Date.now();
+      const authorName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber).slice(0, 100);
+      const authorAvatar = profileMedia?.avatarDataUrl || userProfile?.avatarUrl || '';
+      const contactUids = buildKnownContactUids();
+      const blockedUserIds = profileMedia?.blockedUserIds || userProfile?.blockedUserIds || [];
+
+      const createdItems: StatusUpdate[] = [];
+      for (let i = 0; i < items.length; i += 1) {
+        const item = items[i];
+        const statusTextSafety = detectExplicitSexualContent(
+          `${item.textContent || ''}\n${item.caption || ''}`
+        );
+        if (!statusTextSafety.safe) {
+          throw new Error(
+            statusTextSafety.blockedReason ||
+              'Status update blocked: explicit or sexual content is strictly prohibited on PK CHAT.'
+          );
+        }
+
+        const statusId = `st_${baseNowMs + i}_${Math.random().toString(36).slice(2, 7)}`;
+        const privacyMode = item.privacyMode || statusPrivacyDefault;
+        const excludedViewerIds = item.excludedViewerIds ?? statusExcludedDefault;
+        const allowedViewerIds = item.allowedViewerIds ?? statusAllowedDefault;
+        const authorizedViewerIds = computeAuthorizedViewerIds({
+          ownerUid: uid,
+          privacyMode,
+          contactUids,
+          excludedIds: excludedViewerIds,
+          allowedIds: allowedViewerIds,
+          blockedUserIds,
+        });
+
+        const localPreviewUrl =
+          item.mediaType !== 'text' && item.fileOrBlob
+            ? URL.createObjectURL(item.fileOrBlob)
+            : undefined;
+        const createdIso = new Date(baseNowMs + i).toISOString();
+        const expiresAtIso = new Date(baseNowMs + i + STATUS_TTL_MS).toISOString();
+
+        const optimisticStatus: StatusUpdate = {
+          statusId,
+          userId: uid,
+          authorName,
+          authorAvatar,
+          mediaType: item.mediaType,
+          ...(item.mediaType === 'text'
+            ? {
+                textContent: (item.textContent || '').trim().slice(0, 700),
+                backgroundColor: (item.backgroundColor || '#0284c7').slice(0, 32),
+                fontStyle: item.fontStyle || 'sans',
+              }
+            : {
+                mediaUrl: localPreviewUrl,
+                localPreviewUrl,
+                ...(item.thumbnailDataUrl && item.thumbnailDataUrl.startsWith('data:image/')
+                  ? { thumbnailUrl: item.thumbnailDataUrl }
+                  : {}),
+                mediaMimeType:
+                  item.mimeTypeOverride ||
+                  item.fileOrBlob?.type ||
+                  (item.mediaType === 'video' ? 'video/mp4' : 'image/jpeg'),
+                ...(item.caption?.trim() ? { caption: item.caption.trim().slice(0, 500) } : {}),
+                ...(typeof item.trimStartSec === 'number' ? { trimStartSec: item.trimStartSec } : {}),
+                ...(typeof item.trimEndSec === 'number' ? { trimEndSec: item.trimEndSec } : {}),
+                ...(typeof item.originalFileSizeBytes === 'number'
+                  ? { originalFileSizeBytes: item.originalFileSizeBytes }
+                  : item.fileOrBlob
+                    ? { originalFileSizeBytes: item.fileOrBlob.size }
+                    : {}),
+                ...(typeof item.originalDurationSec === 'number'
+                  ? { originalDurationSec: item.originalDurationSec }
+                  : {}),
+              }),
+          privacyMode,
+          authorizedViewerIds,
+          excludedViewerIds,
+          allowedViewerIds,
+          viewedByUids: [],
+          viewers: [],
+          reactions: [],
+          createdAt: createdIso,
+          expiresAt: expiresAtIso,
+          uploadState: item.mediaType === 'text' ? 'uploaded' : 'uploading',
+          uploadProgress: item.mediaType === 'text' ? 100 : 2,
+        };
+
+        createdItems.push(optimisticStatus);
+        pendingStatusUploadsRef.current.set(statusId, {
+          statusId,
+          uid,
+          mediaType: item.mediaType,
+          fileOrBlob: item.fileOrBlob,
+          mimeTypeOverride: item.mimeTypeOverride,
+          thumbnailDataUrl: item.thumbnailDataUrl,
+          localPreviewUrl,
+          statusSnapshot: optimisticStatus,
+        });
+        statusUploadQueueRef.current.push(statusId);
+      }
+
+      // 0ms optimistic render in My status — never wait for network upload
+      setOwnStatuses((prev) => [
+        ...prev.filter((s) => isStatusActive(s)),
+        ...createdItems,
+      ]);
+
+      // Start detached sequential background queue
+      void drainStatusUploadQueue();
+
+      return createdItems;
+    },
+    [
+      buildKnownContactUids,
+      drainStatusUploadQueue,
+      globalSecurityState.status,
+      profileMedia?.avatarDataUrl,
+      profileMedia?.blockedUserIds,
+      statusAllowedDefault,
+      statusExcludedDefault,
+      statusPrivacyDefault,
+      supabaseUser?.id,
+      userAccount?.phoneNumber,
+      userAccount?.uid,
+      userProfile,
+    ]
+  );
+
+  const retryStatusUpload = useCallback(
+    (statusId: string) => {
+      const job = pendingStatusUploadsRef.current.get(statusId);
+      if (!job) return;
+      if (!statusUploadQueueRef.current.includes(statusId)) {
+        statusUploadQueueRef.current.push(statusId);
+      }
+      setOwnStatuses((prev) =>
+        prev.map((s) =>
+          s.statusId === statusId
+            ? { ...s, uploadState: 'uploading', uploadProgress: 4, uploadError: undefined }
+            : s
+        )
+      );
+      void drainStatusUploadQueue();
+    },
+    [drainStatusUploadQueue]
+  );
+
   const markStatusViewed = useCallback(
     async (statusId: string) => {
       const uid = userProfile?.uid || userAccount?.uid || 'pkchat_local_user';
@@ -9863,13 +10198,35 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   );
 
   const deleteStatusUpdate = useCallback(async (status: StatusUpdate) => {
+    // Cancel any in-flight optimistic background upload & free blob URL safely
+    const pendingJob = pendingStatusUploadsRef.current.get(status.statusId);
+    if (pendingJob) {
+      pendingJob.abortController?.abort();
+      pendingStatusUploadsRef.current.delete(status.statusId);
+    }
+    statusUploadQueueRef.current = statusUploadQueueRef.current.filter(
+      (id) => id !== status.statusId
+    );
+    const previewToRevoke = status.localPreviewUrl || pendingJob?.localPreviewUrl;
+    if (previewToRevoke && previewToRevoke.startsWith('blob:')) {
+      window.setTimeout(() => {
+        try {
+          URL.revokeObjectURL(previewToRevoke);
+        } catch {
+          // ignore
+        }
+      }, 250);
+    }
+
     setOwnStatuses((prev) => prev.filter((s) => s.statusId !== status.statusId));
     setSharedStatuses((prev) => prev.filter((s) => s.statusId !== status.statusId));
     try {
       if (status.storagePath) {
         await deleteStatusMediaFromStorage(status.storagePath).catch(() => {});
       }
-      await deleteStatusInSupabase(status.statusId, status.storagePath);
+      if (status.uploadState !== 'uploading' && status.uploadState !== 'failed') {
+        await deleteStatusInSupabase(status.statusId, status.storagePath);
+      }
     } catch {
       // Non-fatal local delete already applied
     }
@@ -10532,6 +10889,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     statusAllowedDefault,
     saveStatusPrivacyPreferences,
     createStatusUpdate,
+    enqueueStatusUpdates,
+    retryStatusUpload,
     markStatusViewed,
     reactToStatus,
     replyToStatus,

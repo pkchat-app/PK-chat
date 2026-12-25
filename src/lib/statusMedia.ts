@@ -53,7 +53,17 @@ export function saveLocalStatuses(statuses: StatusUpdate[], ownerUid?: string | 
   try {
     const now = Date.now();
     const active = statuses
-      .filter((s) => s && typeof s.statusId === 'string' && isStatusActive(s, now))
+      .filter((s) => {
+        if (!s || typeof s.statusId !== 'string' || !isStatusActive(s, now)) return false;
+        // Never persist un-uploaded local blob-only optimistic statuses across page reloads
+        if (s.uploadState === 'uploading' || s.uploadState === 'failed') return false;
+        if (typeof s.mediaUrl === 'string' && s.mediaUrl.startsWith('blob:')) return false;
+        return true;
+      })
+      .map((s) => {
+        const { localPreviewUrl: _dropPreview, uploadProgress: _dropProg, uploadError: _dropErr, ...clean } = s;
+        return clean;
+      })
       .slice(-30);
     try {
       window.localStorage.setItem(scopedKey, JSON.stringify(active));
@@ -97,7 +107,7 @@ export const STATUS_TEXT_BACKGROUNDS = [
   { id: 'gold', label: 'Amber Gold', css: '#B45309', gradient: 'from-amber-600 to-yellow-600' },
 ] as const;
 
-export const STATUS_QUICK_REACTIONS = ['❤️', '😂', '😮', '😢', '🙏', '🔥'] as const;
+export const STATUS_QUICK_REACTIONS = ['🩵', '🙏', '😂', '😮', '😢', '🔥'] as const;
 
 export function toEpochMs(value: unknown): number {
   if (!value) return 0;
@@ -1123,6 +1133,153 @@ export async function uploadStatusMedia(params: {
       { cause: err }
     );
   }
+}
+
+/**
+ * Uploads a Status photo or video at EXACT original quality (ZERO resizing,
+ * ZERO downscaling, ZERO JPEG re-encoding, ZERO bitrate reduction) directly to
+ * the Supabase `statuses` bucket. Optional video thumbnail extraction runs
+ * separately strictly for UI preview without altering the original video file.
+ */
+export async function uploadOriginalStatusMedia(params: {
+  uid: string;
+  mediaType: 'image' | 'video';
+  fileOrBlob: File | Blob;
+  mimeTypeOverride?: string;
+  thumbnailDataUrl?: string;
+  onProgress?: (pct: number) => void;
+  onStageChange?: (stage: string) => void;
+  signal?: AbortSignal;
+}): Promise<{
+  mediaUrl: string;
+  mediaMimeType: string;
+  storagePath: string;
+  storedInStorage: boolean;
+  thumbnailUrl?: string;
+}> {
+  const {
+    uid,
+    mediaType,
+    fileOrBlob,
+    mimeTypeOverride,
+    thumbnailDataUrl,
+    onProgress,
+    onStageChange,
+    signal,
+  } = params;
+
+  if (!uid) {
+    throw new Error('User profile required to upload Status updates.');
+  }
+  if (signal?.aborted) {
+    throw new Error('Upload canceled by user.');
+  }
+  if (!fileOrBlob || fileOrBlob.size === 0) {
+    throw new Error(`Selected ${mediaType} file is empty.`);
+  }
+  const maxBytes = mediaType === 'video' ? 100 * 1024 * 1024 : 25 * 1024 * 1024;
+  if (fileOrBlob.size > maxBytes) {
+    throw new Error(
+      `Status ${mediaType} exceeds the ${mediaType === 'video' ? '100 MB' : '25 MB'} upload limit.`
+    );
+  }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('You appear to be offline. Tap Retry when connected.');
+  }
+
+  // Validate magic bytes on the raw header without mutating or re-encoding the file
+  try {
+    const headerSlice = await fileOrBlob.slice(0, 64).arrayBuffer();
+    const magicResult = inspectMagicBytesBuffer(new Uint8Array(headerSlice), {
+      fileName: fileOrBlob instanceof File ? fileOrBlob.name : `status.${mediaType === 'video' ? 'mp4' : 'jpg'}`,
+      mimeType: mimeTypeOverride || fileOrBlob.type,
+    });
+    if (!magicResult.safe) {
+      throw new Error(magicResult.blockedReason || 'File blocked by security signature check.');
+    }
+  } catch (err) {
+    if (err instanceof Error && /blocked|signature|executable|corrupt/i.test(err.message)) {
+      throw err;
+    }
+  }
+
+  const fileNameHint = fileOrBlob instanceof File ? fileOrBlob.name.toLowerCase() : '';
+  const rawMime = (mimeTypeOverride || fileOrBlob.type || '').split(';')[0].trim().toLowerCase();
+  const safeMime =
+    mediaType === 'image'
+      ? rawMime.startsWith('image/')
+        ? rawMime
+        : fileNameHint.endsWith('.png')
+          ? 'image/png'
+          : fileNameHint.endsWith('.webp')
+            ? 'image/webp'
+            : fileNameHint.endsWith('.gif')
+              ? 'image/gif'
+              : fileNameHint.endsWith('.avif')
+                ? 'image/avif'
+                : fileNameHint.endsWith('.heic')
+                  ? 'image/heic'
+                  : fileNameHint.endsWith('.heif')
+                    ? 'image/heif'
+                    : fileNameHint.endsWith('.bmp')
+                      ? 'image/bmp'
+                      : 'image/jpeg'
+      : rawMime.startsWith('video/')
+        ? rawMime
+        : fileNameHint.endsWith('.webm')
+          ? 'video/webm'
+          : fileNameHint.endsWith('.mov')
+            ? 'video/quicktime'
+            : fileNameHint.endsWith('.m4v')
+              ? 'video/x-m4v'
+              : fileNameHint.endsWith('.3gp')
+                ? 'video/3gpp'
+                : fileNameHint.endsWith('.mkv')
+                  ? 'video/x-matroska'
+                  : 'video/mp4';
+
+  let resolvedThumbnailUrl =
+    thumbnailDataUrl && thumbnailDataUrl.startsWith('data:image/') ? thumbnailDataUrl : '';
+  if (mediaType === 'video' && !resolvedThumbnailUrl) {
+    try {
+      const extracted = await extractVideoThumbnailDataUrl(fileOrBlob, { timeoutMs: 2800 });
+      resolvedThumbnailUrl = extracted.thumbnailDataUrl;
+    } catch {
+      // Non-fatal; original video still uploads untouched
+    }
+  }
+
+  onStageChange?.(
+    mediaType === 'video'
+      ? 'Uploading original video to statuses...'
+      : 'Uploading original photo to statuses...'
+  );
+  onProgress?.(12);
+
+  // Upload exact raw original File/Blob directly to Supabase `statuses` bucket (zero compression)
+  const uploaded = await uploadStatusMediaToSupabaseStorage({
+    uid,
+    blob: fileOrBlob,
+    mimeType: safeMime,
+    mediaType,
+    signal,
+    onProgress,
+  });
+
+  if (uploaded) {
+    onProgress?.(100);
+    return {
+      mediaUrl: uploaded.publicUrl,
+      mediaMimeType: safeMime,
+      storagePath: uploaded.storagePath,
+      storedInStorage: true,
+      ...(resolvedThumbnailUrl ? { thumbnailUrl: resolvedThumbnailUrl } : {}),
+    };
+  }
+
+  throw new Error(
+    `Original ${mediaType} upload failed. Tap Retry to upload again.`
+  );
 }
 
 export async function deleteStatusMediaFromStorage(storagePath?: string): Promise<void> {

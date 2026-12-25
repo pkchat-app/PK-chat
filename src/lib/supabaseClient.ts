@@ -223,4 +223,41 @@ export function getSupabaseClient(): SupabaseClient {
   return cachedClient;
 }
 
+const alternateClients = new Map<string, SupabaseClient>();
+
+/**
+ * Returns the primary Supabase client when credentials match slot 1, or a cached
+ * dedicated client for alternate signaling chain slots (2-5) without interfering
+ * with primary auth session storage.
+ */
+export function getSupabaseClientForCredentials(url: string, anonKey: string): SupabaseClient {
+  const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
+  const cleanKey = String(anonKey || '').trim();
+  const primary = getSupabaseConfigStatus();
+  if (
+    !cleanUrl ||
+    !cleanKey ||
+    (primary.url && cleanUrl === primary.url.replace(/\/+$/, '') && cleanKey === primary.anonKey)
+  ) {
+    return getSupabaseClient();
+  }
+  const cacheKey = `${cleanUrl}::${cleanKey.slice(0, 16)}::${cleanKey.length}`;
+  const existing = alternateClients.get(cacheKey);
+  if (existing) return existing;
+  const altClient = createClient(cleanUrl, cleanKey, {
+    auth: {
+      persistSession: false,
+      autoRefreshToken: false,
+      detectSessionInUrl: false,
+    },
+    realtime: {
+      params: {
+        eventsPerSecond: 20,
+      },
+    },
+  });
+  alternateClients.set(cacheKey, altClient);
+  return altClient;
+}
+
 export const supabase: SupabaseClient = getSupabaseClient();

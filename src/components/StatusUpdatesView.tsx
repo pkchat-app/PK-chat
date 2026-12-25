@@ -56,11 +56,16 @@ import { UserAvatar } from './UserAvatar';
 import { SponsoredMarketplaceSection } from './SponsoredMarketplaceSection';
 import { PeopleFirstUpdatesCard } from './PeopleFirstUpdatesCard';
 import {
+  ClassicBlueMarbleHeart,
   HeartShowerParticle,
   PkChatBlueGlassHeart,
   PkChatHeartShowerOverlay,
   createBlueGlassHeartShower,
 } from './PkChatBlueGlassHeart';
+import {
+  StatusDraftItem,
+  WhatsAppStatusComposer,
+} from './WhatsAppStatusComposer';
 
 const statusVideoThumbCache = new Map<string, string>();
 const MAX_VIDEO_THUMB_CACHE_ENTRIES = 80;
@@ -319,12 +324,15 @@ export function StatusUpdatesView() {
     profileMedia,
     contacts,
     directoryProfiles,
+    messages,
     statuses,
     statusPrivacyDefault,
     statusExcludedDefault,
     statusAllowedDefault,
     saveStatusPrivacyPreferences,
     createStatusUpdate,
+    enqueueStatusUpdates,
+    retryStatusUpload,
     markStatusViewed,
     reactToStatus,
     replyToStatus,
@@ -341,7 +349,10 @@ export function StatusUpdatesView() {
     [statuses, uid]
   );
 
-  // Composer Modal state
+  // WhatsApp-style Gallery Multi-Select & Per-Item Editor Modal
+  const [galleryEditorOpen, setGalleryEditorOpen] = useState(false);
+
+  // Composer Modal state (Text status & legacy fallback)
   const [composerOpen, setComposerOpen] = useState(false);
   const [composerMode, setComposerMode] = useState<'image' | 'video' | 'text'>('image');
   const [selectedFile, setSelectedFile] = useState<File | Blob | null>(null);
@@ -366,10 +377,12 @@ export function StatusUpdatesView() {
   const [statusScheduleAt, setStatusScheduleAt] = useState<string>(() =>
     toLocalDateTimeInputValue(getTonightMidnightDate())
   );
-  // Signature Glossy Cyan-Blue 3D Glass Heart top-to-bottom falling shower & owner open counter
+  // Signature Classic Blue Marble Heart top-to-bottom falling shower & owner open counter
   const [statusHeartShower, setStatusHeartShower] = useState<HeartShowerParticle[]>([]);
+  const [statusHeartShowerFading, setStatusHeartShowerFading] = useState(false);
   const [viewerOpenNonce, setViewerOpenNonce] = useState(0);
   const heartShowerTimerRef = useRef<number | null>(null);
+  const heartShowerFadeTimerRef = useRef<number | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
   // Camera capture (Photo Snapshot & Video Recording)
@@ -493,8 +506,8 @@ export function StatusUpdatesView() {
       setPrivacyModalOpen(true);
     };
     const onQuickCamera = () => {
-      setComposerMode('image');
-      setComposerOpen(true);
+      setComposerOpen(false);
+      setGalleryEditorOpen(true);
     };
     window.addEventListener('pkchat-open-status-privacy', onOpenPrivacy);
     window.addEventListener('pkchat-quick-camera', onQuickCamera);
@@ -539,9 +552,54 @@ export function StatusUpdatesView() {
 
   const openComposer = (mode: 'image' | 'video' | 'text') => {
     resetComposer();
-    setComposerMode(mode);
-    setComposerOpen(true);
+    if (mode === 'text') {
+      setGalleryEditorOpen(false);
+      setComposerMode('text');
+      setComposerOpen(true);
+      return;
+    }
+    setComposerOpen(false);
+    setGalleryEditorOpen(true);
   };
+
+  const handleSendGalleryBatch = useCallback(
+    (items: StatusDraftItem[]) => {
+      if (items.length === 0) return;
+      setStatusError(null);
+      try {
+        enqueueStatusUpdates(
+          items.map((item) => ({
+            mediaType: item.kind,
+            fileOrBlob: item.file,
+            mimeTypeOverride: item.file.type || (item.kind === 'video' ? 'video/mp4' : 'image/jpeg'),
+            caption: item.caption.trim() || undefined,
+            trimStartSec:
+              item.kind === 'video' && item.trimStartSec >= 0 ? item.trimStartSec : undefined,
+            trimEndSec:
+              item.kind === 'video' && item.trimEndSec > item.trimStartSec
+                ? item.trimEndSec
+                : item.durationSec > 0
+                  ? item.durationSec
+                  : undefined,
+            originalFileSizeBytes: item.file.size,
+            originalDurationSec: item.durationSec > 0 ? item.durationSec : undefined,
+            privacyMode: statusPrivacyDefault,
+            excludedViewerIds: statusExcludedDefault,
+            allowedViewerIds: statusAllowedDefault,
+          }))
+        );
+        setStatusBanner(
+          items.length > 1
+            ? `Adding ${items.length} statuses in background...`
+            : 'Adding status...'
+        );
+        window.setTimeout(() => setStatusBanner(null), 2600);
+      } catch (err) {
+        setStatusError(err instanceof Error ? err.message : 'Unable to add Status updates.');
+      }
+    },
+    [enqueueStatusUpdates, statusAllowedDefault, statusExcludedDefault, statusPrivacyDefault]
+  );
 
   const handleSelectGalleryFile = async (
     e: React.ChangeEvent<HTMLInputElement>,
@@ -1197,45 +1255,91 @@ export function StatusUpdatesView() {
     return () => window.clearInterval(timer);
   }, [activeStory, handleNextStory, viewerPaused, viewersDrawerOpen]);
 
-  const triggerStatusBlueHeartShower = useCallback((count = 20) => {
-    if (heartShowerTimerRef.current) {
-      window.clearTimeout(heartShowerTimerRef.current);
-    }
-    const batch = createBlueGlassHeartShower(count, 'status_like');
-    setStatusHeartShower(batch);
-    heartShowerTimerRef.current = window.setTimeout(() => {
-      setStatusHeartShower([]);
-      heartShowerTimerRef.current = null;
-    }, 2400);
-  }, []);
+  const triggerStatusBlueHeartShower = useCallback(
+    (count = 22, options?: { totalMs?: number; quickBurst?: boolean }) => {
+      if (heartShowerTimerRef.current) {
+        window.clearTimeout(heartShowerTimerRef.current);
+      }
+      if (heartShowerFadeTimerRef.current) {
+        window.clearTimeout(heartShowerFadeTimerRef.current);
+      }
+      const totalMs = options?.totalMs ?? 2100;
+      const fadeStartMs = Math.max(250, totalMs - 300);
+      const batch = createBlueGlassHeartShower(count, 'status_like', {
+        quickBurst: options?.quickBurst,
+      });
+      setStatusHeartShowerFading(false);
+      setStatusHeartShower(batch);
+      heartShowerFadeTimerRef.current = window.setTimeout(() => {
+        setStatusHeartShowerFading(true);
+        heartShowerFadeTimerRef.current = null;
+      }, fadeStartMs);
+      heartShowerTimerRef.current = window.setTimeout(() => {
+        setStatusHeartShower([]);
+        setStatusHeartShowerFading(false);
+        heartShowerTimerRef.current = null;
+      }, totalMs);
+    },
+    []
+  );
 
-  // Cleanup heart shower timer on unmount
+  // Cleanup heart shower timers on unmount
   useEffect(() => {
     return () => {
       if (heartShowerTimerRef.current) {
         window.clearTimeout(heartShowerTimerRef.current);
       }
+      if (heartShowerFadeTimerRef.current) {
+        window.clearTimeout(heartShowerFadeTimerRef.current);
+      }
     };
   }, []);
 
   // Every single time the status owner opens or re-opens a liked status, play the
-  // top-to-bottom falling glossy cyan-blue 3D glass heart shower (play nothing when unliked / 0 likes).
-  const activeStoryHeartLikeCount = useMemo(() => {
-    if (!activeStory?.reactions?.length) return 0;
-    return activeStory.reactions.filter((r) => isStatusHeartEmoji(r.emoji)).length;
-  }, [activeStory]);
+  // Classic Blue Marble heart shower for ~1 second (1050ms) and auto fade-out (nothing when 0 likes).
+  const activeStoryLikers = useMemo(() => {
+    if (!activeStory?.reactions?.length) return [];
+    const seen = new Set<string>();
+    const list: Array<{ userId: string; name: string; avatar?: string }> = [];
+    activeStory.reactions
+      .filter((r) => isStatusHeartEmoji(r.emoji))
+      .forEach((r) => {
+        if (seen.has(r.userId)) return;
+        seen.add(r.userId);
+        const viewerMatch = activeStory.viewers?.find((v) => v.viewerId === r.userId);
+        const dirMatch = directoryProfiles.find((p) => p.uid === r.userId);
+        list.push({
+          userId: r.userId,
+          name: viewerMatch?.viewerName || r.userName || dirMatch?.fullName || 'Contact',
+          avatar: viewerMatch?.viewerAvatar || dirMatch?.avatarUrl,
+        });
+      });
+    return list;
+  }, [activeStory, directoryProfiles]);
+
+  const activeStoryHeartLikeCount = activeStoryLikers.length;
+
+  const activeStoryComments = useMemo(() => {
+    if (!activeStory) return [];
+    return messages.filter((m) => m.replyToId === activeStory.statusId);
+  }, [activeStory, messages]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       if (!activeStory || !viewerAuthorUid) {
         setStatusHeartShower([]);
+        setStatusHeartShowerFading(false);
         return;
       }
       if (activeStory.userId === uid) {
         if (activeStoryHeartLikeCount > 0) {
-          triggerStatusBlueHeartShower(Math.min(24, 14 + activeStoryHeartLikeCount * 2));
+          triggerStatusBlueHeartShower(Math.min(26, Math.max(18, 16 + activeStoryHeartLikeCount * 2)), {
+            totalMs: 1050,
+            quickBurst: true,
+          });
         } else {
           setStatusHeartShower([]);
+          setStatusHeartShowerFading(false);
         }
       }
     }, 0);
@@ -1536,10 +1640,23 @@ export function StatusUpdatesView() {
               <h2 className="text-[16px] font-semibold text-[#111B21] dark:text-[#E9EDEF] leading-snug truncate">
                 {t('status.myStatus', 'My status')}
               </h2>
-              <p className="text-[13px] text-[#667781] dark:text-[#8696A0] truncate">
-                {myStatuses.length > 0
-                  ? `${formatStatusRelativeTime(myStatuses[myStatuses.length - 1].createdAt)} · ${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}`
-                  : 'Tap to add status update'}
+              <p className="text-[13px] text-[#667781] dark:text-[#8696A0] truncate flex items-center gap-1.5">
+                {myStatuses.some((s) => s.uploadState === 'uploading') ? (
+                  <>
+                    <Loader2 className="w-3 h-3 animate-spin text-[#0284C7] shrink-0" />
+                    <span className="text-[#0284C7] dark:text-[#38BDF8] font-medium">
+                      Adding status...
+                    </span>
+                  </>
+                ) : myStatuses.some((s) => s.uploadState === 'failed') ? (
+                  <span className="text-rose-600 dark:text-rose-400 font-medium">
+                    Upload failed · tap Retry below
+                  </span>
+                ) : myStatuses.length > 0 ? (
+                  `${formatStatusRelativeTime(myStatuses[myStatuses.length - 1].createdAt)} · ${myStatuses.length} update${myStatuses.length > 1 ? 's' : ''}`
+                ) : (
+                  'Tap to add status update'
+                )}
               </p>
             </div>
           </button>
@@ -1566,99 +1683,55 @@ export function StatusUpdatesView() {
           </div>
         </div>
 
-        {/* Owner Active Status Pills (with circular video/photo/text frame + view count & delete) */}
-        {myStatuses.length > 0 && (
-          <div className="px-3.5 pb-2.5 pt-1 border-t border-slate-100 dark:border-[#222E35] divide-y divide-slate-100 dark:divide-[#222E35]">
-            {myStatuses.map((st, idx) => (
-              <div
-                key={st.statusId}
-                className="py-2 flex items-center justify-between gap-2"
-              >
-                <button
-                  type="button"
-                  onClick={() => {
-                    setViewerAuthorUid(uid);
-                    setViewerIndex(idx);
-                    setViewerPaused(false);
-                    setProgressPct(0);
-                    setViewersDrawerOpen(false);
-                  }}
-                  className="flex items-center gap-2.5 min-w-0 flex-1 text-left"
-                >
-                  {st.mediaType === 'image' && st.mediaUrl ? (
-                    <img src={st.mediaUrl} alt="Status" className="w-10 h-10 rounded-full object-cover shrink-0 border-2 border-[#0EA5E9]" />
-                  ) : st.mediaType === 'video' ? (
-                    <div className="relative w-10 h-10 rounded-full overflow-hidden shrink-0 border-2 border-[#0EA5E9] bg-slate-900">
-                      <VideoFrameThumb
-                        thumbnailUrl={st.thumbnailUrl}
-                        mediaUrl={st.mediaUrl}
-                        alt={st.caption || 'Video status'}
-                        className="w-full h-full object-cover"
-                      />
-                      <span
-                        aria-hidden="true"
-                        className="absolute bottom-0 right-0 w-4 h-4 rounded-full bg-black/75 border border-white/70 flex items-center justify-center"
+        {/* Updates screen stays clean: only My status circle preview shows (no long published status list or inline action icons).
+            Show compact status strip ONLY while an upload is actively in-flight or failed so Retry remains accessible. */}
+        {myStatuses.some((s) => s.uploadState === 'uploading' || s.uploadState === 'failed') && (
+          <div className="px-3.5 pb-2.5 pt-1 border-t border-slate-100 dark:border-[#222E35] space-y-1.5">
+            {myStatuses
+              .filter((s) => s.uploadState === 'uploading' || s.uploadState === 'failed')
+              .map((st) => {
+                const isUploading = st.uploadState === 'uploading';
+                return (
+                  <div key={st.statusId} className="py-1.5 flex items-center justify-between gap-2">
+                    <div className="min-w-0 flex-1">
+                      {isUploading ? (
+                        <div className="space-y-1">
+                          <p className="text-[11px] text-[#0284C7] dark:text-[#38BDF8] font-medium flex items-center gap-1.5">
+                            <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                            <span>Adding status...</span>
+                            {typeof st.uploadProgress === 'number' && st.uploadProgress > 0 && (
+                              <span className="font-mono tabular-nums text-[10px] opacity-85">
+                                {st.uploadProgress}%
+                              </span>
+                            )}
+                          </p>
+                          <div className="h-1 w-full max-w-[160px] rounded-full bg-sky-100 dark:bg-sky-950 overflow-hidden">
+                            <div
+                              className="h-full bg-gradient-to-r from-[#0284C7] to-[#38BDF8] transition-all duration-200"
+                              style={{ width: `${Math.max(8, st.uploadProgress || 8)}%` }}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-rose-600 dark:text-rose-400 font-medium truncate">
+                          {st.uploadError || 'Upload failed — tap Retry'}
+                        </p>
+                      )}
+                    </div>
+                    {!isUploading && (
+                      <button
+                        type="button"
+                        onClick={() => retryStatusUpload(st.statusId)}
+                        className="px-2.5 py-1 rounded-full bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold flex items-center gap-1 shrink-0"
+                        title="Retry uploading this status"
                       >
-                        <Play className="w-2.5 h-2.5 text-white fill-white ml-0.5" />
-                      </span>
-                    </div>
-                  ) : (
-                    <div
-                      className={`w-10 h-10 rounded-full text-white flex items-center justify-center text-[11px] font-bold shrink-0 border-2 border-[#0EA5E9] ${
-                        st.fontStyle === 'serif'
-                          ? 'font-serif'
-                          : st.fontStyle === 'mono'
-                            ? 'font-mono'
-                            : 'font-sans'
-                      }`}
-                      style={{ backgroundColor: st.backgroundColor || '#0284C7' }}
-                    >
-                      Aa
-                    </div>
-                  )}
-                  <div className="min-w-0">
-                    <p className="text-xs font-semibold text-[#111B21] dark:text-[#E9EDEF] truncate">
-                      {st.mediaType === 'text' ? st.textContent : st.caption || `${st.mediaType} status`}
-                    </p>
-                    <p className="text-[11px] text-[#667781] dark:text-[#8696A0] flex items-center gap-2">
-                      <span className="inline-flex items-center gap-1 font-medium text-[#0284C7] dark:text-[#38BDF8]">
-                        <Eye className="w-3 h-3" /> {st.viewers?.length || 0} views
-                      </span>
-                      <span>{getStatusRemainingLabel(st.expiresAt)}</span>
-                    </p>
+                        <RefreshCw className="w-3 h-3" />
+                        <span>Retry</span>
+                      </button>
+                    )}
                   </div>
-                </button>
-                <div className="flex items-center gap-0.5 shrink-0">
-                  {st.mediaType !== 'text' && st.mediaUrl && (
-                    <button
-                      type="button"
-                      onClick={() => void handleSaveStatusToGallery(st)}
-                      className="p-2 rounded-full hover:bg-sky-50 dark:hover:bg-[#202C33] text-[#0284C7] dark:text-[#38BDF8]"
-                      title="Save to Gallery"
-                      aria-label="Save Status media to gallery"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => openPrivacyModal(st)}
-                    className="p-2 rounded-full hover:bg-slate-100 dark:hover:bg-[#202C33] text-[#667781]"
-                    title="Change privacy for this status"
-                  >
-                    <Settings className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteStatusUpdate(st)}
-                    className="p-2 rounded-full hover:bg-rose-100 dark:hover:bg-rose-950/60 text-rose-600"
-                    title="Delete status"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+                );
+              })}
           </div>
         )}
 
@@ -1845,7 +1918,7 @@ export function StatusUpdatesView() {
       />
 
       {/* WhatsApp Floating Action Buttons (Bottom-Right 16px: 44x44 Frosted Sky Pencil + 16px Gap + 56x56 Sky-Blue Glass Camera) */}
-      {!composerOpen && !activeStory && (
+      {!composerOpen && !galleryEditorOpen && !activeStory && (
         <div
           className="fixed right-4 z-40 flex flex-col items-center gap-[16px]"
           style={{ bottom: 'calc(64px + 16px + env(safe-area-inset-bottom, 0px))' }}
@@ -1869,6 +1942,17 @@ export function StatusUpdatesView() {
             <Camera className="w-6 h-6" />
           </button>
         </div>
+      )}
+
+      {/* WHATSAPP-STYLE STATUS COMPOSER (Real Phone Gallery + Camera Only, No Dummy Tiles) */}
+      {galleryEditorOpen && (
+        <WhatsAppStatusComposer
+          onClose={() => setGalleryEditorOpen(false)}
+          onPublishOptimistic={handleSendGalleryBatch}
+          onOpenPrivacy={() => openPrivacyModal()}
+          privacyLabel={formatPrivacyBadgeLabel(statusPrivacyDefault, statusAllowedDefault)}
+          onSwitchToText={() => openComposer('text')}
+        />
       )}
 
       {/* WHATSAPP FULL-SCREEN STATUS COMPOSER (Photo/Video Dark Preview OR Colorful Text Status) */}
@@ -1902,7 +1986,8 @@ export function StatusUpdatesView() {
                   disabled={postingBusy}
                   onClick={() => {
                     setStatusError(null);
-                    setComposerMode(selectedFile && selectedMime.startsWith('video/') ? 'video' : 'image');
+                    setComposerOpen(false);
+                    setGalleryEditorOpen(true);
                   }}
                   aria-label="Switch to Photo or Video Status"
                   className="px-3 py-2 rounded-full bg-black/25 hover:bg-black/40 border border-white/25 text-xs font-semibold flex items-center gap-1.5"
@@ -2465,7 +2550,7 @@ export function StatusUpdatesView() {
 
       {/* PRIVACY SETTINGS MODAL */}
       {privacyModalOpen && (
-        <div className="fixed inset-0 z-[60] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[85] bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
           <div className="max-w-md w-full max-h-[88vh] flex flex-col rounded-3xl bg-[#e3f3ff]/90 dark:bg-slate-900 backdrop-blur-2xl border border-[#7dd3fc]/80 dark:border-slate-800 shadow-2xl overflow-hidden">
             <div className="px-5 py-4 bg-gradient-to-r from-[#0284c7] to-[#0369a1] text-white flex items-center justify-between">
               <div>
@@ -2648,9 +2733,18 @@ export function StatusUpdatesView() {
               })}
             </div>
 
-            {/* Author Header */}
+            {/* Author Header with ← Back/Close */}
             <div className="flex items-center justify-between text-white">
-              <div className="flex items-center gap-2.5 min-w-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.stopPropagation()}
+                  onClick={closeViewer}
+                  className="text-lg px-2 py-1 rounded-full hover:bg-white/15 shrink-0"
+                  aria-label="Close"
+                >
+                  ←
+                </button>
                 <StatusRingAvatar
                   size="sm"
                   src={activeStory.authorAvatar}
@@ -2662,19 +2756,21 @@ export function StatusUpdatesView() {
                 />
                 <div className="min-w-0">
                   <p className="text-sm font-bold truncate">
-                    {activeStory.userId === uid ? 'My Status' : activeStory.authorName}
+                    {activeStory.userId === uid ? 'My status' : activeStory.authorName}
                   </p>
-                  <p className="text-[11px] text-white/75 flex items-center gap-2">
+                  <p className="text-[11px] text-white/75 flex items-center gap-1.5 truncate">
                     <span>{formatStatusRelativeTime(activeStory.createdAt)}</span>
-                    <span className="inline-flex items-center gap-0.5">
-                      <Clock className="w-3 h-3" /> {getStatusRemainingLabel(activeStory.expiresAt)}
-                    </span>
+                    <span>·</span>
+                    <span>{PRIVACY_LABELS[activeStory.privacyMode] || 'Contacts'}</span>
                   </p>
                 </div>
               </div>
 
-              <div className="flex items-center gap-1.5 shrink-0">
-                {activeStory.mediaType !== 'text' && activeStory.mediaUrl && (
+              <div
+                className="flex items-center gap-1.5 shrink-0"
+                onPointerDown={(e) => e.stopPropagation()}
+              >
+                {activeStory.mediaType !== 'text' && (activeStory.localPreviewUrl || activeStory.mediaUrl) && (
                   <button
                     type="button"
                     onClick={() => void handleSaveStatusToGallery(activeStory)}
@@ -2687,7 +2783,17 @@ export function StatusUpdatesView() {
                 )}
                 <button
                   type="button"
-                  onClick={() => setViewerPaused((p) => !p)}
+                  onClick={() => {
+                    setViewerPaused((p) => {
+                      const next = !p;
+                      if (next) {
+                        storyVideoRef.current?.pause();
+                      } else if (!viewersDrawerOpen) {
+                        storyVideoRef.current?.play().catch(() => {});
+                      }
+                      return next;
+                    });
+                  }}
                   className="p-2 rounded-full bg-white/10 hover:bg-white/20"
                   title={viewerPaused ? 'Resume' : 'Pause'}
                 >
@@ -2713,24 +2819,29 @@ export function StatusUpdatesView() {
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  onClick={closeViewer}
-                  className="p-2 rounded-full bg-white/10 hover:bg-white/20"
-                  aria-label="Close Status Viewer"
-                >
-                  <X className="w-4 h-4" />
-                </button>
               </div>
             </div>
           </div>
 
           {/* Story Stage: Tap Left 35% (Prev) / Tap Right 65% (Next) / Hold to Pause */}
           <div
-            className="relative flex-1 flex items-center justify-center overflow-hidden px-4 select-none"
-            onPointerDown={() => setViewerPaused(true)}
-            onPointerUp={() => setViewerPaused(false)}
-            onPointerCancel={() => setViewerPaused(false)}
+            className="relative flex-1 min-h-0 flex items-center justify-center overflow-hidden px-1 select-none"
+            onPointerDown={() => {
+              setViewerPaused(true);
+              storyVideoRef.current?.pause();
+            }}
+            onPointerUp={() => {
+              if (!viewersDrawerOpen) {
+                setViewerPaused(false);
+                storyVideoRef.current?.play().catch(() => {});
+              }
+            }}
+            onPointerCancel={() => {
+              if (!viewersDrawerOpen) {
+                setViewerPaused(false);
+                storyVideoRef.current?.play().catch(() => {});
+              }
+            }}
           >
             {/* Full-Height WhatsApp Tap Zones (Left = Previous, Right = Next) */}
             <button
@@ -2774,9 +2885,9 @@ export function StatusUpdatesView() {
               </div>
             ) : activeStory.mediaType === 'image' ? (
               <img
-                src={activeStory.mediaUrl}
+                src={activeStory.localPreviewUrl || activeStory.mediaUrl}
                 alt={activeStory.caption || 'Status photo'}
-                className="max-h-[72vh] max-w-full rounded-2xl object-contain"
+                className="max-h-full max-w-full w-auto h-auto object-contain"
                 referrerPolicy="no-referrer"
               />
             ) : viewerVideoError ? (
@@ -2813,13 +2924,25 @@ export function StatusUpdatesView() {
               </div>
             ) : (
               <video
+                key={activeStory.statusId}
                 ref={storyVideoRef}
-                src={activeStory.mediaUrl}
+                src={activeStory.localPreviewUrl || activeStory.mediaUrl}
                 poster={activeStory.thumbnailUrl || undefined}
-                controls
                 autoPlay
                 playsInline
+                loop={false}
                 preload="metadata"
+                onLoadedMetadata={(e) => {
+                  const vid = e.currentTarget;
+                  const start = Math.max(0, activeStory.trimStartSec ?? 0);
+                  if (start > 0 && start < vid.duration) {
+                    try {
+                      vid.currentTime = start;
+                    } catch {
+                      // ignore
+                    }
+                  }
+                }}
                 onEnded={handleNextStory}
                 onError={() =>
                   setViewerVideoError(
@@ -2829,10 +2952,21 @@ export function StatusUpdatesView() {
                 onTimeUpdate={(e) => {
                   const vid = e.currentTarget;
                   if (vid.duration > 0) {
-                    setProgressPct(Math.min(100, (vid.currentTime / vid.duration) * 100));
+                    const start = Math.max(0, activeStory.trimStartSec ?? 0);
+                    const end =
+                      typeof activeStory.trimEndSec === 'number' &&
+                      activeStory.trimEndSec > start
+                        ? Math.min(vid.duration, activeStory.trimEndSec)
+                        : vid.duration;
+                    const effectiveDur = Math.max(0.1, end - start);
+                    const elapsed = Math.max(0, vid.currentTime - start);
+                    setProgressPct(Math.min(100, (elapsed / effectiveDur) * 100));
+                    if (vid.currentTime >= end - 0.08 && !vid.paused) {
+                      handleNextStory();
+                    }
                   }
                 }}
-                className="max-h-[72vh] max-w-full rounded-2xl bg-black"
+                className="max-h-full max-w-full w-auto h-auto object-contain bg-black"
               />
             )}
 
@@ -2842,12 +2976,19 @@ export function StatusUpdatesView() {
               </div>
             )}
 
-            {/* Top-to-Bottom Falling Glossy Cyan-Blue 3D Glass Heart Shower */}
-            <PkChatHeartShowerOverlay particles={statusHeartShower} className="z-30" />
+            {/* Top-to-Bottom Falling Classic Blue Marble Heart Shower (pointer-events-none) */}
+            <PkChatHeartShowerOverlay
+              particles={statusHeartShower}
+              fadingOut={statusHeartShowerFading}
+              className="z-30"
+            />
           </div>
 
-          {/* Caption + Owner Viewers / Viewer Reaction + Reply Bar */}
-          <div className="p-4 bg-gradient-to-t from-black/90 via-black/70 to-transparent space-y-3">
+          {/* Caption + Owner Viewers / WhatsApp Viewer Reply & Classic Blue Marble Heart Like Bar */}
+          <div
+            className="p-3.5 bg-gradient-to-t from-black/90 via-black/70 to-transparent space-y-2.5 z-10"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
             {activeStory.caption && (
               <p className="text-center text-sm text-white font-medium max-w-xl mx-auto">
                 {activeStory.caption}
@@ -2855,21 +2996,31 @@ export function StatusUpdatesView() {
             )}
 
             {activeStory.userId === uid ? (
-              <div className="max-w-lg mx-auto">
+              <div className="max-w-lg mx-auto text-center">
                 <button
                   type="button"
-                  onClick={() => setViewersDrawerOpen((o) => !o)}
-                  className="mx-auto min-h-[44px] px-5 py-2.5 rounded-full pk-sky-glass-btn text-xs font-semibold flex items-center gap-2 transition-colors"
+                  onClick={() => {
+                    storyVideoRef.current?.pause();
+                    setViewerPaused(true);
+                    setViewersDrawerOpen(true);
+                  }}
+                  className="mx-auto min-h-[42px] px-4 py-1.5 text-white text-sm font-medium inline-flex items-center gap-2.5 hover:opacity-90 transition-opacity"
                 >
-                  <Eye className="w-4 h-4" />
-                  <span>{activeStory.viewers?.length || 0}</span>
-                  <span className="text-white/90 font-medium">
-                    · Viewed by {activeStory.viewers?.length || 0}
-                  </span>
+                  <span>⌃ {activeStory.viewers?.length || 0} views</span>
                   {activeStoryHeartLikeCount > 0 && (
-                    <span className="inline-flex items-center gap-1 ml-1 pl-2 border-l border-white/30">
-                      <PkChatBlueGlassHeart size={15} filled glow={false} />
-                      <span>{activeStoryHeartLikeCount}</span>
+                    <span className="inline-flex items-center gap-1.5 pl-2.5 border-l border-white/25">
+                      <span className="inline-flex items-center -space-x-2">
+                        {activeStoryLikers.slice(0, 3).map((liker) => (
+                          <span
+                            key={liker.userId}
+                            className="inline-flex rounded-full ring-2 ring-black/80"
+                          >
+                            <UserAvatar src={liker.avatar} name={liker.name} size="sm" className="!w-5 !h-5" />
+                          </span>
+                        ))}
+                      </span>
+                      <ClassicBlueMarbleHeart size={16} filled glow={false} />
+                      <span className="text-xs font-semibold">{activeStoryHeartLikeCount}</span>
                     </span>
                   )}
                 </button>
@@ -2879,28 +3030,50 @@ export function StatusUpdatesView() {
                     <button
                       type="button"
                       aria-label="Close viewers sheet backdrop"
-                      onClick={() => setViewersDrawerOpen(false)}
-                      className="fixed inset-0 z-[55] bg-black/50 backdrop-blur-[2px]"
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => {
+                        setViewersDrawerOpen(false);
+                        setViewerPaused(false);
+                        storyVideoRef.current?.play().catch(() => {});
+                      }}
+                      className="fixed inset-0 z-[55] bg-black/55 backdrop-blur-[2px]"
                     />
-                    <div className="fixed inset-x-0 bottom-0 z-[60] bg-white/92 dark:bg-[#1F2C34]/95 backdrop-blur-2xl rounded-t-3xl border-t border-sky-200/80 dark:border-[#2A3942] shadow-2xl max-h-[60vh] flex flex-col max-w-xl mx-auto overflow-hidden">
-                      <div className="flex items-center justify-between px-5 py-3.5 pk-sky-glass-header">
-                        <div className="flex items-center gap-2 text-sm font-bold">
-                          <Eye className="w-4 h-4" />
-                          <span>Viewed by {activeStory.viewers?.length || 0}</span>
+                    <div
+                      className="fixed inset-x-0 bottom-0 h-[65vh] z-[60] bg-zinc-900 text-white rounded-t-2xl p-4 shadow-2xl flex flex-col max-w-xl mx-auto overflow-hidden border-t border-white/10"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between mb-2 shrink-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-base">
+                            {activeStory.viewers?.length || 0} views
+                          </span>
+                          {activeStoryHeartLikeCount > 0 && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200 text-xs font-semibold">
+                              <ClassicBlueMarbleHeart size={13} filled glow={false} />
+                              <span>{activeStoryHeartLikeCount}</span>
+                            </span>
+                          )}
                         </div>
                         <button
                           type="button"
-                          onClick={() => setViewersDrawerOpen(false)}
-                          aria-label="Close Viewed by sheet"
-                          className="p-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white"
+                          onClick={() => {
+                            setViewersDrawerOpen(false);
+                            setViewerPaused(false);
+                            storyVideoRef.current?.play().catch(() => {});
+                          }}
+                          aria-label="Close views sheet"
+                          className="px-2 py-1 text-zinc-300 hover:text-white"
                         >
-                          <X className="w-4 h-4" />
+                          ✕
                         </button>
                       </div>
+                      <p className="text-xs text-zinc-400 mb-3 text-left shrink-0">
+                        24 மணி நேரத்தில் தானாக மறையும். சேவ் செய்த காண்டாக்ட்டுகளுக்கு மட்டுமே தெரியும்.
+                      </p>
 
-                      <div className="overflow-y-auto p-4 space-y-2.5">
+                      <div className="overflow-y-auto flex-1 space-y-2 pr-0.5 text-left">
                         {(activeStory.viewers?.length || 0) === 0 ? (
-                          <p className="text-center text-xs text-slate-600 dark:text-slate-400 py-6">
+                          <p className="text-center text-xs text-zinc-400 py-8">
                             No views yet
                           </p>
                         ) : (
@@ -2918,38 +3091,79 @@ export function StatusUpdatesView() {
                                     minute: '2-digit',
                                   })
                                 : 'Just now';
+                              const viewerReplies = activeStoryComments.filter(
+                                (m) => m.senderId === v.viewerId
+                              );
                               return (
                                 <div
                                   key={v.viewerId}
-                                  className="flex items-center justify-between gap-3 p-2.5 rounded-2xl bg-[#e6f5ff]/75 dark:bg-slate-800/75 border border-[#7dd3fc]/55 dark:border-slate-700 text-xs"
+                                  className="p-2.5 rounded-xl bg-zinc-800/80 border border-white/10 text-xs space-y-1.5"
                                 >
-                                  <div className="flex items-center gap-3 min-w-0">
-                                    <div className="relative inline-flex shrink-0">
-                                      <UserAvatar src={v.viewerAvatar} name={v.viewerName} size="sm" />
-                                      {likedWithHeart && (
-                                        <span
-                                          title="Liked your status"
-                                          className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-white/95 dark:bg-slate-900 shadow-[0_2px_8px_rgba(6,182,212,0.55)] ring-1 ring-cyan-300/80 flex items-center justify-center"
-                                        >
-                                          <PkChatBlueGlassHeart size={14} filled glow={false} />
-                                        </span>
-                                      )}
+                                  <div className="flex items-center justify-between gap-3">
+                                    <div className="flex items-center gap-3 min-w-0">
+                                      <div className="relative inline-flex shrink-0">
+                                        <UserAvatar src={v.viewerAvatar} name={v.viewerName} size="sm" />
+                                        {likedWithHeart && (
+                                          <span
+                                            title="Liked your status"
+                                            className="absolute -bottom-1 -right-1 w-5 h-5 rounded-full bg-zinc-900 shadow-[0_2px_8px_rgba(6,182,212,0.55)] ring-1 ring-cyan-300/80 flex items-center justify-center"
+                                          >
+                                            <ClassicBlueMarbleHeart size={13} filled glow={false} />
+                                          </span>
+                                        )}
+                                      </div>
+                                      <div className="min-w-0">
+                                        <p className="font-semibold text-white truncate">
+                                          {v.viewerName}
+                                        </p>
+                                        <p className="text-[11px] text-zinc-400">
+                                          {clockLabel} · {formatStatusRelativeTime(v.viewedAt)}
+                                        </p>
+                                      </div>
                                     </div>
-                                    <div className="min-w-0">
-                                      <p className="font-semibold text-slate-900 dark:text-white truncate">
-                                        {v.viewerName}
-                                      </p>
-                                      <p className="text-[11px] text-slate-600 dark:text-slate-400">
-                                        {clockLabel} · {formatStatusRelativeTime(v.viewedAt)}
-                                      </p>
-                                    </div>
+                                    {reaction && !likedWithHeart && (
+                                      <span className="text-base shrink-0">{reaction.emoji}</span>
+                                    )}
                                   </div>
-                                  {reaction && !likedWithHeart && (
-                                    <span className="text-base shrink-0">{reaction.emoji}</span>
+                                  {viewerReplies.length > 0 && (
+                                    <div className="pl-11 space-y-1">
+                                      {viewerReplies.map((rep) => (
+                                        <p
+                                          key={rep.messageId}
+                                          className="text-[11px] text-sky-100 bg-sky-500/15 border border-sky-400/25 rounded-lg px-2.5 py-1 break-words"
+                                        >
+                                          {rep.originalText}
+                                        </p>
+                                      ))}
+                                    </div>
                                   )}
                                 </div>
                               );
                             })
+                        )}
+
+                        {activeStoryComments.filter(
+                          (m) => !(activeStory.viewers || []).some((v) => v.viewerId === m.senderId)
+                        ).length > 0 && (
+                          <div className="pt-2 border-t border-white/10 space-y-1.5">
+                            <p className="text-[11px] font-semibold text-zinc-300">Replies</p>
+                            {activeStoryComments
+                              .filter(
+                                (m) =>
+                                  !(activeStory.viewers || []).some((v) => v.viewerId === m.senderId)
+                              )
+                              .map((rep) => (
+                                <div
+                                  key={rep.messageId}
+                                  className="px-3 py-2 rounded-xl bg-zinc-800/75 border border-white/10 text-xs"
+                                >
+                                  <p className="font-semibold text-sky-200 text-[11px]">
+                                    {rep.senderName || 'Contact'}
+                                  </p>
+                                  <p className="text-white/90 break-words">{rep.originalText}</p>
+                                </div>
+                              ))}
+                          </div>
                         )}
                       </div>
                     </div>
@@ -2957,87 +3171,79 @@ export function StatusUpdatesView() {
                 )}
               </div>
             ) : (
-              <div className="max-w-lg mx-auto space-y-2.5">
-                <div className="flex items-center justify-center gap-2">
-                  <Smile className="w-4 h-4 text-white/70" />
-                  {STATUS_QUICK_REACTIONS.map((emoji) => {
-                    const isHeart = isStatusHeartEmoji(emoji);
-                    const isMine = isHeart
-                      ? Boolean(
-                          activeStory.reactions?.some(
-                            (r) => r.userId === uid && isStatusHeartEmoji(r.emoji)
-                          )
-                        )
-                      : activeStory.reactions?.some((r) => r.userId === uid && r.emoji === emoji);
-                    return (
+              /* WhatsApp-layout viewer footer: Reply input + Classic Blue Marble Heart & 🙏 quick icons + circular Classic Blue Marble Heart Like button */
+              (() => {
+                const isLiked = Boolean(
+                  activeStory.reactions?.some(
+                    (r) => r.userId === uid && isStatusHeartEmoji(r.emoji)
+                  )
+                );
+                const prayedMine = Boolean(
+                  activeStory.reactions?.some((r) => r.userId === uid && r.emoji === '🙏')
+                );
+                return (
+                  <form
+                    onSubmit={handleSendStatusReply}
+                    className="max-w-lg mx-auto flex items-center gap-2"
+                  >
+                    <div className="flex-1 min-w-0 flex items-center gap-1.5 px-2 py-1 rounded-full bg-white/15 backdrop-blur-md border border-white/25 focus-within:bg-white/20 focus-within:border-sky-300/70">
+                      <input
+                        type="text"
+                        value={replyText}
+                        onChange={(e) => setReplyText(e.target.value)}
+                        placeholder="Reply"
+                        aria-label="Reply"
+                        className="flex-1 min-w-0 pl-2.5 py-2 bg-transparent text-white placeholder-white/70 text-sm focus:outline-none"
+                      />
                       <button
-                        key={emoji}
                         type="button"
-                        onClick={() => handleReact(isHeart ? '🩵' : emoji)}
-                        aria-label={isHeart ? (isMine ? 'Unlike Status' : 'Like Status') : `React ${emoji}`}
-                        className={`w-11 h-11 rounded-full text-lg flex items-center justify-center transition-transform hover:scale-110 active:scale-95 ${
-                          isHeart
-                            ? isMine
-                              ? 'bg-gradient-to-br from-cyan-400/90 via-sky-500/90 to-blue-700/90 ring-2 ring-cyan-100 shadow-[0_0_18px_rgba(56,189,248,0.65)]'
-                              : 'bg-sky-500/25 backdrop-blur-md border border-cyan-200/45 hover:bg-sky-400/40'
-                            : isMine
-                              ? 'bg-[#0284c7] ring-2 ring-white'
-                              : 'bg-white/15 hover:bg-white/25'
+                        onClick={() => handleReact('🩵')}
+                        aria-label={isLiked ? 'Unlike with Classic Blue Heart' : 'React with Classic Blue Heart'}
+                        className={`w-9 h-9 rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-90 hover:scale-105 ${
+                          isLiked ? 'bg-sky-500/35 ring-1 ring-cyan-200/80' : 'hover:bg-white/15'
                         }`}
                       >
-                        {isHeart ? (
-                          <PkChatBlueGlassHeart filled={Boolean(isMine)} size={22} />
-                        ) : (
-                          emoji
-                        )}
+                        <ClassicBlueMarbleHeart filled={isLiked} size={20} glow={isLiked} />
                       </button>
-                    );
-                  })}
-                </div>
+                      <button
+                        type="button"
+                        onClick={() => handleReact('🙏')}
+                        aria-label="React 🙏"
+                        className={`w-9 h-9 rounded-full text-lg flex items-center justify-center shrink-0 transition-transform active:scale-90 hover:scale-105 ${
+                          prayedMine ? 'bg-[#0284c7] ring-1 ring-white' : 'hover:bg-white/15'
+                        }`}
+                      >
+                        🙏
+                      </button>
+                    </div>
 
-                <form onSubmit={handleSendStatusReply} className="flex items-center gap-2">
-                  <input
-                    type="text"
-                    value={replyText}
-                    onChange={(e) => setReplyText(e.target.value)}
-                    placeholder={`Reply privately to ${activeStory.authorName}...`}
-                    className="flex-1 min-w-0 px-4 py-2.5 rounded-full bg-white/15 border border-white/25 text-white placeholder-white/60 text-xs focus:outline-none focus:bg-white/20"
-                  />
-                  {replyText.trim() && (
-                    <button
-                      type="submit"
-                      disabled={replyBusy}
-                      className="min-w-[44px] min-h-[44px] rounded-full bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white flex items-center justify-center shrink-0"
-                      aria-label="Send Status Reply"
-                    >
-                      <Send className="w-4 h-4" />
-                    </button>
-                  )}
-                  {/* Dedicated Glossy Cyan-Blue 3D Glass Heart Status Like Toggle */}
-                  {(() => {
-                    const isLiked = Boolean(
-                      activeStory.reactions?.some(
-                        (r) => r.userId === uid && isStatusHeartEmoji(r.emoji)
-                      )
-                    );
-                    return (
+                    {replyText.trim() ? (
+                      <button
+                        type="submit"
+                        disabled={replyBusy}
+                        className="min-w-[46px] min-h-[46px] rounded-full bg-[#0284c7] hover:bg-[#0369a1] disabled:opacity-50 text-white flex items-center justify-center shrink-0 shadow-lg"
+                        aria-label="Send Status Reply"
+                      >
+                        <Send className="w-5 h-5" />
+                      </button>
+                    ) : (
                       <button
                         type="button"
                         onClick={handleStatusLikeTap}
                         aria-label={isLiked ? 'Unlike Status' : 'Like Status'}
                         title={isLiked ? 'Unlike Status' : 'Like Status'}
-                        className={`relative min-w-[46px] min-h-[46px] rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-90 hover:scale-105 backdrop-blur-md ${
+                        className={`relative min-w-[48px] min-h-[48px] rounded-full flex items-center justify-center shrink-0 transition-transform active:scale-90 hover:scale-105 backdrop-blur-md ${
                           isLiked
-                            ? 'bg-gradient-to-br from-cyan-400/90 via-sky-500/90 to-blue-700/95 ring-2 ring-cyan-100/95 shadow-[0_0_22px_rgba(6,182,212,0.7)]'
-                            : 'bg-sky-500/25 border border-cyan-200/45 hover:bg-sky-400/40'
+                            ? 'bg-gradient-to-br from-cyan-400/90 via-sky-500/90 to-blue-700/95 ring-2 ring-cyan-100/95 shadow-[0_0_22px_rgba(6,182,212,0.75)]'
+                            : 'bg-sky-500/25 border border-cyan-200/50 hover:bg-sky-400/40'
                         }`}
                       >
-                        <PkChatBlueGlassHeart filled={isLiked} size={26} />
+                        <ClassicBlueMarbleHeart filled={isLiked} size={26} />
                       </button>
-                    );
-                  })()}
-                </form>
-              </div>
+                    )}
+                  </form>
+                );
+              })()
             )}
           </div>
         </div>

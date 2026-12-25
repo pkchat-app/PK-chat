@@ -11,12 +11,22 @@ import {
   CHAT_MEDIA_BUCKET,
   EYE_VERIFICATION_BUCKET,
   getSupabaseClient,
+  getSupabaseClientForCredentials,
   isAccessTokenForCurrentProject,
   MEDIA_BUCKET,
   PROFILE_PHOTOS_BUCKET,
   STATUSES_BUCKET,
   VOICE_MESSAGES_BUCKET,
 } from './supabaseClient';
+import {
+  getSignalingTimeoutMs,
+  isCallMediaActive,
+  isKeepMediaAliveOnSignalingDropEnabled,
+  parseSignalingChain,
+  runSignalingChainAttempt,
+  subscribeWithSignalingChain,
+  type SignalingChainSlot,
+} from './signalingChain';
 import { sanitizeLocalPhoneNumber } from './pkLocalProfile';
 import { isVipFounderFreeNumber } from './subscriptionBilling';
 import { isPreseededNonUserSosNumber } from './countryEmergencyCleanup';
@@ -1433,7 +1443,7 @@ const STATUS_MEDIA_BUCKETS = [
   CHAT_MEDIA_BUCKET,
   VOICE_MESSAGES_BUCKET,
 ] as const;
-const MAX_STATUS_IMAGE_UPLOAD_BYTES = 15 * 1024 * 1024;
+const MAX_STATUS_IMAGE_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_STATUS_VIDEO_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 export async function uploadStatusMediaToSupabaseStorage(params: {
@@ -1443,6 +1453,7 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
   mediaType: 'image' | 'video';
   signal?: AbortSignal;
   onProgress?: (pct: number) => void;
+  strictStatusesBucket?: boolean;
 }): Promise<{ publicUrl: string; storagePath: string } | null> {
   const maxBytes =
     params.mediaType === 'image' ? MAX_STATUS_IMAGE_UPLOAD_BYTES : MAX_STATUS_VIDEO_UPLOAD_BYTES;
@@ -1462,10 +1473,27 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
     .toLowerCase();
   const safeMime =
     params.mediaType === 'image'
-      ? ['image/jpeg', 'image/png', 'image/webp', 'image/gif'].includes(baseMime)
+      ? [
+          'image/jpeg',
+          'image/png',
+          'image/webp',
+          'image/gif',
+          'image/avif',
+          'image/bmp',
+          'image/heic',
+          'image/heif',
+        ].includes(baseMime)
         ? baseMime
         : 'image/jpeg'
-      : ['video/mp4', 'video/webm', 'video/quicktime'].includes(baseMime)
+      : [
+          'video/mp4',
+          'video/webm',
+          'video/quicktime',
+          'video/x-m4v',
+          'video/3gpp',
+          'video/x-matroska',
+          'video/ogg',
+        ].includes(baseMime)
         ? baseMime
         : 'video/mp4';
 
@@ -1476,21 +1504,38 @@ export async function uploadStatusMediaToSupabaseStorage(params: {
         ? 'webp'
         : safeMime === 'image/gif'
           ? 'gif'
-          : safeMime === 'video/webm'
-            ? 'webm'
-            : safeMime === 'video/quicktime'
-              ? 'mov'
-              : params.mediaType === 'video'
-                ? 'mp4'
-                : 'jpg';
+          : safeMime === 'image/avif'
+            ? 'avif'
+            : safeMime === 'image/bmp'
+              ? 'bmp'
+              : safeMime === 'image/heic'
+                ? 'heic'
+                : safeMime === 'image/heif'
+                  ? 'heif'
+                  : safeMime === 'video/webm'
+                    ? 'webm'
+                    : safeMime === 'video/quicktime'
+                      ? 'mov'
+                      : safeMime === 'video/x-m4v'
+                        ? 'm4v'
+                        : safeMime === 'video/3gpp'
+                          ? '3gp'
+                          : safeMime === 'video/x-matroska'
+                            ? 'mkv'
+                            : safeMime === 'video/ogg'
+                              ? 'ogv'
+                              : params.mediaType === 'video'
+                                ? 'mp4'
+                                : 'jpg';
 
   // First folder segment is `<uid>` so `(storage.foldername(name))[1] = auth.uid()::text` matches strictly
   const objectKey = `${safeUid}/status_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${ext}`;
   const client = getSupabaseClient();
-  const bucketTimeoutMs = params.mediaType === 'video' ? 40_000 : 25_000;
+  const bucketTimeoutMs = params.mediaType === 'video' ? 120_000 : 45_000;
+  const bucketsToTry = params.strictStatusesBucket ? [STATUSES_BUCKET] : STATUS_MEDIA_BUCKETS;
 
-  for (let bIdx = 0; bIdx < STATUS_MEDIA_BUCKETS.length; bIdx += 1) {
-    const bucket = STATUS_MEDIA_BUCKETS[bIdx];
+  for (let bIdx = 0; bIdx < bucketsToTry.length; bIdx += 1) {
+    const bucket = bucketsToTry[bIdx];
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (params.signal?.aborted) {
         throw new Error('Upload canceled by user.');
@@ -1560,6 +1605,10 @@ interface SupabaseStatusRow {
   media_mime_type?: string | null;
   storage_path?: string | null;
   caption?: string | null;
+  trim_start?: number | null;
+  trim_end?: number | null;
+  original_file_size_bytes?: number | null;
+  original_duration_sec?: number | null;
   privacy_mode?: string | null;
   authorized_viewer_ids?: string[] | null;
   excluded_viewer_ids?: string[] | null;
@@ -1599,6 +1648,27 @@ function mapSupabaseRowToStatusUpdate(row: SupabaseStatusRow): StatusUpdate | nu
       ? row.expires_at
       : new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
 
+  const trimStartSec =
+    typeof row.trim_start === 'number' && Number.isFinite(row.trim_start) && row.trim_start >= 0
+      ? row.trim_start
+      : undefined;
+  const trimEndSec =
+    typeof row.trim_end === 'number' && Number.isFinite(row.trim_end) && row.trim_end > 0
+      ? row.trim_end
+      : undefined;
+  const originalFileSizeBytes =
+    typeof row.original_file_size_bytes === 'number' &&
+    Number.isFinite(row.original_file_size_bytes) &&
+    row.original_file_size_bytes > 0
+      ? row.original_file_size_bytes
+      : undefined;
+  const originalDurationSec =
+    typeof row.original_duration_sec === 'number' &&
+    Number.isFinite(row.original_duration_sec) &&
+    row.original_duration_sec > 0
+      ? row.original_duration_sec
+      : undefined;
+
   return {
     statusId,
     userId,
@@ -1618,6 +1688,10 @@ function mapSupabaseRowToStatusUpdate(row: SupabaseStatusRow): StatusUpdate | nu
           mediaMimeType: row.media_mime_type ? String(row.media_mime_type).slice(0, 80) : undefined,
           storagePath: row.storage_path ? String(row.storage_path).slice(0, 260) : undefined,
           caption: row.caption ? String(row.caption).slice(0, 500) : undefined,
+          ...(trimStartSec !== undefined ? { trimStartSec } : {}),
+          ...(trimEndSec !== undefined ? { trimEndSec } : {}),
+          ...(originalFileSizeBytes !== undefined ? { originalFileSizeBytes } : {}),
+          ...(originalDurationSec !== undefined ? { originalDurationSec } : {}),
         }),
     privacyMode:
       row.privacy_mode === 'contacts_except' || row.privacy_mode === 'except'
@@ -1654,6 +1728,8 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
     return new Date(fallbackMs).toISOString();
   };
 
+  const isLocalBlob = typeof status.mediaUrl === 'string' && status.mediaUrl.startsWith('blob:');
+
   return {
     status_id: status.statusId.slice(0, 128),
     user_id: status.userId.slice(0, 128),
@@ -1663,10 +1739,12 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
     text_content: status.textContent ? status.textContent.slice(0, 700) : null,
     background_color: status.backgroundColor ? status.backgroundColor.slice(0, 32) : null,
     font_style: status.fontStyle || null,
-    media_url: sanitizeServerMediaRef(status.mediaUrl, {
-      allowSmallImageDataUrl: true,
-      maxDataUrlBytes: 120_000,
-    }),
+    media_url: isLocalBlob
+      ? null
+      : sanitizeServerMediaRef(status.mediaUrl, {
+          allowSmallImageDataUrl: true,
+          maxDataUrlBytes: 120_000,
+        }),
     thumbnail_url: sanitizeServerMediaRef(status.thumbnailUrl, {
       allowSmallImageDataUrl: true,
       maxDataUrlBytes: 60_000,
@@ -1674,6 +1752,18 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
     media_mime_type: status.mediaMimeType ? status.mediaMimeType.slice(0, 80) : null,
     storage_path: status.storagePath ? status.storagePath.slice(0, 260) : null,
     caption: status.caption ? status.caption.slice(0, 500) : null,
+    ...(typeof status.trimStartSec === 'number' && Number.isFinite(status.trimStartSec)
+      ? { trim_start: Number(status.trimStartSec.toFixed(2)) }
+      : {}),
+    ...(typeof status.trimEndSec === 'number' && Number.isFinite(status.trimEndSec)
+      ? { trim_end: Number(status.trimEndSec.toFixed(2)) }
+      : {}),
+    ...(typeof status.originalFileSizeBytes === 'number' && Number.isFinite(status.originalFileSizeBytes)
+      ? { original_file_size_bytes: Math.round(status.originalFileSizeBytes) }
+      : {}),
+    ...(typeof status.originalDurationSec === 'number' && Number.isFinite(status.originalDurationSec)
+      ? { original_duration_sec: Number(status.originalDurationSec.toFixed(2)) }
+      : {}),
     privacy_mode: status.privacyMode || 'contacts',
     authorized_viewer_ids: (status.authorizedViewerIds || [status.userId]).slice(0, 200),
     excluded_viewer_ids: (status.excludedViewerIds || []).slice(0, 200),
@@ -1687,6 +1777,14 @@ function mapStatusUpdateToSupabaseRow(status: StatusUpdate): SupabaseStatusRow {
 }
 
 const GLOBAL_STATUS_TOPIC = 'pkchat:statuses:live';
+
+const OPTIONAL_STATUS_COLUMNS = [
+  'trim_start',
+  'trim_end',
+  'original_file_size_bytes',
+  'original_duration_sec',
+  'thumbnail_url',
+] as const;
 
 export async function publishStatusToSupabase(status: StatusUpdate): Promise<boolean> {
   const row = mapStatusUpdateToSupabaseRow(status);
@@ -1704,17 +1802,31 @@ export async function publishStatusToSupabase(status: StatusUpdate): Promise<boo
   let dbOk = false;
   try {
     const client = getSupabaseClient();
-    const { error } = await client
-      .from('statuses')
-      .upsert(row, { onConflict: 'status_id' });
-    if (!error) {
-      dbOk = true;
-    } else if (/thumbnail_url|PGRST204|42703|schema cache/i.test(`${error.code || ''} ${error.message || ''}`)) {
-      const { thumbnail_url: _omitThumb, ...rowWithoutThumb } = row;
-      const { error: retryError } = await client
+    let payload: Record<string, unknown> = { ...row };
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const { error } = await client
         .from('statuses')
-        .upsert(rowWithoutThumb, { onConflict: 'status_id' });
-      if (!retryError) dbOk = true;
+        .upsert(payload, { onConflict: 'status_id' });
+      if (!error) {
+        dbOk = true;
+        break;
+      }
+      const errText = `${error.code || ''} ${error.message || ''}`;
+      if (/PGRST204|42703|schema cache|column/i.test(errText)) {
+        const nextPayload: Record<string, unknown> = { ...payload };
+        let stripped = false;
+        for (const col of OPTIONAL_STATUS_COLUMNS) {
+          if (col in nextPayload && (errText.includes(col) || attempt >= 1)) {
+            delete nextPayload[col];
+            stripped = true;
+          }
+        }
+        if (stripped) {
+          payload = nextPayload;
+          continue;
+        }
+      }
+      break;
     }
   } catch {
     // Non-fatal
@@ -2326,7 +2438,7 @@ function getOrJoinBroadcastChannel(channelName: string): Promise<RealtimeChannel
  * Strictly waits for a Supabase Realtime broadcast channel to reach `SUBSCRIBED`
  * (never returns an unsubscribed channel on timeout) and returns detailed error text on failure.
  */
-const CALL_SIGNAL_SUBSCRIBE_TIMEOUT_MS = 15_000;
+const CALL_SIGNAL_SUBSCRIBE_TIMEOUT_MS = getSignalingTimeoutMs();
 const CALL_SIGNAL_MAX_RETRIES = 3;
 const MAX_QUEUED_CALL_SIGNALS_PER_TOPIC = 30;
 const pendingCallSignalQueue = new Map<
@@ -2426,15 +2538,27 @@ function getOrJoinSubscribedBroadcastChannelDetailed(
     record.channel = ch;
     let settled = false;
     let cleanupScheduled = false;
-    const isCallTopic = channelName.startsWith('pkchat:calls:');
+    const isCallTopic =
+      channelName.startsWith('pkchat:calls:') || channelName.startsWith('pkchat:call:');
     const timer = globalThis.setTimeout(() => {
       if (!settled) {
         settled = true;
         if (activeBroadcastChannels.get(channelName) === record) {
           activeBroadcastChannels.delete(channelName);
         }
+        if (liveSubscribedBroadcastChannels.get(channelName) === ch) {
+          liveSubscribedBroadcastChannels.delete(channelName);
+        }
+        if (!cleanupScheduled) {
+          cleanupScheduled = true;
+          try {
+            void client.removeChannel(ch);
+          } catch {
+            // ignore
+          }
+        }
         if (isCallTopic) {
-          console.warn(`[PKCHAT Call Signal] ${channelName} TIMED_OUT (${timeoutMs}ms)`);
+          console.warn(`[PKCHAT Call Signal] ${channelName} TIMED_OUT (${timeoutMs}ms) — closed slot cleanly`);
         }
         resolveDetailed({
           channel: null,
@@ -4672,55 +4796,130 @@ export async function broadcastSupabaseCallSignalDetailed(
   };
 
   enqueuePendingCallSignal(safeTopic, event, cleanPayload);
-  let lastError = `Realtime channel "${safeTopic}" not subscribed.`;
-  const perAttemptTimeoutMs = CALL_SIGNAL_SUBSCRIBE_TIMEOUT_MS;
+  const timeoutMs = getSignalingTimeoutMs();
+  const slots = parseSignalingChain();
 
-  for (let attempt = 1; attempt <= CALL_SIGNAL_MAX_RETRIES; attempt += 1) {
-    try {
-      const joined = await getOrJoinSubscribedBroadcastChannelDetailed(
-        safeTopic,
-        perAttemptTimeoutMs
-      );
-      if (!joined.channel) {
-        lastError = joined.error || lastError;
-        if (attempt < CALL_SIGNAL_MAX_RETRIES) {
-          await new Promise((r) => globalThis.setTimeout(r, 400 * attempt));
-          continue;
+  const chainRes = await runSignalingChainAttempt<true>({
+    callId: cleanPayload.callId,
+    operation: `broadcast:${event}`,
+    timeoutMs,
+    slots,
+    attempt: async (slot: SignalingChainSlot, signal: AbortSignal, registerCleanup) => {
+      // Slot 1 reuses the pooled primary Supabase client & live subscribed channel map;
+      // alternate slots (2-5) open isolated clients so failures never poison slot 1.
+      if (slot.slot === 1) {
+        const joined = await getOrJoinSubscribedBroadcastChannelDetailed(safeTopic, timeoutMs);
+        if (signal.aborted) {
+          return { ok: false, error: `Slot 1 aborted after timeout (${timeoutMs}ms)` };
         }
-        return { ok: false, error: lastError };
+        if (!joined.channel) {
+          registerCleanup(() => {
+            if (activeBroadcastChannels.get(safeTopic)) {
+              activeBroadcastChannels.delete(safeTopic);
+            }
+          });
+          return {
+            ok: false,
+            error: joined.error || `Realtime channel "${safeTopic}" not subscribed on slot 1.`,
+          };
+        }
+        const existingQ = pendingCallSignalQueue.get(safeTopic);
+        if (existingQ && existingQ.length > 0) {
+          const remaining = existingQ.filter(
+            (item) =>
+              !(
+                item.event === event &&
+                item.payload.callId === cleanPayload.callId &&
+                item.payload.candidate === cleanPayload.candidate
+              )
+          );
+          if (remaining.length > 0) pendingCallSignalQueue.set(safeTopic, remaining);
+          else pendingCallSignalQueue.delete(safeTopic);
+        }
+        const sendStatus = await joined.channel.send({
+          type: 'broadcast',
+          event,
+          payload: cleanPayload,
+        });
+        if (sendStatus === 'error' || sendStatus === 'timed out') {
+          return {
+            ok: false,
+            error: `Broadcast "${event}" returned "${sendStatus}" on slot 1 ("${safeTopic}").`,
+          };
+        }
+        return { ok: true, value: true };
       }
-      // Channel is subscribed — remove duplicate from queue before direct send and flush others
-      const existingQ = pendingCallSignalQueue.get(safeTopic);
-      if (existingQ && existingQ.length > 0) {
-        const remaining = existingQ.filter(
-          (item) => !(item.event === event && item.payload.callId === cleanPayload.callId && item.payload.candidate === cleanPayload.candidate)
+
+      // Alternate slots 2 -> 3 -> 4 -> 5 (only reached when configured & prior slots failed)
+      const altClient = getSupabaseClientForCredentials(slot.url, slot.anonKey);
+      const altChannel = altClient.channel(safeTopic, {
+        config: { broadcast: { self: false, ack: true } },
+      });
+      let altClosed = false;
+      const closeAlt = () => {
+        if (altClosed) return;
+        altClosed = true;
+        try {
+          void altClient.removeChannel(altChannel);
+        } catch {
+          // ignore
+        }
+      };
+      registerCleanup(closeAlt);
+
+      const subscribed = await new Promise<{ ok: boolean; error?: string }>((resolve) => {
+        let done = false;
+        const finish = (res: { ok: boolean; error?: string }) => {
+          if (done) return;
+          done = true;
+          resolve(res);
+        };
+        if (signal.aborted) {
+          finish({ ok: false, error: `Slot ${slot.slot} aborted.` });
+          return;
+        }
+        signal.addEventListener(
+          'abort',
+          () => finish({ ok: false, error: `Slot ${slot.slot} timed out.` }),
+          { once: true }
         );
-        if (remaining.length > 0) pendingCallSignalQueue.set(safeTopic, remaining);
-        else pendingCallSignalQueue.delete(safeTopic);
+        altChannel.subscribe((status, err) => {
+          if (status === 'SUBSCRIBED') {
+            finish({ ok: true });
+          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            finish({
+              ok: false,
+              error: `Slot ${slot.slot} channel ${status}${err?.message ? `: ${err.message}` : ''}`,
+            });
+          }
+        });
+      });
+
+      if (!subscribed.ok || signal.aborted) {
+        closeAlt();
+        return { ok: false, error: subscribed.error || `Slot ${slot.slot} subscribe failed.` };
       }
-      const sendStatus = await joined.channel.send({
+
+      const sendStatus = await altChannel.send({
         type: 'broadcast',
         event,
         payload: cleanPayload,
       });
+      closeAlt();
       if (sendStatus === 'error' || sendStatus === 'timed out') {
-        lastError = `Broadcast "${event}" returned "${sendStatus}" on "${safeTopic}".`;
-        if (attempt < CALL_SIGNAL_MAX_RETRIES) {
-          await new Promise((r) => globalThis.setTimeout(r, 400 * attempt));
-          continue;
-        }
-        return { ok: false, error: lastError };
+        return {
+          ok: false,
+          error: `Slot ${slot.slot} broadcast "${event}" returned "${sendStatus}".`,
+        };
       }
-      return { ok: true };
-    } catch (err) {
-      lastError =
-        err instanceof Error ? err.message : `Broadcast "${event}" failed on "${safeTopic}".`;
-      if (attempt < CALL_SIGNAL_MAX_RETRIES) {
-        await new Promise((r) => globalThis.setTimeout(r, 400 * attempt));
-      }
-    }
+      return { ok: true, value: true };
+    },
+  });
+
+  if (chainRes.ok) {
+    return { ok: true };
   }
-  return { ok: false, error: lastError };
+  return { ok: false, error: chainRes.error || `Realtime channel "${safeTopic}" not subscribed.` };
 }
 
 export async function broadcastSupabaseCallSignal(
@@ -5154,28 +5353,66 @@ export function subscribeUserCallSignalsFromSupabase(
     }
   };
 
-  const userChannel = attachBroadcastListeners(
-    client.channel(topic, {
-      config: { broadcast: { self: false } },
-    })
-  );
-  userChannel.subscribe((status) => handleCallSignalStatus(status, 'call-user'));
-  liveSubscribedBroadcastChannels.set(topic, userChannel);
-  activeBroadcastChannels.delete(topic);
-  channelsToRemove.push(userChannel);
+  const registerManagedUserChannel = (channelTopic: string, tag: string) => {
+    const ch = attachBroadcastListeners(
+      client.channel(channelTopic, {
+        config: { broadcast: { self: false, ack: true } },
+      })
+    );
+    let settled = false;
+    let resolveJoin!: (joined: RealtimeChannel | null) => void;
+    const joinRecord = {
+      promise: new Promise<RealtimeChannel | null>((resolve) => {
+        resolveJoin = resolve;
+      }),
+      lastUsedMs: Date.now(),
+      channel: ch,
+    };
+    activeBroadcastChannels.set(channelTopic, joinRecord);
+    ch.subscribe((status) => {
+      if (disposed) {
+        if (!settled) {
+          settled = true;
+          resolveJoin(null);
+        }
+        return;
+      }
+      if (status === 'SUBSCRIBED') {
+        if (activeBroadcastChannels.get(channelTopic) === joinRecord) {
+          activeBroadcastChannels.delete(channelTopic);
+        }
+        liveSubscribedBroadcastChannels.set(channelTopic, ch);
+        flushPendingCallSignals(channelTopic, ch);
+        if (!settled) {
+          settled = true;
+          resolveJoin(ch);
+        }
+        return;
+      }
+      if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        if (activeBroadcastChannels.get(channelTopic) === joinRecord) {
+          activeBroadcastChannels.delete(channelTopic);
+        }
+        if (liveSubscribedBroadcastChannels.get(channelTopic) === ch) {
+          liveSubscribedBroadcastChannels.delete(channelTopic);
+        }
+        if (!settled) {
+          settled = true;
+          resolveJoin(null);
+        }
+        handleCallSignalStatus(status, tag);
+      }
+    });
+    channelsToRemove.push(ch);
+    return ch;
+  };
+
+  registerManagedUserChannel(topic, 'call-user');
 
   if (phoneKey) {
     const phoneTopic = buildUserCallSignalTopic(phoneKey);
     topicsToDelete.push(phoneTopic);
-    const phoneChannel = attachBroadcastListeners(
-      client.channel(phoneTopic, {
-        config: { broadcast: { self: false } },
-      })
-    );
-    phoneChannel.subscribe((status) => handleCallSignalStatus(status, 'call-phone'));
-    liveSubscribedBroadcastChannels.set(phoneTopic, phoneChannel);
-    activeBroadcastChannels.delete(phoneTopic);
-    channelsToRemove.push(phoneChannel);
+    registerManagedUserChannel(phoneTopic, 'call-phone');
   }
 
   // Also subscribe to Supabase `calls` table changes so invites, answers, declines, and hangups
@@ -5313,324 +5550,346 @@ export function subscribeCallPeerSignalsFromSupabase(
   const safeCallId = sanitizeSupabaseChannelKey(callId);
   if (!safeCallId || !myUid) return () => {};
 
-  const client = getSupabaseClient();
   const topic = buildActiveCallSignalTopic(safeCallId);
   const safeFilterCallId = String(callId || '').trim().replace(/[^a-zA-Z0-9_:@.-]/g, '');
+  const timeoutMs = getSignalingTimeoutMs();
   let seq = 0;
-
-  const channel = client
-    .channel(topic, {
-      config: { broadcast: { self: false } },
-    })
-    .on('broadcast', { event: 'ice-candidate' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (!payload.candidate || payload.callId !== callId || payload.senderId === myUid) return;
-      seq += 1;
-      handlers.onIceCandidate?.(`sb_${safeCallId}_${seq}_${payload.candidate.slice(0, 24)}`, payload.candidate);
-    })
-    .on('broadcast', { event: 'webrtc-offer' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (!payload.offerSdp || payload.callId !== callId || payload.senderId === myUid) return;
-      handlers.onOffer?.(payload.offerSdp, payload.callType);
-    })
-    .on('broadcast', { event: 'webrtc-answer' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (!payload.answerSdp || payload.callId !== callId || payload.senderId === myUid) return;
-      handlers.onAnswer?.(payload.answerSdp);
-    })
-    .on('broadcast', { event: 'call-accepted' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (payload.callId !== callId || payload.senderId === myUid) return;
-      if (payload.targetLanguage || payload.sourceLanguage) {
-        handlers.onCallLanguagesUpdated?.(
-          payload.sourceLanguage || 'en',
-          payload.targetLanguage || 'en'
-        );
-      }
-      handlers.onAccepted?.();
-    })
-    .on('broadcast', { event: 'call-declined' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (payload.callId !== callId || payload.senderId === myUid) return;
-      handlers.onDeclined?.();
-    })
-    .on('broadcast', { event: 'call-ended' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (payload.callId !== callId || payload.senderId === myUid) return;
-      handlers.onEnded?.('ended');
-    })
-    .on('broadcast', { event: 'call-language-sync' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (
-        payload.callId !== callId ||
-        !payload.senderId ||
-        payload.senderId === myUid ||
-        !payload.languageCode
-      ) {
-        return;
-      }
-      handlers.onLanguageSync?.({
-        senderId: payload.senderId,
-        languageCode: payload.languageCode,
-        languageName: payload.languageName,
-        country: payload.country,
-        sentAtIso: payload.sentAtIso,
-      });
-    })
-    .on('broadcast', { event: 'call-speech-turn' }, (msg) => {
-      const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
-      if (
-        payload.callId !== callId ||
-        !payload.senderId ||
-        payload.senderId === myUid ||
-        !payload.originalText?.trim()
-      ) {
-        return;
-      }
-      seq += 1;
-      handlers.onSpeechTurn?.({
-        turnId: payload.turnId || `remote_turn_${Date.now()}_${seq}`,
-        sequenceId: typeof payload.sequenceId === 'number' ? payload.sequenceId : seq,
-        senderId: payload.senderId,
-        speakerName: payload.speakerName || 'Remote Caller',
-        originalText: payload.originalText.trim(),
-        speakerLanguageCode: payload.speakerLanguageCode,
-        sentAtIso: payload.sentAtIso,
-      });
-    });
-
   let disposed = false;
-  let broadcastJoined = false;
-  let retryCount = 0;
   let initialSubReported = false;
-  let peerReconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
-  let pollFallbackTimer: ReturnType<typeof globalThis.setInterval> | null = null;
-  let subscribeGuardTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  let acceptedNotified = false;
+  let terminalNotified = false;
 
-  const stopPollFallback = () => {
-    if (pollFallbackTimer) {
-      globalThis.clearInterval(pollFallbackTimer);
-      pollFallbackTimer = null;
-    }
+  const notifyAcceptedOnce = () => {
+    if (disposed || acceptedNotified) return;
+    acceptedNotified = true;
+    handlers.onAccepted?.();
   };
 
-  const startPollFallback = () => {
-    if (disposed || pollFallbackTimer || !safeFilterCallId) return;
-    pollFallbackTimer = globalThis.setInterval(() => {
-      if (disposed || broadcastJoined) {
-        stopPollFallback();
-        return;
-      }
-      void resyncLatestCallRow();
-    }, 2500);
+  const notifyDeclinedOnce = () => {
+    if (disposed || terminalNotified) return;
+    terminalNotified = true;
+    handlers.onDeclined?.();
   };
 
-  const resyncLatestCallRow = async () => {
-    if (disposed || !safeFilterCallId) return;
-    try {
-      const { data } = await client
-        .from('calls')
-        .select('*')
-        .eq('call_id', safeFilterCallId)
-        .maybeSingle();
-      if (disposed || !data) return;
-      const rec = mapSupabaseRowToCallRecord(data as SupabaseCallRow);
-      if (!rec || rec.callId !== callId) return;
-      if (rec.status === 'declined') {
-        handlers.onDeclined?.();
-        return;
-      }
-      if (rec.status === 'ended' || rec.status === 'missed') {
-        handlers.onEnded?.(rec.status);
-        return;
-      }
-      if (rec.answerSdp) handlers.onAnswer?.(rec.answerSdp);
-      if (rec.offerSdp) handlers.onOffer?.(rec.offerSdp, rec.callType);
-      if (rec.status === 'active') handlers.onAccepted?.();
-    } catch {
-      // ignore transient resync error
-    }
+  const notifyEndedOnce = (status?: 'ended' | 'missed') => {
+    if (disposed || terminalNotified) return;
+    terminalNotified = true;
+    handlers.onEnded?.(status);
   };
 
-  const schedulePeerReconnect = () => {
-    if (disposed || peerReconnectTimer) return;
-    const delayMs = 700 + Math.min(2000, retryCount * 450);
-    peerReconnectTimer = globalThis.setTimeout(() => {
-      peerReconnectTimer = null;
-      if (disposed) return;
-      try {
-        channel.subscribe();
-      } catch {
-        // ignore resubscribe error
-      }
-      void resyncLatestCallRow();
-    }, delayMs);
-  };
-
-  // Start lightweight public.calls polling immediately while broadcast is subscribing
-  // so outgoing/incoming calls never block on WebSocket handshake latency.
-  startPollFallback();
-
-  const armSubscribeGuard = () => {
-    if (subscribeGuardTimer) globalThis.clearTimeout(subscribeGuardTimer);
-    subscribeGuardTimer = globalThis.setTimeout(() => {
-      if (disposed || broadcastJoined) return;
-      retryCount += 1;
-      console.warn(
-        `[PKCHAT Call Signal] ${topic} TIMED_OUT (${CALL_SIGNAL_SUBSCRIBE_TIMEOUT_MS}ms, attempt ${retryCount}/${CALL_SIGNAL_MAX_RETRIES})`
-      );
-      if (retryCount < CALL_SIGNAL_MAX_RETRIES) {
-        startPollFallback();
-        schedulePeerReconnect();
-        armSubscribeGuard();
-        return;
-      }
-      if (!initialSubReported) {
-        initialSubReported = true;
-        handlers.onSubscribed?.(
-          false,
-          `Call signaling channel "${topic}" timed out after ${CALL_SIGNAL_MAX_RETRIES} retries.`
+  const attachPeerListeners = (ch: RealtimeChannel): RealtimeChannel =>
+    ch
+      .on('broadcast', { event: 'ice-candidate' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (!payload.candidate || payload.callId !== callId || payload.senderId === myUid) return;
+        seq += 1;
+        handlers.onIceCandidate?.(
+          `sb_${safeCallId}_${seq}_${payload.candidate.slice(0, 24)}`,
+          payload.candidate
         );
-      }
-    }, CALL_SIGNAL_SUBSCRIBE_TIMEOUT_MS);
-  };
-  armSubscribeGuard();
+      })
+      .on('broadcast', { event: 'webrtc-offer' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (!payload.offerSdp || payload.callId !== callId || payload.senderId === myUid) return;
+        handlers.onOffer?.(payload.offerSdp, payload.callType);
+      })
+      .on('broadcast', { event: 'webrtc-answer' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (!payload.answerSdp || payload.callId !== callId || payload.senderId === myUid) return;
+        handlers.onAnswer?.(payload.answerSdp);
+      })
+      .on('broadcast', { event: 'call-accepted' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (payload.callId !== callId || payload.senderId === myUid) return;
+        if (payload.targetLanguage || payload.sourceLanguage) {
+          handlers.onCallLanguagesUpdated?.(
+            payload.sourceLanguage || 'en',
+            payload.targetLanguage || 'en'
+          );
+        }
+        notifyAcceptedOnce();
+      })
+      .on('broadcast', { event: 'call-declined' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (payload.callId !== callId || payload.senderId === myUid) return;
+        notifyDeclinedOnce();
+      })
+      .on('broadcast', { event: 'call-ended' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (payload.callId !== callId || payload.senderId === myUid) return;
+        notifyEndedOnce('ended');
+      })
+      .on('broadcast', { event: 'call-language-sync' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (
+          payload.callId !== callId ||
+          !payload.senderId ||
+          payload.senderId === myUid ||
+          !payload.languageCode
+        ) {
+          return;
+        }
+        handlers.onLanguageSync?.({
+          senderId: payload.senderId,
+          languageCode: payload.languageCode,
+          languageName: payload.languageName,
+          country: payload.country,
+          sentAtIso: payload.sentAtIso,
+        });
+      })
+      .on('broadcast', { event: 'call-speech-turn' }, (msg) => {
+        if (disposed) return;
+        const payload = (msg.payload || {}) as SupabaseCallSignalPayload;
+        if (
+          payload.callId !== callId ||
+          !payload.senderId ||
+          payload.senderId === myUid ||
+          !payload.originalText?.trim()
+        ) {
+          return;
+        }
+        seq += 1;
+        handlers.onSpeechTurn?.({
+          turnId: payload.turnId || `remote_turn_${Date.now()}_${seq}`,
+          sequenceId: typeof payload.sequenceId === 'number' ? payload.sequenceId : seq,
+          senderId: payload.senderId,
+          speakerName: payload.speakerName || 'Remote Caller',
+          originalText: payload.originalText.trim(),
+          speakerLanguageCode: payload.speakerLanguageCode,
+          sentAtIso: payload.sentAtIso,
+        });
+      });
 
-  channel.subscribe((status, err) => {
-    if (disposed) return;
-    if (status === 'SUBSCRIBED') {
-      broadcastJoined = true;
-      retryCount = 0;
-      if (subscribeGuardTimer) {
-        globalThis.clearTimeout(subscribeGuardTimer);
-        subscribeGuardTimer = null;
-      }
-      stopPollFallback();
-      liveSubscribedBroadcastChannels.set(topic, channel);
-      flushPendingCallSignals(topic, channel);
-      console.log(`[PKCHAT Call Signal] ${topic} SUBSCRIBED`);
-      if (!initialSubReported) {
+  // Strict 1 -> 2 -> 3 -> 4 -> 5 failover chain with full cleanup per failed slot,
+  // preserving the exact same callId and keeping call media alive on mid-call drop.
+  const stopChain = subscribeWithSignalingChain({
+    callId,
+    timeoutMs,
+    slots: parseSignalingChain(),
+    onConnected: () => {
+      if (!initialSubReported && !disposed) {
         initialSubReported = true;
         handlers.onSubscribed?.(true);
       }
-    } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-      broadcastJoined = false;
-      if (liveSubscribedBroadcastChannels.get(topic) === channel) {
-        liveSubscribedBroadcastChannels.delete(topic);
-      }
-      activeBroadcastChannels.delete(topic);
-      retryCount += 1;
-      console.warn(
-        `[PKCHAT Call Signal] ${topic} ${status} (attempt ${retryCount}/${CALL_SIGNAL_MAX_RETRIES})${err?.message ? `: ${err.message}` : ''}`
-      );
-      startPollFallback();
-      emitRealtimeReconnectHint('call-peer');
-      if (retryCount < CALL_SIGNAL_MAX_RETRIES) {
-        schedulePeerReconnect();
-      } else if (!initialSubReported) {
+    },
+    onReconnecting: () => {
+      emitRealtimeReconnectHint('call-peer-bg-reconnect');
+    },
+    onAllFailed: (summary) => {
+      if (!initialSubReported && !disposed) {
         initialSubReported = true;
-        handlers.onSubscribed?.(
-          false,
-          `Call signaling channel ${status}${err?.message ? `: ${err.message}` : ''}`
-        );
+        handlers.onSubscribed?.(false, summary);
       }
-    }
-  });
-  activeBroadcastChannels.delete(topic);
+    },
+    connectSlot: (slot, controls) => {
+      const slotClient =
+        slot.slot === 1
+          ? getSupabaseClient()
+          : getSupabaseClientForCredentials(slot.url, slot.anonKey);
+      let slotDisposed = false;
+      let broadcastJoined = false;
+      let pollFallbackTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
-  const onOnlinePeerRecover = () => {
-    if (!disposed) {
-      retryCount = 0;
-      schedulePeerReconnect();
-    }
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('online', onOnlinePeerRecover);
-  }
+      const stopPollFallback = () => {
+        if (pollFallbackTimer !== null) {
+          globalThis.clearInterval(pollFallbackTimer);
+          pollFallbackTimer = null;
+        }
+      };
 
-  const dbChannel = safeFilterCallId
-    ? client
-        .channel(`${topic}:db_${Math.random().toString(36).slice(2, 7)}`)
-        .on(
-          'postgres_changes',
-          {
-            event: 'UPDATE',
-            schema: 'public',
-            table: 'calls',
-            filter: `call_id=eq.${safeFilterCallId}`,
-          },
-          (change) => {
-            if (disposed) return;
-            const rec = mapSupabaseRowToCallRecord((change.new || {}) as SupabaseCallRow);
-            if (!rec || rec.callId !== callId) return;
-            if (rec.sourceLanguage || rec.targetLanguage) {
-              handlers.onCallLanguagesUpdated?.(
-                rec.sourceLanguage || 'en',
-                rec.targetLanguage || 'en'
-              );
-            }
-            if (rec.status === 'declined') {
-              handlers.onDeclined?.();
-              return;
-            }
-            if (rec.status === 'ended' || rec.status === 'missed') {
-              handlers.onEnded?.(rec.status);
-              return;
-            }
-            if (rec.answerSdp) {
-              handlers.onAnswer?.(rec.answerSdp);
-            }
-            if (rec.offerSdp) {
-              handlers.onOffer?.(rec.offerSdp, rec.callType);
-            }
-            if (rec.status === 'active') {
-              handlers.onAccepted?.();
-            }
+      const resyncLatestCallRow = async () => {
+        if (slotDisposed || disposed || !controls.isCurrent() || !safeFilterCallId) return;
+        try {
+          const { data } = await slotClient
+            .from('calls')
+            .select('*')
+            .eq('call_id', safeFilterCallId)
+            .maybeSingle();
+          if (slotDisposed || disposed || !controls.isCurrent() || !data) return;
+          const rec = mapSupabaseRowToCallRecord(data as SupabaseCallRow);
+          if (!rec || rec.callId !== callId) return;
+          if (rec.status === 'declined') {
+            notifyDeclinedOnce();
+            return;
           }
-        )
-        .subscribe((status) => {
-          if (disposed) return;
-          if (status === 'SUBSCRIBED') {
-            console.log(`[PKCHAT Call Signal] ${topic}:db SUBSCRIBED`);
-          } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-            console.warn(`[PKCHAT Call Signal] ${topic}:db ${status}`);
-            startPollFallback();
-            emitRealtimeReconnectHint('call-peer-db');
-            schedulePeerReconnect();
+          if (rec.status === 'ended' || rec.status === 'missed') {
+            notifyEndedOnce(rec.status);
+            return;
           }
+          if (rec.answerSdp) handlers.onAnswer?.(rec.answerSdp);
+          if (rec.offerSdp) handlers.onOffer?.(rec.offerSdp, rec.callType);
+          if (rec.status === 'active') notifyAcceptedOnce();
+        } catch {
+          // ignore transient resync error; keep media alive
+        }
+      };
+
+      const startPollFallback = () => {
+        if (slotDisposed || disposed || pollFallbackTimer !== null || !safeFilterCallId) return;
+        pollFallbackTimer = globalThis.setInterval(() => {
+          if (slotDisposed || disposed || !controls.isCurrent() || broadcastJoined) {
+            stopPollFallback();
+            return;
+          }
+          void resyncLatestCallRow();
+        }, timeoutMs);
+      };
+
+      // Begin lightweight public.calls sync right away while broadcast joins
+      startPollFallback();
+
+      const channel = attachPeerListeners(
+        slotClient.channel(topic, {
+          config: { broadcast: { self: false, ack: true } },
         })
-    : null;
+      );
+
+      let slot1JoinSettled = false;
+      let resolveSlot1Join: ((joined: RealtimeChannel | null) => void) | null = null;
+      const slot1JoinRecord =
+        slot.slot === 1
+          ? {
+              promise: new Promise<RealtimeChannel | null>((resolve) => {
+                resolveSlot1Join = resolve;
+              }),
+              lastUsedMs: Date.now(),
+              channel,
+            }
+          : null;
+      if (slot1JoinRecord) {
+        activeBroadcastChannels.set(topic, slot1JoinRecord);
+      }
+
+      const settleSlot1Join = (joined: RealtimeChannel | null) => {
+        if (!slot1JoinRecord || slot1JoinSettled) return;
+        slot1JoinSettled = true;
+        if (activeBroadcastChannels.get(topic) === slot1JoinRecord) {
+          activeBroadcastChannels.delete(topic);
+        }
+        resolveSlot1Join?.(joined);
+      };
+
+      channel.subscribe((status, err) => {
+        if (slotDisposed || disposed || !controls.isCurrent()) {
+          settleSlot1Join(null);
+          return;
+        }
+        if (status === 'SUBSCRIBED') {
+          broadcastJoined = true;
+          stopPollFallback();
+          if (slot.slot === 1) {
+            liveSubscribedBroadcastChannels.set(topic, channel);
+            settleSlot1Join(channel);
+            flushPendingCallSignals(topic, channel);
+          }
+          controls.reportReady();
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          const droppedAfterReady = broadcastJoined || isCallMediaActive(callId);
+          broadcastJoined = false;
+          if (slot.slot === 1 && liveSubscribedBroadcastChannels.get(topic) === channel) {
+            liveSubscribedBroadcastChannels.delete(topic);
+          }
+          settleSlot1Join(null);
+          startPollFallback();
+          // Keep media alive on signaling drop — NEVER emit onEnded/onDeclined here.
+          if (!droppedAfterReady || isKeepMediaAliveOnSignalingDropEnabled()) {
+            controls.reportFailed(
+              `slot=${slot.slot} ${status}${err?.message ? `: ${err.message}` : ''}`,
+              droppedAfterReady
+            );
+          }
+        }
+      });
+
+      const dbChannel = safeFilterCallId
+        ? slotClient
+            .channel(`${topic}:db_s${slot.slot}_${Math.random().toString(36).slice(2, 7)}`)
+            .on(
+              'postgres_changes',
+              {
+                event: 'UPDATE',
+                schema: 'public',
+                table: 'calls',
+                filter: `call_id=eq.${safeFilterCallId}`,
+              },
+              (change) => {
+                if (slotDisposed || disposed || !controls.isCurrent()) return;
+                const rec = mapSupabaseRowToCallRecord((change.new || {}) as SupabaseCallRow);
+                if (!rec || rec.callId !== callId) return;
+                if (rec.sourceLanguage || rec.targetLanguage) {
+                  handlers.onCallLanguagesUpdated?.(
+                    rec.sourceLanguage || 'en',
+                    rec.targetLanguage || 'en'
+                  );
+                }
+                if (rec.status === 'declined') {
+                  notifyDeclinedOnce();
+                  return;
+                }
+                if (rec.status === 'ended' || rec.status === 'missed') {
+                  notifyEndedOnce(rec.status);
+                  return;
+                }
+                if (rec.answerSdp) {
+                  handlers.onAnswer?.(rec.answerSdp);
+                }
+                if (rec.offerSdp) {
+                  handlers.onOffer?.(rec.offerSdp, rec.callType);
+                }
+                if (rec.status === 'active') {
+                  notifyAcceptedOnce();
+                }
+              }
+            )
+            .subscribe((status) => {
+              if (slotDisposed || disposed || !controls.isCurrent()) return;
+              if (status === 'SUBSCRIBED') {
+                console.log(`[PKCHAT Call Signal] ${topic}:db (slot ${slot.slot}) SUBSCRIBED`);
+              } else if (
+                status === 'CHANNEL_ERROR' ||
+                status === 'TIMED_OUT' ||
+                status === 'CLOSED'
+              ) {
+                console.warn(`[PKCHAT Call Signal] ${topic}:db (slot ${slot.slot}) ${status}`);
+                startPollFallback();
+                emitRealtimeReconnectHint('call-peer-db');
+              }
+            })
+        : null;
+
+      return () => {
+        slotDisposed = true;
+        stopPollFallback();
+        if (slot.slot === 1 && liveSubscribedBroadcastChannels.get(topic) === channel) {
+          liveSubscribedBroadcastChannels.delete(topic);
+        }
+        settleSlot1Join(null);
+        try {
+          void slotClient.removeChannel(channel);
+        } catch {
+          // ignore cleanup errors
+        }
+        if (dbChannel) {
+          try {
+            void slotClient.removeChannel(dbChannel);
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      };
+    },
+  });
 
   return () => {
     disposed = true;
-    stopPollFallback();
-    if (subscribeGuardTimer) {
-      globalThis.clearTimeout(subscribeGuardTimer);
-      subscribeGuardTimer = null;
-    }
-    if (peerReconnectTimer) {
-      globalThis.clearTimeout(peerReconnectTimer);
-      peerReconnectTimer = null;
-    }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('online', onOnlinePeerRecover);
-    }
-    if (liveSubscribedBroadcastChannels.get(topic) === channel) {
-      liveSubscribedBroadcastChannels.delete(topic);
-    }
-    activeBroadcastChannels.delete(topic);
-    try {
-      void client.removeChannel(channel);
-    } catch {
-      // ignore cleanup errors
-    }
-    if (dbChannel) {
-      try {
-        void client.removeChannel(dbChannel);
-      } catch {
-        // ignore cleanup errors
-      }
-    }
+    stopChain();
   };
 }
 

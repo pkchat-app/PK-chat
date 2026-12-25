@@ -70,7 +70,21 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT) || 3000;
+function getCliArgValue(flag: string): string | undefined {
+  const eqArg = process.argv.find((arg) => arg.startsWith(`${flag}=`));
+  if (eqArg) return eqArg.slice(flag.length + 1).trim();
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && typeof process.argv[idx + 1] === 'string') {
+    return process.argv[idx + 1].trim();
+  }
+  return undefined;
+}
+
+const cliPortRaw = getCliArgValue('--port');
+const cliPort = cliPortRaw ? Number(cliPortRaw) : NaN;
+const PORT =
+  Number.isFinite(cliPort) && cliPort > 0 ? cliPort : Number(process.env.PORT) || 3000;
+const HOST = getCliArgValue('--host') || process.env.HOST || '0.0.0.0';
 const serverStartTime = Date.now();
 
 // Durable server state directory (persists across restarts; mirrored to Supabase when service key is configured)
@@ -9250,13 +9264,17 @@ Rules:
     memorySweepTimer.unref();
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PK CHAT cloud server listening on http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, HOST, () => {
+    console.log(`PK CHAT cloud server listening on http://${HOST}:${PORT}`);
     // Pre-warm official government alert feeds non-blockingly so Preview requests respond fast
     const warmupTimer = setTimeout(() => {
       void ingestGlobalDisasterFeedsIntoMasterCore().catch(() => {});
     }, 1500);
     warmupTimer.unref?.();
+  });
+  httpServer.on('error', (err) => {
+    console.error(`PK CHAT server failed to bind ${HOST}:${PORT}:`, err);
+    process.exit(1);
   });
   // Explicit Node HTTP timeouts aligned with Cloud Run / reverse-proxy idle windows
   // (headersTimeout must strictly exceed keepAliveTimeout)

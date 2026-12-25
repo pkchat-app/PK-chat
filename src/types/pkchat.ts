@@ -583,6 +583,16 @@ export interface StatusUpdate {
   reactions: StatusReactionRecord[];
   createdAt?: unknown;
   expiresAt?: unknown;
+  // Optimistic local upload state (additive, never blocks UI)
+  uploadState?: 'uploading' | 'uploaded' | 'failed';
+  uploadProgress?: number;
+  uploadError?: string;
+  localPreviewUrl?: string;
+  // Original-quality video trim metadata (seconds) & file info
+  trimStartSec?: number;
+  trimEndSec?: number;
+  originalFileSizeBytes?: number;
+  originalDurationSec?: number;
 }
 
 export type EmergencyCategory =

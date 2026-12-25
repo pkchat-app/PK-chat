@@ -13,6 +13,18 @@ import {
 } from '../lib/audioTones';
 import { isFreshIncomingCall, resolveOrderedCallParticipants } from '../lib/callSignaling';
 import {
+  isCallHandled,
+  isCallMediaActive,
+  isCallScreenLockedByOther,
+  markCallHandled,
+  releaseCallActionLock,
+  releaseCallRingtoneLock,
+  releaseCallScreenLock,
+  tryAcquireCallActionLock,
+  tryAcquireCallRingtoneLock,
+  tryAcquireCallScreenLock,
+} from '../lib/signalingChain';
+import {
   checkCallMediaPermissions,
   ensureFeaturePermissions,
 } from '../lib/androidPermissions';
@@ -132,15 +144,26 @@ export function IncomingCallOverlay() {
         }>
       ).detail;
       if (!detail?.callId) return;
+      if (
+        isCallHandled(detail.callId) ||
+        isCallMediaActive(detail.callId) ||
+        isCallScreenLockedByOther(detail.callId)
+      ) {
+        return;
+      }
       setMutedRing(false);
       setDismissedCallId(null);
-      setNativePushCall({
-        callId: detail.callId,
-        callerId: detail.callerId,
-        callerName: sanitizeIncomingDisplayName(detail.callerName),
-        callerPhone: sanitizeIncomingPhone(detail.callerPhone),
-        callType: detail.callType === 'video' ? 'video' : 'audio',
-      });
+      setNativePushCall((prev) =>
+        prev && prev.callId === detail.callId
+          ? prev
+          : {
+              callId: detail.callId!,
+              callerId: detail.callerId,
+              callerName: sanitizeIncomingDisplayName(detail.callerName),
+              callerPhone: sanitizeIncomingPhone(detail.callerPhone),
+              callType: detail.callType === 'video' ? 'video' : 'audio',
+            }
+      );
     };
     window.addEventListener(RINGTONE_STATE_EVENT, onRingState);
     window.addEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
@@ -156,7 +179,14 @@ export function IncomingCallOverlay() {
   const safeContacts = Array.isArray(contacts) ? contacts : [];
   const currentUid = supabaseUser?.id || userProfile?.uid;
   const realIncomingCall = currentUid
-    ? safeCallRecords.find((c) => c && isFreshIncomingCall(c, currentUid, dismissedCallId)) || null
+    ? safeCallRecords.find(
+        (c) =>
+          c &&
+          isFreshIncomingCall(c, currentUid, dismissedCallId) &&
+          !isCallHandled(c.callId) &&
+          !isCallMediaActive(c.callId) &&
+          !isCallScreenLockedByOther(c.callId)
+      ) || null
     : null;
 
   const matchedContact = realIncomingCall
@@ -180,7 +210,11 @@ export function IncomingCallOverlay() {
         sourceLanguage: realIncomingCall.sourceLanguage,
         isSimulated: false,
       }
-    : nativePushCall && nativePushCall.callId !== dismissedCallId
+    : nativePushCall &&
+        nativePushCall.callId !== dismissedCallId &&
+        !isCallHandled(nativePushCall.callId) &&
+        !isCallMediaActive(nativePushCall.callId) &&
+        !isCallScreenLockedByOther(nativePushCall.callId)
       ? {
           callId: nativePushCall.callId,
           callerId: nativePushCall.callerId || '',
@@ -312,10 +346,16 @@ export function IncomingCallOverlay() {
       }
       return undefined;
     }
+    if (!tryAcquireCallScreenLock(activeCallKey)) {
+      return undefined;
+    }
     const meta = incomingMetaRef.current;
     setMutedRing(false);
-    // Play incoming call ringtone (pk_full_ringtone.mp3 + Web Audio fallback) ONLY on the receiver's device until answered, declined, canceled, missed, or ended
-    startRingingLoop(undefined, meta.activeCallIsGroup ? 'group_call' : 'direct_call');
+    // Strict callId lock: play incoming call ringtone (pk_full_ringtone.mp3) ONLY ONCE per callId
+    const acquiredRingLock = tryAcquireCallRingtoneLock(activeCallKey);
+    if (acquiredRingLock) {
+      startRingingLoop(undefined, meta.activeCallIsGroup ? 'group_call' : 'direct_call');
+    }
 
     // Background / other-app OS notification so receiver sees incoming calls even when PK Chat is hidden
     try {
@@ -342,6 +382,9 @@ export function IncomingCallOverlay() {
     const missedTimer = window.setTimeout(() => {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
+      markCallHandled(activeCallKey);
+      releaseCallRingtoneLock(activeCallKey);
+      releaseCallScreenLock(activeCallKey);
       if (!mountedRef.current) return;
       const snapshot = lastRingingRef.current;
       if (incomingMetaRef.current.activeCallIsSimulated) {
@@ -358,6 +401,11 @@ export function IncomingCallOverlay() {
     return () => {
       window.clearTimeout(missedTimer);
       actionInFlightCallIdRef.current = null;
+      releaseCallActionLock(activeCallKey);
+      releaseCallRingtoneLock(activeCallKey);
+      if (!isCallMediaActive(activeCallKey)) {
+        releaseCallScreenLock(activeCallKey);
+      }
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       if (activeOsNotificationRef.current) {
@@ -455,9 +503,16 @@ export function IncomingCallOverlay() {
   }
 
   const handleAnswer = () => {
-    if (actionInFlightCallIdRef.current === activeIncoming.callId) return;
+    if (
+      actionInFlightCallIdRef.current === activeIncoming.callId ||
+      !tryAcquireCallActionLock(activeIncoming.callId)
+    ) {
+      return;
+    }
     actionInFlightCallIdRef.current = activeIncoming.callId;
     handledCallIdsRef.current.add(activeIncoming.callId);
+    markCallHandled(activeIncoming.callId);
+    releaseCallRingtoneLock(activeIncoming.callId);
     setMissedCallBanner(null);
     setNativePushCall(null);
     stopRingingLoop();
@@ -515,14 +570,18 @@ export function IncomingCallOverlay() {
 
   const handleDecline = async () => {
     const callId = activeIncoming.callId;
-    if (actionInFlightCallIdRef.current === callId) return;
+    if (actionInFlightCallIdRef.current === callId || !tryAcquireCallActionLock(callId)) return;
     actionInFlightCallIdRef.current = callId;
     handledCallIdsRef.current.add(callId);
+    markCallHandled(callId);
+    releaseCallRingtoneLock(callId);
+    releaseCallScreenLock(callId);
     setNativePushCall(null);
     stopRingingLoop();
     stopOutgoingRingbackLoop();
     if (activeIncoming.isSimulated) {
       actionInFlightCallIdRef.current = null;
+      releaseCallActionLock(callId);
       setSimulatedCall(null);
       return;
     }
@@ -545,6 +604,7 @@ export function IncomingCallOverlay() {
     } catch {
       // dismiss locally on transient failure
     } finally {
+      releaseCallActionLock(callId);
       if (actionInFlightCallIdRef.current === callId) {
         actionInFlightCallIdRef.current = null;
       }

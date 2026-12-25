@@ -123,6 +123,8 @@ export const PkChatBlueGlassHeart: React.FC<PkChatBlueGlassHeartProps> = ({
   );
 };
 
+export const ClassicBlueMarbleHeart = PkChatBlueGlassHeart;
+
 export interface HeartShowerParticle {
   id: string;
   leftPct: number;
@@ -133,34 +135,43 @@ export interface HeartShowerParticle {
   rotateDeg: number;
 }
 
-export function createBlueGlassHeartShower(count = 20, seedPrefix = 'pkchat'): HeartShowerParticle[] {
-  return Array.from({ length: count }, (_, idx) => {
-    const lane = ((idx + 0.5) / count) * 88 + 6;
+export function createBlueGlassHeartShower(
+  count = 22,
+  seedPrefix = 'pkchat',
+  options?: { quickBurst?: boolean }
+): HeartShowerParticle[] {
+  const safeCount = Math.max(18, Math.min(28, Math.round(count)));
+  const quick = Boolean(options?.quickBurst);
+  return Array.from({ length: safeCount }, (_, idx) => {
+    const lane = ((idx + 0.5) / safeCount) * 88 + 6;
     const jitter = ((idx * 37) % 11) - 5;
     return {
       id: `${seedPrefix}_${idx}_${Date.now()}`,
       leftPct: Math.max(4, Math.min(94, lane + jitter)),
-      sizePx: 20 + ((idx * 7) % 18),
-      delayMs: (idx % 7) * 95 + Math.floor(idx / 7) * 120,
-      durationMs: 1450 + ((idx * 131) % 620),
-      driftPx: ((idx % 2 === 0 ? 1 : -1) * (10 + ((idx * 13) % 24))),
-      rotateDeg: (idx % 2 === 0 ? 1 : -1) * (8 + ((idx * 11) % 22)),
+      sizePx: 18 + ((idx * 7) % 14),
+      delayMs: quick ? (idx % 6) * 45 : (idx % 7) * 90 + Math.floor(idx / 7) * 110,
+      durationMs: quick ? 760 + ((idx * 71) % 240) : 1400 + ((idx * 131) % 580),
+      driftPx: ((idx % 2 === 0 ? 1 : -1) * (10 + ((idx * 13) % 22))),
+      rotateDeg: (idx % 2 === 0 ? 1 : -1) * (8 + ((idx * 11) % 20)),
     };
   });
 }
 
 /**
- * Reusable top-to-bottom falling glossy cyan-blue 3D glass heart shower overlay.
+ * Reusable top-to-bottom falling Classic Blue Marble heart shower overlay.
  */
 export const PkChatHeartShowerOverlay: React.FC<{
   particles: HeartShowerParticle[];
   className?: string;
-}> = ({ particles, className = '' }) => {
+  fadingOut?: boolean;
+}> = ({ particles, className = '', fadingOut = false }) => {
   if (!particles.length) return null;
   return (
     <div
       aria-hidden="true"
-      className={`pointer-events-none absolute inset-0 overflow-hidden z-[90] ${className}`}
+      className={`pointer-events-none absolute inset-0 overflow-hidden z-[90] transition-opacity duration-300 ${
+        fadingOut ? 'opacity-0' : 'opacity-100'
+      } ${className}`}
     >
       {particles.map((item) => (
         <span

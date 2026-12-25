@@ -55,6 +55,14 @@ import {
   subscribeCallPeerSignalsFromRtdb,
 } from '../lib/realtimeDb';
 import { fetchProfileFromSupabase } from '../lib/supabaseRealtime';
+import {
+  getSignalingTimeoutMs,
+  markCallHandled,
+  releaseCallRingtoneLock,
+  releaseCallScreenLock,
+  setCallMediaActive,
+  tryAcquireCallScreenLock,
+} from '../lib/signalingChain';
 import { COUNTRIES, LANGUAGES } from '../data/constants';
 import { WORLD_LANGUAGES_CATALOG, findWorldLanguage } from '../data/worldLanguages';
 import { usePkChat } from '../context/PkChatContext';
@@ -1283,6 +1291,7 @@ export function CallsView() {
         void publishLocalIceCandidate(callId, participantIds, localCand);
       }
 
+      const signalTimeoutMs = getSignalingTimeoutMs();
       let subSettled = false;
       let resolveSub!: (res: { ok: boolean; error?: string }) => void;
       const subPromise = new Promise<{ ok: boolean; error?: string }>((resolve) => {
@@ -1292,11 +1301,11 @@ export function CallsView() {
         if (!subSettled) {
           subSettled = true;
           console.warn(
-            `[PKCHAT Call Signal] pkchat:calls:room:${callId} TIMED_OUT (15000ms) — continuing via public.calls fallback`
+            `[PKCHAT Call Signal] pkchat:calls:room:${callId} TIMED_OUT (${signalTimeoutMs}ms) — keeping media alive & continuing via failover/public.calls fallback`
           );
           resolveSub({ ok: true });
         }
-      }, 15_000);
+      }, signalTimeoutMs);
 
       const unsubSupabasePeer = subscribeCallPeerSignalsFromRtdb(callId, uid, {
         onSubscribed: (ready, err) => {
@@ -1304,9 +1313,10 @@ export function CallsView() {
             subSettled = true;
             window.clearTimeout(subTimeout);
             if (!ready && err) {
-              console.warn(`[PKCHAT Call Signal] ${err} — public.calls polling fallback active.`);
+              console.warn(`[PKCHAT Call Signal] ${err} — keeping media alive & reconnecting in background.`);
             }
-            resolveSub(ready ? { ok: true } : { ok: false, error: err || 'Channel subscribe failed.' });
+            // Never fail/tear down the call when signaling drops — KEEP_MEDIA_ALIVE_ON_SIGNALING_DROP=true
+            resolveSub({ ok: true });
           }
         },
         onIceCandidate: (candId, candJson) => {
@@ -1316,6 +1326,8 @@ export function CallsView() {
         onAccepted: () => {
           if (isUnmountedRef.current || sessionCallIdRef.current !== callId) return;
           stopOutgoingRingbackLoop();
+          releaseCallRingtoneLock(callId);
+          setCallMediaActive(callId, true);
           setIsLocalPreview(false);
           replayLocalIceCandidates(callId, participantIds);
           const rtc = pcRef.current;
@@ -1458,6 +1470,10 @@ export function CallsView() {
           callAttemptIdRef.current += 1;
           clearTempTestCallTimers();
           stopOutgoingRingbackLoop();
+          markCallHandled(callId);
+          setCallMediaActive(callId, false);
+          releaseCallRingtoneLock(callId);
+          releaseCallScreenLock(callId);
           sessionCallIdRef.current = null;
           awaitingInitialOfferCallIdRef.current = null;
           lastSentOfferSdpRef.current = null;
@@ -1482,6 +1498,10 @@ export function CallsView() {
           callAttemptIdRef.current += 1;
           clearTempTestCallTimers();
           stopOutgoingRingbackLoop();
+          markCallHandled(callId);
+          setCallMediaActive(callId, false);
+          releaseCallRingtoneLock(callId);
+          releaseCallScreenLock(callId);
           sessionCallIdRef.current = null;
           awaitingInitialOfferCallIdRef.current = null;
           lastSentOfferSdpRef.current = null;
@@ -2326,9 +2346,15 @@ export function CallsView() {
       isSimulated?: boolean;
       answeredAtMs?: number;
     }) => {
+      if (sessionCallIdRef.current === handoff.callId && !handoff.isSimulated) {
+        return; // Prevent duplicate call screen / duplicate answer setup for the same callId
+      }
       const attemptId = ++callAttemptIdRef.current;
       stopRingingLoop();
       stopOutgoingRingbackLoop();
+      releaseCallRingtoneLock(handoff.callId);
+      setCallMediaActive(handoff.callId, true);
+      tryAcquireCallScreenLock(handoff.callId);
       setMediaError(null);
       setTranslationAlert(null);
       setReconnectingAttempt(null);
@@ -3221,8 +3247,10 @@ export function CallsView() {
 
       const preGeneratedCallId = `call_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
       sessionCallIdRef.current = preGeneratedCallId;
+      tryAcquireCallScreenLock(preGeneratedCallId);
+      setCallMediaActive(preGeneratedCallId, true);
       // Attach active-call signaling listener non-blockingly so outgoing calls NEVER stall or abort
-      // while the Realtime broadcast channel is still subscribing; public.calls + queued retries handle delivery.
+      // while the Realtime broadcast channel is still subscribing; failover chain + public.calls handle delivery.
       if (pcRef.current) {
         void startTrickleIceSync(preGeneratedCallId, finalParticipants, pcRef.current).catch(
           () => {}
@@ -3239,9 +3267,20 @@ export function CallsView() {
         targetPhone: resolvedNumber || undefined,
       });
       if (isAttemptAborted()) {
+        markCallHandled(createdCall.callId);
+        setCallMediaActive(preGeneratedCallId, false);
+        setCallMediaActive(createdCall.callId, false);
+        releaseCallScreenLock(preGeneratedCallId);
+        releaseCallScreenLock(createdCall.callId);
         void updateCallStatusRef.current(createdCall.callId, 'ended', 0, undefined, undefined, finalParticipants).catch(() => {});
         stopMediaTracks();
         return;
+      }
+      if (createdCall.callId !== preGeneratedCallId) {
+        setCallMediaActive(preGeneratedCallId, false);
+        releaseCallScreenLock(preGeneratedCallId);
+        tryAcquireCallScreenLock(createdCall.callId);
+        setCallMediaActive(createdCall.callId, true);
       }
       sessionCallIdRef.current = createdCall.callId;
       // Transition cleanly from Connecting... -> Calling.../Ringing...
@@ -3262,7 +3301,13 @@ export function CallsView() {
       }).catch(() => {});
       // Stay honestly in 'ringing' / 'connecting' until remote peer answers, declines, or ends call
     } catch (callErr) {
+      const failedCallId = sessionCallIdRef.current;
       stopOutgoingRingbackLoop();
+      if (failedCallId) {
+        setCallMediaActive(failedCallId, false);
+        releaseCallRingtoneLock(failedCallId);
+        releaseCallScreenLock(failedCallId);
+      }
       sessionCallIdRef.current = null;
       stopMediaTracks();
       if (!isAttemptAborted()) {
@@ -3535,6 +3580,12 @@ export function CallsView() {
     const endParticipants =
       activeCall?.participantIds ||
       callRecordsRef.current.find((c) => c.callId === callIdToEnd)?.participantIds;
+    if (callIdToEnd) {
+      markCallHandled(callIdToEnd);
+      setCallMediaActive(callIdToEnd, false);
+      releaseCallRingtoneLock(callIdToEnd);
+      releaseCallScreenLock(callIdToEnd);
+    }
     sessionCallIdRef.current = null;
     awaitingInitialOfferCallIdRef.current = null;
     lastSentOfferSdpRef.current = null;
