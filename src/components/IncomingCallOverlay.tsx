@@ -29,6 +29,69 @@ import {
   ensureFeaturePermissions,
 } from '../lib/androidPermissions';
 
+const IS_DEV_BUILD = (() => {
+  try {
+    const metaEnv = (import.meta as unknown as { env?: { DEV?: boolean } }).env;
+    if (typeof metaEnv?.DEV === 'boolean') return metaEnv.DEV;
+  } catch {
+    // Ignore import.meta access errors
+  }
+  try {
+    return typeof process !== 'undefined' && process.env?.NODE_ENV !== 'production';
+  } catch {
+    return false;
+  }
+})();
+
+let sharedCallAudioContext: AudioContext | null = null;
+
+function isLocalOrMutedMediaElement(el: HTMLMediaElement): boolean {
+  if (el.dataset.pkLocalMedia === 'true' || el.dataset.localMedia === 'true') {
+    return true;
+  }
+  if (el.tagName === 'VIDEO' && el.muted) {
+    return true;
+  }
+  return false;
+}
+
+async function unlockCallMedia(
+  mediaElements: Array<HTMLMediaElement | null | undefined>,
+  options: { enableVideo?: boolean } = {}
+): Promise<void> {
+  const { enableVideo = false } = options;
+  try {
+    const win = window as unknown as {
+      AudioContext?: typeof AudioContext;
+      webkitAudioContext?: typeof AudioContext;
+    };
+    const AudioCtx = win.AudioContext || win.webkitAudioContext;
+    if (AudioCtx) {
+      if (!sharedCallAudioContext || sharedCallAudioContext.state === 'closed') {
+        sharedCallAudioContext = new AudioCtx();
+      }
+      if (sharedCallAudioContext.state === 'suspended') {
+        await sharedCallAudioContext.resume();
+      }
+    }
+  } catch {
+    // Ignore AudioContext unlock errors on restricted devices
+  }
+
+  for (const el of mediaElements) {
+    if (!el || isLocalOrMutedMediaElement(el)) continue;
+    try {
+      el.muted = false;
+      if (enableVideo && el.tagName === 'VIDEO') {
+        (el as HTMLVideoElement).playsInline = true;
+      }
+      await el.play();
+    } catch {
+      // Wait for active call screen media attachment / user gesture
+    }
+  }
+}
+
 interface SimulatedIncomingCall {
   callId: string;
   callerName: string;
@@ -120,14 +183,14 @@ export function IncomingCallOverlay() {
       setRingingNow(typeof active === 'boolean' ? active : isRingingActive());
     };
     const onSimulateIncoming = (ev: Event) => {
-      if (!mountedRef.current) return;
+      if (!IS_DEV_BUILD || !mountedRef.current) return;
       const detail = (ev as CustomEvent<Partial<SimulatedIncomingCall> | undefined>).detail;
       setMutedRing(false);
       setDismissedCallId(null);
       setSimulatedCall({
         callId: `sim_call_${Date.now()}`,
         callerName: sanitizeIncomingDisplayName(detail?.callerName) || 'PK Chat Incoming Call',
-        callerPhone: sanitizeIncomingPhone(detail?.callerPhone) || '+94 77 123 4567',
+        callerPhone: sanitizeIncomingPhone(detail?.callerPhone),
         callType: detail?.callType === 'video' ? 'video' : 'audio',
         isGroup: Boolean(detail?.isGroup),
       });
@@ -166,11 +229,15 @@ export function IncomingCallOverlay() {
       );
     };
     window.addEventListener(RINGTONE_STATE_EVENT, onRingState);
-    window.addEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
+    if (IS_DEV_BUILD) {
+      window.addEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
+    }
     window.addEventListener('pkchat-native-incoming-call', onNativeIncomingPush);
     return () => {
       window.removeEventListener(RINGTONE_STATE_EVENT, onRingState);
-      window.removeEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
+      if (IS_DEV_BUILD) {
+        window.removeEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
+      }
       window.removeEventListener('pkchat-native-incoming-call', onNativeIncomingPush);
     };
   }, []);
@@ -230,7 +297,7 @@ export function IncomingCallOverlay() {
           sourceLanguage: undefined as string | undefined,
           isSimulated: false,
         }
-      : simulatedCall
+      : IS_DEV_BUILD && simulatedCall
         ? {
             ...simulatedCall,
             callerId: '',
@@ -274,7 +341,6 @@ export function IncomingCallOverlay() {
     updateCallStatusRef.current = updateCallStatus;
   }, [updateCallStatus]);
 
-  // Show top pull-down Missed Call alert + OS notification whenever an unanswered incoming call ends or times out
   const triggerMissedCallAlert = (missed: {
     callId: string;
     callerId?: string;
@@ -351,13 +417,11 @@ export function IncomingCallOverlay() {
     }
     const meta = incomingMetaRef.current;
     setMutedRing(false);
-    // Strict callId lock: play incoming call ringtone (pk_full_ringtone.mp3) ONLY ONCE per callId
     const acquiredRingLock = tryAcquireCallRingtoneLock(activeCallKey);
     if (acquiredRingLock) {
       startRingingLoop(undefined, meta.activeCallIsGroup ? 'group_call' : 'direct_call');
     }
 
-    // Background / other-app OS notification so receiver sees incoming calls even when PK Chat is hidden
     try {
       if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
         const title =
@@ -517,10 +581,18 @@ export function IncomingCallOverlay() {
     setNativePushCall(null);
     stopRingingLoop();
     stopOutgoingRingbackLoop();
+
+    const isVideoCall = activeIncoming.callType === 'video';
+    const activeMediaEls = Array.from(
+      document.querySelectorAll<HTMLMediaElement>(
+        'audio[data-pk-call-audio], video[data-pk-call-video], [data-pk-remote-media="true"]'
+      )
+    );
+    void unlockCallMedia(activeMediaEls, { enableVideo: isVideoCall });
+
     console.log('[PKCHAT Call] Incoming call accepted — stopped ringtone/signaling audio immediately:', activeIncoming.callId);
-    // Kick off Android mic/camera permission prompt & browser permission check immediately on user gesture
-    void ensureFeaturePermissions(activeIncoming.callType === 'video' ? 'call_video' : 'call_audio').catch(() => {});
-    void checkCallMediaPermissions(activeIncoming.callType === 'video').catch(() => {});
+    void ensureFeaturePermissions(isVideoCall ? 'call_video' : 'call_audio').catch(() => {});
+    void checkCallMediaPermissions(isVideoCall).catch(() => {});
 
     const orderedParticipants = resolveOrderedCallParticipants({
       recordParticipants: activeIncoming.participantIds,
@@ -554,8 +626,6 @@ export function IncomingCallOverlay() {
     setActiveCallId(activeIncoming.callId);
     setActiveScreen(activeIncoming.callType === 'video' ? 'video_call' : 'audio_call');
     window.dispatchEvent(new CustomEvent('pkchat-call-answered', { detail: handoff }));
-    // Immediately mark active with full participantIds + callee's understand language so caller
-    // transitions from Ringing to Connected and knows the callee's language right away.
     void updateCallStatus(
       activeIncoming.callId,
       'active',
@@ -632,18 +702,16 @@ export function IncomingCallOverlay() {
           'radial-gradient(circle at 50% 25%, rgba(56, 189, 248, 0.28), rgba(11, 20, 26, 0.96) 65%)',
       }}
     >
-      {/* Top Encryption & Call Type Header */}
       <div className="w-full max-w-md pt-2 text-center space-y-1.5">
         <p className="text-[11px] font-medium tracking-wide text-[#8696A0]">
-          End-to-end encrypted · {activeIncoming.isGroup ? 'Group call' : 'PK Chat'}
+          {activeIncoming.isGroup ? 'Group call' : 'PK Chat'}
         </p>
         <p className="text-xs font-semibold text-[#38BDF8]">
           {activeIncoming.callType === 'video' ? 'PK Chat Video Call' : 'PK Chat Voice Call'} ·{' '}
-          {mutedRing ? 'Muted' : ringingNow ? 'Ringing...' : 'Calling...'}
+          {mutedRing ? 'Muted' : ringingNow ? 'Ringing...' : 'Incoming'}
         </p>
       </div>
 
-      {/* Center Caller Avatar, Name, Number & Quick Mute Ring */}
       <div className="flex flex-col items-center text-center space-y-4 my-auto px-2">
         <div className="relative flex items-center justify-center">
           <span
@@ -690,7 +758,6 @@ export function IncomingCallOverlay() {
         </button>
       </div>
 
-      {/* Bottom Red Decline (Left) & Luminous Light Sky-Blue Glass Accept (Right) */}
       <div className="w-full max-w-[280px] pb-3 flex items-center justify-between gap-8">
         <div className="flex flex-col items-center gap-2">
           <button

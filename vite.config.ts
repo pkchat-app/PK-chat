@@ -141,12 +141,20 @@ export default defineConfig(() => {
       },
     },
     optimizeDeps: {
+      holdUntilCrawlEnd: true,
       include: [
         'react',
         'react-dom',
         'react-dom/client',
         'react/jsx-runtime',
         'react/jsx-dev-runtime',
+        'lucide-react',
+        '@supabase/supabase-js',
+        '@capacitor/core',
+        '@capacitor/push-notifications',
+        'jsqr',
+        'leaflet',
+        'qrcode',
       ],
     },
     server: {

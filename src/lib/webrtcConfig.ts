@@ -293,3 +293,21 @@ export function hasSecureDtlsSrtpSdp(sdp?: string | null): {
   };
 }
 
+export {
+  buildPkRtcConfiguration,
+  attachIceRecovery,
+  applyAdaptiveVideoBitrate,
+  toggleMidCallCamera,
+} from './signalingChain';
+
+export function toPkRtcConfigurationFromServers(
+  iceServers: RTCIceServer[]
+): RTCConfiguration {
+  return {
+    iceServers,
+    iceTransportPolicy: 'all',
+    iceCandidatePoolSize: 6,
+    bundlePolicy: 'max-bundle',
+    rtcpMuxPolicy: 'require',
+  };
+}

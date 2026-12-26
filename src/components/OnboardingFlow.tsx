@@ -4,10 +4,8 @@ import {
   ArrowLeft,
   ArrowRight,
   Check,
-  Eye,
   Globe,
   Search,
-  ShieldCheck,
 } from 'lucide-react';
 import { BRAND_LOGO_URL, COUNTRIES, LANGUAGES } from '../data/constants';
 import { usePkChat } from '../context/PkChatContext';
@@ -17,7 +15,6 @@ import {
   detectOperatingCountryContext,
   validatePhoneMatchesOperatingCountry,
 } from '../lib/phoneAuth';
-import { detectExplicitSexualContent } from '../lib/securityShield';
 import { PK_APP_EXPERIENCE } from '../lib/pkExperienceController';
 import {
   isPlaceholderOrHandleDisplayName,
@@ -26,7 +23,12 @@ import {
 import { getPublicPrivacyPolicyUrl } from '../lib/appVersion';
 import AuthStepOne from './AuthStepOne';
 import { GlobalSecurityOverlay } from './GlobalSecurityOverlay';
-import { UserAvatar } from './UserAvatar';
+import {
+  PKProfileSetupStep,
+  PKUserProfile,
+  getNextOnboardingStage,
+  normalizeByCountry,
+} from './PKProfileSetupStep';
 
 export function OnboardingFlow() {
   const {
@@ -146,19 +148,6 @@ export function OnboardingFlow() {
     return { code: 'en', name: 'English' };
   };
 
-  const computeAgeFromDob = (dobStr: string): number | null => {
-    if (!dobStr) return null;
-    const parsed = new Date(dobStr);
-    if (Number.isNaN(parsed.getTime())) return null;
-    const now = new Date();
-    let age = now.getFullYear() - parsed.getFullYear();
-    const monthDiff = now.getMonth() - parsed.getMonth();
-    if (monthDiff < 0 || (monthDiff === 0 && now.getDate() < parsed.getDate())) {
-      age -= 1;
-    }
-    return age;
-  };
-
   const filteredLanguages = LANGUAGES.filter(
     (l) =>
       l.name.toLowerCase().includes(langSearch.toLowerCase()) ||
@@ -172,17 +161,44 @@ export function OnboardingFlow() {
     userId?: string;
     onboardingCompleted?: boolean;
   }) => {
+    const uid = info?.userId || supabaseUser?.id || '';
+    const isReturningComplete = Boolean(info?.onboardingCompleted);
+
+    const nextStage = getNextOnboardingStage({
+      emailSubmitted: true,
+      otpVerified: true,
+      profile: isReturningComplete
+        ? {
+            uid,
+            displayName: fullName.trim() || userProfile?.fullName?.trim() || 'PK User',
+            countryCode: selectedCountry.dialCode,
+            phoneLocal: phoneLocal.trim() || 'verified',
+            phoneNormalized:
+              (pendingPhone || userAccount?.phoneNumber || 'verified').replace(/\D/g, '') ||
+              'verified',
+            dateOfBirth: birthDate || 'verified',
+            profileCompleted: true,
+          }
+        : null,
+    });
+
     try {
       window.sessionStorage.removeItem('pk_onboarding_3step_active');
       window.sessionStorage.removeItem('pk_old_user_iris_active');
       window.localStorage.setItem('pk_welcome_agreed', '1');
-      if (info?.userId) {
-        window.localStorage.setItem(`pk_seq_onboarding_done_${info.userId}`, '1');
+      if (nextStage === 'home' && uid) {
+        window.localStorage.setItem(`pk_seq_onboarding_done_${uid}`, '1');
       }
     } catch {
       // Non-fatal storage restriction
     }
-    setActiveScreen('chat_list');
+
+    setLocalError(null);
+    if (nextStage === 'home') {
+      setActiveScreen('chat_list');
+    } else {
+      setActiveScreen('profile_create');
+    }
   };
 
   // ============================================================================
@@ -365,98 +381,61 @@ export function OnboardingFlow() {
   }
 
   // ============================================================================
-  // SCREEN C: Profile Creation Screen
+  // SCREEN C: Profile Setup Screen (Name, Country Code + Phone, DOB -> Home)
   // ============================================================================
   if (activeScreen === 'profile_create') {
+    const initialRawPhone = pendingPhone || userAccount?.phoneNumber || phoneLocal || '';
+    const initialLocal = initialRawPhone
+      ? normalizeByCountry(selectedCountry.dialCode, initialRawPhone).localNumber
+      : '';
+
+    const handleProfileComplete = async (profile: PKUserProfile) => {
+      const matchedCountry =
+        COUNTRIES.find((c) => c.dialCode === profile.countryCode) || {
+          ...selectedCountry,
+          dialCode: profile.countryCode,
+        };
+      const e164Phone = `+${profile.phoneNormalized}`;
+      const resolvedLang = resolveLanguagePayload(chosenLangCode);
+
+      setSelectedCountry(matchedCountry);
+      setFullName(profile.displayName);
+      setPhoneLocal(profile.phoneLocal);
+      setPendingPhone(e164Phone);
+      setBirthDate(profile.dateOfBirth);
+      setLocalError(null);
+
+      await completeOnboardingProfile({
+        fullName: profile.displayName,
+        avatarUrl: profile.avatarUrl || avatarUrl,
+        country: matchedCountry,
+        preferredLanguageCode: resolvedLang.code,
+        preferredLanguageName: resolvedLang.name,
+        trusted: true,
+        phoneNumber: e164Phone,
+        phoneCountryCode: profile.countryCode,
+        detectedCountry: multiCountry?.countryName || matchedCountry.name,
+        dateOfBirth: profile.dateOfBirth,
+        irisVerified: Boolean(profile.avatarUrl || avatarUrl),
+        allowPhoneDiscovery: true,
+        userMode: 'general',
+        allowLocalFallback: true,
+      });
+    };
+
     return (
-      <div className="min-h-screen bg-gradient-to-br from-[#dcebff] via-[#eef6ff] to-[#cfe2ff] py-8 px-4">
-        <div className="max-w-lg mx-auto bg-white/82 backdrop-blur-2xl border border-white/90 rounded-3xl p-6 sm:p-8 shadow-xl space-y-5">
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-bold text-[#0B57D0] flex items-center gap-1.5">
-              <ShieldCheck className="w-4 h-4" />
-              Verified Account
-            </span>
-            <span className="text-xs font-medium text-slate-500">Profile Setup</span>
-          </div>
-
-          <h2 className="text-2xl font-bold text-slate-900">Set up your PK Chat profile</h2>
-
-          <div className="flex items-center gap-3">
-            <UserAvatar src={avatarUrl} name={fullName} size="lg" />
-            <div className="flex-1">
-              <label className="block text-xs font-bold text-slate-700 mb-1">Full Name</label>
-              <input
-                type="text"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                placeholder="Enter your full name"
-                className="w-full px-3.5 py-2.5 rounded-xl bg-[#f4faff] border border-[#93c5fd] text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#0B57D0]"
-              />
-            </div>
-          </div>
-
-          <div className="p-4 rounded-2xl bg-[#f4faff] border border-[#bfdbfe] space-y-2.5">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-bold text-slate-900 flex items-center gap-1.5">
-                <Eye className="w-4 h-4 text-[#0B57D0]" />
-                <span>Date of Birth &amp; Minor Safety Mode</span>
-              </p>
-              {(() => {
-                const age = computeAgeFromDob(birthDate);
-                if (age === null) return null;
-                return (
-                  <span className="text-[11px] font-bold text-[#0B57D0]">
-                    Age {age} · {age < 18 ? 'Minor Shield' : '18+ Verified'}
-                  </span>
-                );
-              })()}
-            </div>
-            <input
-              type="date"
-              value={birthDate}
-              max={new Date().toISOString().split('T')[0]}
-              onChange={(e) => {
-                const nextDob = e.target.value;
-                setBirthDate(nextDob);
-                const age = computeAgeFromDob(nextDob);
-                const isMinor = age !== null && age < 18;
-                try {
-                  window.localStorage.setItem('pk_user_dob', nextDob);
-                  window.localStorage.setItem('pk_minor_safety_mode', isMinor ? 'true' : 'false');
-                } catch {
-                  // ignore
-                }
-              }}
-              className="w-full px-3.5 py-2 rounded-xl bg-white border border-[#93c5fd] text-xs font-mono text-slate-900"
-            />
-          </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              if (!fullName.trim()) {
-                setLocalError('Please enter your full name.');
-                return;
-              }
-              const safety = detectExplicitSexualContent(fullName);
-              if (!safety.safe) {
-                setLocalError(
-                  safety.blockedReason || 'Profile name blocked by PK Chat Safety Shield.'
-                );
-                return;
-              }
-              setLocalError(null);
-              setActiveScreen('language_select');
-            }}
-            className="w-full py-3 rounded-xl bg-[#0B57D0] hover:bg-[#0842A0] text-white text-sm font-bold flex items-center justify-center gap-2"
-          >
-            <span>Next: Choose Language</span>
-            <ArrowRight className="w-4 h-4" />
-          </button>
-
-          {localError && <p className="text-xs text-rose-600">{localError}</p>}
-        </div>
-      </div>
+      <>
+        <GlobalSecurityOverlay />
+        <PKProfileSetupStep
+          uid={supabaseUser?.id || userAccount?.uid || ''}
+          initialDisplayName={fullName}
+          initialCountryCode={selectedCountry.dialCode}
+          initialPhoneLocal={initialLocal}
+          initialDateOfBirth={birthDate}
+          avatarUrl={avatarUrl}
+          onComplete={handleProfileComplete}
+        />
+      </>
     );
   }
 

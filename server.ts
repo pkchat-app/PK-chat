@@ -9212,6 +9212,15 @@ Rules:
 
     app.use(async (req, res, next) => {
       try {
+        if (req.url && req.url.startsWith('/node_modules/.vite/deps/')) {
+          const origSetHeader = res.setHeader.bind(res);
+          res.setHeader = ((name: string, value: string | number | readonly string[]) => {
+            if (typeof name === 'string' && name.toLowerCase() === 'cache-control') {
+              return origSetHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+            }
+            return origSetHeader(name, value);
+          }) as typeof res.setHeader;
+        }
         const vite = await vitePromise;
         vite.middlewares(req, res, next);
       } catch (err) {

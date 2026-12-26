@@ -784,3 +784,149 @@ export function isCallMediaActive(callId?: string | null): boolean {
 export function hasAnyActiveCallMedia(): boolean {
   return activeMediaCallIds.size > 0;
 }
+export interface TurnIceConfigInput {
+  stunUrls?: string[];
+  turnUrls?: string[];
+  username?: string;
+  credential?: string;
+}
+
+export function buildPkRtcConfiguration(input: TurnIceConfigInput): RTCConfiguration {
+  const iceServers: RTCIceServer[] = [];
+  const stunUrls = (input.stunUrls || ['stun:stun.l.google.com:19302']).filter(Boolean);
+  if (stunUrls.length > 0) {
+    iceServers.push({ urls: stunUrls });
+  }
+  const turnUrls = (input.turnUrls || []).filter(Boolean);
+  if (turnUrls.length > 0 && input.username && input.credential) {
+    iceServers.push({
+      urls: turnUrls,
+      username: input.username,
+      credential: input.credential,
+    });
+  }
+  return {
+    iceServers,
+    iceTransportPolicy: 'all',
+    bundlePolicy: 'max-bundle',
+  };
+}
+
+export async function attachIceRecovery(
+  pc: RTCPeerConnection,
+  onRestartOffer: (offer: RTCSessionDescriptionInit) => Promise<void> | void,
+  onNetworkDegraded?: (state: string) => void
+): Promise<void> {
+  let restarting = false;
+
+  const triggerRestart = async (reason: string) => {
+    if (restarting || pc.signalingState === 'closed') return;
+    restarting = true;
+    onNetworkDegraded?.(reason);
+    try {
+      if (typeof pc.restartIce === 'function') {
+        pc.restartIce();
+      }
+      const offer = await pc.createOffer({ iceRestart: true });
+      await pc.setLocalDescription(offer);
+      if (pc.localDescription) {
+        await onRestartOffer(pc.localDescription.toJSON());
+      }
+    } catch {
+      // Ignore transient signaling errors during network switch
+    } finally {
+      window.setTimeout(() => {
+        restarting = false;
+      }, 2500);
+    }
+  };
+
+  pc.addEventListener('iceconnectionstatechange', () => {
+    const state = pc.iceConnectionState;
+    if (state === 'failed' || state === 'disconnected') {
+      void triggerRestart(`ice_${state}`);
+    }
+  });
+
+  pc.addEventListener('connectionstatechange', () => {
+    if (pc.connectionState === 'failed') {
+      void triggerRestart('conn_failed');
+    }
+  });
+}
+
+export async function applyAdaptiveVideoBitrate(
+  pc: RTCPeerConnection,
+  networkHint?: string
+): Promise<void> {
+  const hint = (networkHint || '').toLowerCase();
+  const isVerySlow = hint.includes('2g') || hint.includes('slow-2g') || hint.includes('3g');
+  const maxBitrate = isVerySlow ? 150_000 : 900_000;
+
+  for (const sender of pc.getSenders()) {
+    if (sender.track?.kind !== 'video') continue;
+    const params = sender.getParameters();
+    if (!params.encodings || params.encodings.length === 0) continue;
+    params.encodings = params.encodings.map((enc) => ({
+      ...enc,
+      maxBitrate,
+      scaleResolutionDownBy: isVerySlow ? 3 : 1.5,
+    }));
+    try {
+      await sender.setParameters(params);
+    } catch {
+      // Ignore if browser rejects parameter update
+    }
+  }
+}
+
+export async function toggleMidCallCamera(
+  pc: RTCPeerConnection,
+  localStream: MediaStream,
+  sendSignal: (payload: { type: 'video-state'; enabled: boolean }) => void,
+  onLocalVideo: (enabled: boolean) => void,
+  networkHint?: string
+): Promise<boolean> {
+  const existingTrack = localStream.getVideoTracks()[0];
+
+  if (existingTrack && existingTrack.enabled) {
+    existingTrack.enabled = false;
+    onLocalVideo(false);
+    sendSignal({ type: 'video-state', enabled: false });
+    return false;
+  }
+
+  const hint = (networkHint || '').toLowerCase();
+  const lowBandwidth = hint.includes('2g') || hint.includes('slow-2g');
+
+  const videoTrack =
+    existingTrack ||
+    (
+      await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'user',
+          width: { ideal: lowBandwidth ? 320 : 640 },
+          height: { ideal: lowBandwidth ? 240 : 480 },
+          frameRate: { ideal: lowBandwidth ? 12 : 24, max: 30 },
+        },
+        audio: false,
+      })
+    ).getVideoTracks()[0];
+
+  if (!existingTrack) {
+    localStream.addTrack(videoTrack);
+    const sender = pc.getSenders().find((s) => s.track?.kind === 'video');
+    if (sender) {
+      await sender.replaceTrack(videoTrack);
+    } else {
+      pc.addTrack(videoTrack, localStream);
+    }
+  } else {
+    videoTrack.enabled = true;
+  }
+
+  await applyAdaptiveVideoBitrate(pc, networkHint);
+  onLocalVideo(true);
+  sendSignal({ type: 'video-state', enabled: true });
+  return true;
+}

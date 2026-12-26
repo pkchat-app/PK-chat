@@ -165,10 +165,29 @@ export function verifyStoreSafeRuntimeIntegrity(): { valid: boolean; protocol: s
   return { valid: allowed, protocol };
 }
 
+function isDevPreviewOrigin(): boolean {
+  if (typeof window === 'undefined') return false;
+  const host = (window.location?.hostname || '').toLowerCase();
+  return host === 'localhost' || host === '127.0.0.1' || host.startsWith('ais-dev-');
+}
+
 function isRecoverableChunkError(message: string): boolean {
-  return /ChunkLoadError|Loading chunk|Failed to fetch dynamically imported module|Importing a module script failed/i.test(
-    message
-  );
+  if (
+    /ChunkLoadError|Loading chunk|Failed to fetch dynamically imported module|Importing a module script failed/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  if (
+    isDevPreviewOrigin() &&
+    /Invalid hook call|Cannot read properties of null \(reading 'use(?:State|Effect|Ref|Memo|Callback|Context|Reducer)'\)/i.test(
+      message
+    )
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function isRecoverableTransientFault(message: string): boolean {
