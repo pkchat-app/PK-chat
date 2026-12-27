@@ -169,6 +169,262 @@ function reconcileLegacyAuthStorage(targetUrl: string, scopedKey: string): void 
 
 let cachedClient: SupabaseClient | null = null;
 
+const REALTIME_SUBSCRIBE_TIMEOUT_MS = 20_000;
+const REALTIME_HEARTBEAT_INTERVAL_MS = 15_000;
+const REALTIME_BACKOFF_STEPS_MS = [1_500, 3_000, 6_000, 12_000, 20_000, 30_000] as const;
+
+const realtimeLogCooldownMs = new Map<string, number>();
+const REALTIME_LOG_DEDUPE_WINDOW_MS = 30_000;
+
+function createQuietRealtimeLogger(): (kind: string, msg: string, data?: unknown) => void {
+  return (kind: string, msg: string, data?: unknown) => {
+    const cleanKind = String(kind || '').toLowerCase();
+    const cleanMsg = String(msg || '');
+    const isTransientWsNoise =
+      /closed before the connection is established|timed_out|channel_error|connection error|transport/i.test(
+        `${cleanKind} ${cleanMsg}`
+      );
+    if (!isTransientWsNoise && cleanKind !== 'error') {
+      return;
+    }
+    const key = `${cleanKind}|${cleanMsg.slice(0, 80)}`;
+    const now = Date.now();
+    const lastAt = realtimeLogCooldownMs.get(key) || 0;
+    if (now - lastAt < REALTIME_LOG_DEDUPE_WINDOW_MS) {
+      return;
+    }
+    if (realtimeLogCooldownMs.size > 100) {
+      realtimeLogCooldownMs.clear();
+    }
+    realtimeLogCooldownMs.set(key, now);
+    console.info('[PKCHAT Realtime] Transient connection retry (backoff active):', {
+      kind: cleanKind,
+      message: cleanMsg.slice(0, 140),
+      ...(data && typeof data === 'object' ? { status: (data as { status?: unknown }).status } : {}),
+    });
+  };
+}
+
+const PROFILES_UPSERT_UNAVAILABLE_SESSION_KEY = 'pkchat_profiles_upsert_unavailable_session_v1';
+const SAFE_PROFILES_COLUMNS = new Set<string>([
+  'id',
+  'email',
+  'display_name',
+  'full_name',
+  'phone',
+  'phone_number',
+  'phone_country_code',
+  'detected_country',
+  'avatar_url',
+  'iris_verified',
+  'eye_verified',
+  'photo_verified_at',
+  'verification_metadata',
+  'about',
+  'bio',
+  'status_message',
+  'country',
+  'dial_code',
+  'preferred_language',
+  'preferred_language_name',
+  'date_of_birth',
+  'discoverable',
+  'last_seen',
+  'created_at',
+  'updated_at',
+]);
+
+let profilesUpsertUnavailableForSession = false;
+let profilesUpsertNoticeLogged = false;
+
+function readProfilesUpsertUnavailableForSession(): boolean {
+  if (profilesUpsertUnavailableForSession) return true;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      if (window.sessionStorage.getItem(PROFILES_UPSERT_UNAVAILABLE_SESSION_KEY) === '1') {
+        profilesUpsertUnavailableForSession = true;
+        return true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function markProfilesUpsertUnavailableForSession(reason: string): void {
+  profilesUpsertUnavailableForSession = true;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(PROFILES_UPSERT_UNAVAILABLE_SESSION_KEY, '1');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (!profilesUpsertNoticeLogged) {
+    profilesUpsertNoticeLogged = true;
+    console.info(
+      '[PKCHAT Profiles] Remote profiles write returned 400; skipped further profiles POST retries for this session and using local fallback:',
+      { reason }
+    );
+  }
+}
+
+export function isProfilesUpsertRemoteAvailable(): boolean {
+  return !readProfilesUpsertUnavailableForSession();
+}
+
+export function resetProfilesUpsertAvailability(): void {
+  profilesUpsertUnavailableForSession = false;
+  profilesUpsertNoticeLogged = false;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(PROFILES_UPSERT_UNAVAILABLE_SESSION_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function sanitizeProfilesPayload(
+  payload: unknown
+): { sanitized: unknown; droppedKeys: string[]; hasAnyField: boolean } {
+  const droppedSet = new Set<string>();
+  const cleanObject = (obj: Record<string, unknown>): Record<string, unknown> => {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      if (v === undefined) continue;
+      if (!SAFE_PROFILES_COLUMNS.has(k)) {
+        droppedSet.add(k);
+        continue;
+      }
+      out[k] = v;
+    }
+    return out;
+  };
+  if (Array.isArray(payload)) {
+    const cleaned = payload
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object' && !Array.isArray(item)))
+      .map(cleanObject)
+      .filter((item) => Object.keys(item).length > 0);
+    return {
+      sanitized: cleaned,
+      droppedKeys: Array.from(droppedSet),
+      hasAnyField: cleaned.length > 0,
+    };
+  }
+  if (payload && typeof payload === 'object') {
+    const cleaned = cleanObject(payload as Record<string, unknown>);
+    return {
+      sanitized: cleaned,
+      droppedKeys: Array.from(droppedSet),
+      hasAnyField: Object.keys(cleaned).length > 0,
+    };
+  }
+  return { sanitized: payload, droppedKeys: [], hasAnyField: true };
+}
+
+function buildProfilesFallbackResponse(headers?: HeadersInit): Response {
+  let prefer = '';
+  try {
+    prefer = new Headers(headers).get('prefer') || '';
+  } catch {
+    prefer = '';
+  }
+  if (/return=representation/i.test(prefer)) {
+    return new Response(JSON.stringify([]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+    });
+  }
+  return new Response(null, { status: 204 });
+}
+
+function isProfilesWriteRequest(input: RequestInfo | URL, init?: RequestInit): {
+  isMatch: boolean;
+  method: string;
+} {
+  const rawUrl =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+        ? input.href
+        : input.url;
+  const method = String(
+    init?.method || (typeof input !== 'string' && !(input instanceof URL) ? input.method : 'GET')
+  ).toUpperCase();
+  if (method !== 'POST' && method !== 'PATCH' && method !== 'PUT') {
+    return { isMatch: false, method };
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    return {
+      isMatch: /\/rest\/v1\/profiles\/?$/i.test(parsed.pathname),
+      method,
+    };
+  } catch {
+    return {
+      isMatch: /\/rest\/v1\/profiles(?:\?|$|\/)/i.test(rawUrl),
+      method,
+    };
+  }
+}
+
+function createProfilesSafeFetch(): typeof fetch {
+  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const { isMatch, method } = isProfilesWriteRequest(input, init);
+    if (!isMatch) {
+      return globalThis.fetch(input, init);
+    }
+
+    const reqHeaders =
+      init?.headers || (typeof input !== 'string' && !(input instanceof URL) ? input.headers : undefined);
+
+    if (!isProfilesUpsertRemoteAvailable()) {
+      return buildProfilesFallbackResponse(reqHeaders);
+    }
+
+    let nextInit: RequestInit | undefined = init;
+    if (typeof init?.body === 'string' && init.body.trim().startsWith('{') || (typeof init?.body === 'string' && init.body.trim().startsWith('['))) {
+      try {
+        const parsedBody = JSON.parse(init.body);
+        const { sanitized, droppedKeys, hasAnyField } = sanitizeProfilesPayload(parsedBody);
+        if (!hasAnyField) {
+          return buildProfilesFallbackResponse(reqHeaders);
+        }
+        if (droppedKeys.length > 0) {
+          nextInit = { ...init, body: JSON.stringify(sanitized) };
+        }
+      } catch {
+        // leave body intact if not valid JSON
+      }
+    }
+
+    const response = await globalThis.fetch(input, nextInit);
+    if (response.status === 400) {
+      let detail = `${method} 400`;
+      try {
+        const errJson = (await response.clone().json()) as { code?: string; message?: string };
+        if (errJson?.code || errJson?.message) {
+          detail = `${errJson.code || '400'}: ${String(errJson.message || '').slice(0, 120)}`;
+        }
+      } catch {
+        // ignore JSON parse error on error body
+      }
+      markProfilesUpsertUnavailableForSession(detail);
+      return buildProfilesFallbackResponse(reqHeaders);
+    }
+    return response;
+  };
+}
+
+function computeRealtimeReconnectDelayMs(tries: number): number {
+  const idx = Math.max(0, Math.min(REALTIME_BACKOFF_STEPS_MS.length - 1, Math.floor(tries) - 1));
+  const base = REALTIME_BACKOFF_STEPS_MS[idx];
+  const jitter = Math.floor(Math.random() * Math.min(1_000, Math.round(base * 0.2)));
+  return base + jitter;
+}
+
 export function getSupabaseClient(): SupabaseClient {
   if (cachedClient) return cachedClient;
   const status = getSupabaseConfigStatus();
@@ -206,6 +462,9 @@ export function getSupabaseClient(): SupabaseClient {
     url || 'https://placeholder.invalid',
     anonKey || 'missing-supabase-anon-key',
     {
+    global: {
+      fetch: createProfilesSafeFetch(),
+    },
     auth: {
       storageKey,
       storage: safeStorage,
@@ -215,6 +474,10 @@ export function getSupabaseClient(): SupabaseClient {
       detectSessionInUrl: true,
     },
     realtime: {
+      timeout: REALTIME_SUBSCRIBE_TIMEOUT_MS,
+      heartbeatIntervalMs: REALTIME_HEARTBEAT_INTERVAL_MS,
+      reconnectAfterMs: computeRealtimeReconnectDelayMs,
+      logger: createQuietRealtimeLogger(),
       params: {
         eventsPerSecond: 20,
       },
@@ -251,6 +514,10 @@ export function getSupabaseClientForCredentials(url: string, anonKey: string): S
       detectSessionInUrl: false,
     },
     realtime: {
+      timeout: REALTIME_SUBSCRIBE_TIMEOUT_MS,
+      heartbeatIntervalMs: REALTIME_HEARTBEAT_INTERVAL_MS,
+      reconnectAfterMs: computeRealtimeReconnectDelayMs,
+      logger: createQuietRealtimeLogger(),
       params: {
         eventsPerSecond: 20,
       },

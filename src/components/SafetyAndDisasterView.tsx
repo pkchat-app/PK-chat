@@ -33,6 +33,7 @@ import {
   triggerOfflineSimSmsSos,
   tryReadAndroidBridgeGps,
 } from '../lib/offlineSmsSos';
+import { getCurrentLocationSafe } from '../lib/locationSafe';
 import { searchManualLocationPlaces } from '../lib/emergencyService';
 import { ConsentedLocation } from '../types/pkchat';
 import { PkLiveLocationModal } from './PkLiveLocationModal';
@@ -372,16 +373,20 @@ export function SafetyAndDisasterView() {
       setGeoCoords({ lat: consentedLocation.latitude, lng: consentedLocation.longitude });
       return;
     }
-    if (shareLocation && navigator.geolocation) {
-      navigator.geolocation.getCurrentPosition(
-        (pos) => {
-          setGeoCoords({ lat: pos.coords.latitude, lng: pos.coords.longitude });
-        },
-        () => {
-          setGeoStatus('GPS unavailable or denied; SOS will notify contacts without coordinates.');
-        },
-        { enableHighAccuracy: true, timeout: 6000 }
-      );
+    if (shareLocation) {
+      void getCurrentLocationSafe().then((safeLoc) => {
+        if (safeLoc.ok && typeof safeLoc.lat === 'number' && typeof safeLoc.lng === 'number') {
+          setGeoCoords({ lat: safeLoc.lat, lng: safeLoc.lng });
+          if (safeLoc.errorMessage) {
+            setGeoStatus(safeLoc.errorMessage);
+          }
+        } else {
+          setGeoStatus(
+            safeLoc.errorMessage ||
+              'GPS unavailable or denied; SOS will still notify your 3 personal contacts.'
+          );
+        }
+      });
     }
   };
 

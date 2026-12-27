@@ -9,6 +9,7 @@ import { OnboardingFlow } from './components/OnboardingFlow';
 import { ScreenNavigator } from './components/ScreenNavigator';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { CallsView } from './components/CallsView';
+import { StatusUpdatesView } from './components/StatusUpdatesView';
 import { AppLockOverlay } from './components/AppLockOverlay';
 import { AppUpdateBanner } from './components/AppUpdateBanner';
 import { SecurityShieldOverlay } from './components/SecurityShieldOverlay';
@@ -39,11 +40,6 @@ const SettingsAndBillingView = lazyWithRetry(() =>
 const AdminDashboardView = lazyWithRetry(() =>
   import('./components/AdminDashboardView').then((m) => ({
     default: m.AdminDashboardView,
-  }))
-);
-const StatusUpdatesView = lazyWithRetry(() =>
-  import('./components/StatusUpdatesView').then((m) => ({
-    default: m.StatusUpdatesView,
   }))
 );
 const PKChatMirrorApp = lazyWithRetry(() =>
@@ -237,9 +233,7 @@ function PkChatRouter() {
       case 'status_updates':
         return (
           <SafeRenderBoundary label="Status Updates">
-            <Suspense fallback={<ClassicBlueRouteLoadingCard label="Loading Status Updates..." />}>
-              <StatusUpdatesView />
-            </Suspense>
+            <StatusUpdatesView />
           </SafeRenderBoundary>
         );
       case 'audio_call':

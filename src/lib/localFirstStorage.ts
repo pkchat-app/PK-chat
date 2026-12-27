@@ -191,14 +191,50 @@ export function mergeMessageRecord(
   const isConfirmedSentOrDelivered =
     resolvedDeliveryStatus === 'sent' || resolvedDeliveryStatus === 'delivered';
 
+  const pickMergedText = (incomingVal?: string, existingVal?: string): string | undefined => {
+    if (typeof incomingVal === 'string' && incomingVal.trim().length > 0) return incomingVal;
+    if (typeof existingVal === 'string' && existingVal.trim().length > 0) return existingVal;
+    return incomingVal ?? existingVal;
+  };
+  const resolvedOriginalText = useExistingEdit
+    ? existing.originalText
+    : pickMergedText(incoming.originalText, existing.originalText) || '';
+  const mergedMetadata =
+    existing.metadata || incoming.metadata
+      ? {
+          ...(existing.metadata && typeof existing.metadata === 'object' ? existing.metadata : {}),
+          ...(incoming.metadata && typeof incoming.metadata === 'object' ? incoming.metadata : {}),
+        }
+      : undefined;
+
   return {
     ...existing,
     ...incoming,
-    originalText: useExistingEdit ? existing.originalText : incoming.originalText || existing.originalText,
+    originalText: resolvedOriginalText,
+    content: useExistingEdit ? existing.content : pickMergedText(incoming.content, existing.content),
+    text: useExistingEdit ? existing.text : pickMergedText(incoming.text, existing.text),
+    body: useExistingEdit ? existing.body : pickMergedText(incoming.body, existing.body),
+    message: useExistingEdit ? existing.message : pickMergedText(incoming.message, existing.message),
+    decryptedText: useExistingEdit
+      ? existing.decryptedText
+      : pickMergedText(incoming.decryptedText, existing.decryptedText),
+    encryptedPayload: incoming.encryptedPayload || existing.encryptedPayload,
+    iv: incoming.iv || existing.iv,
+    senderKeyId: incoming.senderKeyId || existing.senderKeyId,
+    recipientKeyId: incoming.recipientKeyId || existing.recipientKeyId,
+    lat: typeof incoming.lat === 'number' && Number.isFinite(incoming.lat) ? incoming.lat : existing.lat,
+    lng: typeof incoming.lng === 'number' && Number.isFinite(incoming.lng) ? incoming.lng : existing.lng,
+    accuracy:
+      typeof incoming.accuracy === 'number' && Number.isFinite(incoming.accuracy)
+        ? incoming.accuracy
+        : existing.accuracy,
+    mapsUrl: incoming.mapsUrl || existing.mapsUrl,
     replyToId: incoming.replyToId || existing.replyToId,
     replyToText: incoming.replyToText || existing.replyToText,
     replyToSender: incoming.replyToSender || existing.replyToSender,
     occasionKey: incoming.occasionKey || existing.occasionKey,
+    effect: incoming.effect || existing.effect,
+    metadata: mergedMetadata,
     forwardedFrom: incoming.forwardedFrom || existing.forwardedFrom,
     mediaPreviewData: incoming.mediaPreviewData || existing.mediaPreviewData,
     mediaName: incoming.mediaName || existing.mediaName,

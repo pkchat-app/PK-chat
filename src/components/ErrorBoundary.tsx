@@ -124,12 +124,20 @@ export function lazyWithRetry<T extends React.ComponentType<Record<string, never
   factory: () => Promise<{ default: T }>
 ): React.LazyExoticComponent<T> {
   return React.lazy(async () => {
-    try {
-      return await factory();
-    } catch {
-      await new Promise((resolve) => globalThis.setTimeout(resolve, 250));
-      return factory();
+    let lastError: unknown;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        return await factory();
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((resolve) => globalThis.setTimeout(resolve, 250 * (attempt + 1)));
+        }
+      }
     }
+    const errMsg = lastError instanceof Error ? lastError.message : String(lastError || '');
+    handleRuntimeSelfHeal(errMsg);
+    throw lastError;
   });
 }
 

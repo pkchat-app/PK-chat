@@ -172,11 +172,22 @@ interface SupabaseMessageRow {
   message_type?: string;
   msg_type?: string;
   original_text?: string;
+  content?: string | null;
+  text?: string | null;
+  body?: string | null;
+  message?: string | null;
+  decrypted_text?: string | null;
+  decryptedText?: string | null;
+  effect?: string | null;
+  metadata?: Record<string, unknown> | null;
   encrypted_payload?: string | null;
   iv?: string | null;
   sender_key_id?: string | null;
   recipient_key_id?: string | null;
   media_url?: string | null;
+  audio_url?: string | null;
+  storage_path?: string | null;
+  storage_bucket?: string | null;
   media_name?: string | null;
   media_mime_type?: string | null;
   media_size?: number | null;
@@ -188,6 +199,12 @@ interface SupabaseMessageRow {
   occasion_key?: string | null;
   delivered_to?: string[] | null;
   read_by?: string[] | null;
+  lat?: number | null;
+  lng?: number | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  accuracy?: number | null;
+  maps_url?: string | null;
   expires_at?: string | null;
   created_at?: string;
 }
@@ -372,15 +389,37 @@ export function isValidHttpsMediaUrl(url: string | null | undefined): boolean {
   }
 }
 
-function normalizeAudioMimeType(raw?: string): string {
-  const base = String(raw || 'audio/webm')
+export function normalizeAudioMimeType(raw?: string, urlHint?: string): string {
+  const base = String(raw || '')
     .split(';')[0]
     .trim()
     .toLowerCase();
-  return ALLOWED_VOICE_MIME_TYPES.has(base) ? base : 'audio/webm';
+  if (base === 'audio/mp4' || base === 'audio/x-m4a' || base === 'audio/m4a' || base === 'audio/aac') {
+    return 'audio/mp4';
+  }
+  if (base === 'audio/webm' || base === 'video/webm') {
+    return 'audio/webm';
+  }
+  if (base && base !== 'application/octet-stream' && ALLOWED_VOICE_MIME_TYPES.has(base)) {
+    return base;
+  }
+  const cleanUrl = String(urlHint || '').split('?')[0].toLowerCase();
+  if (cleanUrl.endsWith('.m4a') || cleanUrl.endsWith('.mp4') || cleanUrl.endsWith('.aac')) {
+    return 'audio/mp4';
+  }
+  if (cleanUrl.endsWith('.ogg') || cleanUrl.endsWith('.opus')) {
+    return 'audio/ogg';
+  }
+  if (cleanUrl.endsWith('.mp3')) {
+    return 'audio/mpeg';
+  }
+  if (cleanUrl.endsWith('.wav')) {
+    return 'audio/wav';
+  }
+  return 'audio/webm';
 }
 
-function audioExtensionForMime(mime: string): string {
+export function audioExtensionForMime(mime: string): string {
   if (mime === 'audio/ogg') return 'ogg';
   if (mime === 'audio/mp4' || mime === 'audio/aac') return 'm4a';
   if (mime === 'audio/mpeg') return 'mp3';
@@ -643,13 +682,75 @@ const ALLOWED_EYE_PHOTO_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp'
 const DEFAULT_SIGNED_URL_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const EYE_SIGNED_URL_TTL_SECONDS = 60 * 60; // 1 hour
 
+const KNOWN_STORAGE_BUCKETS = [
+  VOICE_MESSAGES_BUCKET,
+  MEDIA_BUCKET,
+  CHAT_MEDIA_BUCKET,
+  STATUSES_BUCKET,
+  PROFILE_PHOTOS_BUCKET,
+  EYE_VERIFICATION_BUCKET,
+] as const;
+
+/**
+ * Normalizes a Supabase Storage object path by removing leading slashes and
+ * stripping any duplicate bucket name prefix(es).
+ */
+export function normalizeStoragePath(bucket: string, rawPath?: string | null): string {
+  const cleanBucket = String(bucket || '').trim().replace(/^\/+|\/+$/g, '');
+  let cleanPath = String(rawPath || '').trim().replace(/^\/+/, '');
+  if (!cleanPath) return '';
+  if (cleanBucket) {
+    const prefix = `${cleanBucket}/`;
+    while (cleanPath.startsWith(prefix)) {
+      cleanPath = cleanPath.slice(prefix.length).replace(/^\/+/, '');
+    }
+  }
+  return cleanPath;
+}
+
+export function parseSupabaseStorageRef(
+  rawUrlOrPath?: string | null,
+  fallbackBucket = VOICE_MESSAGES_BUCKET
+): { bucket: string; path: string } | null {
+  const raw = String(rawUrlOrPath || '').trim();
+  if (!raw || raw.startsWith('data:') || raw.startsWith('blob:')) return null;
+
+  const urlMatch = raw.match(
+    /\/storage\/v1\/object\/(?:sign|public|authenticated)\/([^/?#]+)\/([^?#]+)/i
+  );
+  if (urlMatch) {
+    const bucket = decodeURIComponent(urlMatch[1]).trim();
+    const rawObjectPath = decodeURIComponent(urlMatch[2]).trim();
+    const path = normalizeStoragePath(bucket, rawObjectPath);
+    return bucket && path ? { bucket, path } : null;
+  }
+
+  if (/^https?:\/\//i.test(raw)) {
+    return null;
+  }
+
+  const trimmed = raw.replace(/^\/+/, '');
+  for (const knownBucket of KNOWN_STORAGE_BUCKETS) {
+    if (trimmed.startsWith(`${knownBucket}/`)) {
+      return {
+        bucket: knownBucket,
+        path: normalizeStoragePath(knownBucket, trimmed),
+      };
+    }
+  }
+
+  const cleanBucket = String(fallbackBucket || VOICE_MESSAGES_BUCKET).trim();
+  const cleanPath = normalizeStoragePath(cleanBucket, trimmed);
+  return cleanBucket && cleanPath ? { bucket: cleanBucket, path: cleanPath } : null;
+}
+
 export async function createSignedStorageUrl(
   bucket: string,
   objectPath: string,
   expiresInSeconds = DEFAULT_SIGNED_URL_TTL_SECONDS
 ): Promise<string | null> {
-  const cleanBucket = String(bucket || '').trim();
-  const cleanPath = String(objectPath || '').trim().replace(/^\/+/, '');
+  const cleanBucket = String(bucket || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanPath = normalizeStoragePath(cleanBucket, objectPath);
   if (!cleanBucket || !cleanPath) return null;
   try {
     const client = getSupabaseClient();
@@ -658,6 +759,9 @@ export async function createSignedStorageUrl(
       .createSignedUrl(cleanPath, Math.max(60, Math.min(60 * 60 * 24 * 7, expiresInSeconds)));
     if (!error && data?.signedUrl && isValidHttpsMediaUrl(data.signedUrl)) {
       return data.signedUrl;
+    }
+    if (error) {
+      console.warn('[PKCHAT Storage] createSignedUrl failed:', cleanBucket, cleanPath, error.message);
     }
   } catch {
     // Non-fatal
@@ -670,11 +774,14 @@ async function resolveUploadedStorageUrl(
   objectPath: string,
   expiresInSeconds = DEFAULT_SIGNED_URL_TTL_SECONDS
 ): Promise<string | null> {
-  const signed = await createSignedStorageUrl(bucket, objectPath, expiresInSeconds);
+  const cleanBucket = String(bucket || '').trim().replace(/^\/+|\/+$/g, '');
+  const cleanPath = normalizeStoragePath(cleanBucket, objectPath);
+  if (!cleanBucket || !cleanPath) return null;
+  const signed = await createSignedStorageUrl(cleanBucket, cleanPath, expiresInSeconds);
   if (signed) return signed;
   try {
     const client = getSupabaseClient();
-    const { data } = client.storage.from(bucket).getPublicUrl(objectPath);
+    const { data } = client.storage.from(cleanBucket).getPublicUrl(cleanPath);
     if (data?.publicUrl && isValidHttpsMediaUrl(data.publicUrl)) {
       return data.publicUrl;
     }
@@ -682,6 +789,102 @@ async function resolveUploadedStorageUrl(
     // Non-fatal
   }
   return null;
+}
+
+/**
+ * Returns audio_url directly if already a playable URL (https/http/data:audio/blob),
+ * or resolves Supabase Storage public URL synchronously via getPublicUrl when given a path.
+ */
+export function getDirectVoiceAudioUrl(params: {
+  audioUrl?: string | null;
+  rawUrl?: string | null;
+  storagePath?: string | null;
+  storageBucket?: string | null;
+}): string {
+  const candidates = [params.audioUrl, params.rawUrl].map((v) => String(v || '').trim()).filter(Boolean);
+  for (const candidate of candidates) {
+    if (
+      /^https?:\/\//i.test(candidate) ||
+      candidate.startsWith('data:audio/') ||
+      candidate.startsWith('blob:')
+    ) {
+      return candidate;
+    }
+  }
+
+  const pathCandidate = String(params.storagePath || candidates[0] || '').trim();
+  if (!pathCandidate) return '';
+
+  const parsed = parseSupabaseStorageRef(
+    pathCandidate,
+    params.storageBucket || VOICE_MESSAGES_BUCKET
+  );
+  if (!parsed) return '';
+
+  try {
+    const client = getSupabaseClient();
+    const { data } = client.storage.from(parsed.bucket).getPublicUrl(parsed.path);
+    return data?.publicUrl && isValidHttpsMediaUrl(data.publicUrl) ? data.publicUrl : '';
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * Generates a fresh signed URL for private buckets (or verified public URL for public buckets)
+ * when playing or retrying a voice note. Handles expired signed URLs and duplicate bucket prefixes.
+ */
+export async function resolveFreshVoicePlaybackUrl(params: {
+  rawUrl?: string | null;
+  storagePath?: string | null;
+  storageBucket?: string | null;
+  expiresInSeconds?: number;
+}): Promise<string | null> {
+  const rawUrl = String(params.rawUrl || '').trim();
+  if (rawUrl.startsWith('data:audio/') || rawUrl.startsWith('blob:')) {
+    return rawUrl;
+  }
+
+  const parsedFromPath = parseSupabaseStorageRef(
+    params.storagePath,
+    params.storageBucket || VOICE_MESSAGES_BUCKET
+  );
+  const parsedFromUrl = parseSupabaseStorageRef(
+    rawUrl,
+    params.storageBucket || VOICE_MESSAGES_BUCKET
+  );
+  const ref = parsedFromPath || parsedFromUrl;
+
+  if (!ref) {
+    return isValidHttpsMediaUrl(rawUrl) ? rawUrl : null;
+  }
+
+  const ttl = params.expiresInSeconds ?? 60 * 60;
+  const bucketsToTry = Array.from(
+    new Set([ref.bucket, params.storageBucket || '', VOICE_MESSAGES_BUCKET, MEDIA_BUCKET, CHAT_MEDIA_BUCKET].filter(Boolean))
+  );
+  const client = getSupabaseClient();
+
+  for (const bucket of bucketsToTry) {
+    const cleanPath = normalizeStoragePath(bucket, ref.path);
+    if (!cleanPath) continue;
+    const signed = await createSignedStorageUrl(bucket, cleanPath, ttl);
+    if (signed) return signed;
+    try {
+      const { data } = client.storage.from(bucket).getPublicUrl(cleanPath);
+      const candidatePublic = data?.publicUrl;
+      if (candidatePublic && isValidHttpsMediaUrl(candidatePublic)) {
+        const probe = await fetch(candidatePublic, { method: 'HEAD' }).catch(() => null);
+        if (probe && probe.ok) {
+          return candidatePublic;
+        }
+      }
+    } catch {
+      // Try next bucket
+    }
+  }
+
+  return isValidHttpsMediaUrl(rawUrl) ? rawUrl : null;
 }
 
 export function buildEyeVerificationStoragePath(uid: string): string {
@@ -2055,6 +2258,60 @@ export function subscribeStatusesFromSupabase(handlers: {
   };
 }
 
+function detectGreetingEffectFromText(raw?: string | null): 'good_morning' | 'good_night' | undefined {
+  if (!raw || typeof raw !== 'string') return undefined;
+  const s = raw.toLowerCase();
+  if (/(good\s*morning|gud\s*morning|gm\b|🌅|☀️|🌞|காலை\s*வணக்கம்|சுப\s*காலை)/i.test(s)) {
+    return 'good_morning';
+  }
+  if (/(good\s*night|gud\s*night|gn\b|🌙|🌜|🌛|இரவு\s*வணக்கம்|சுப\s*இரவு)/i.test(s)) {
+    return 'good_night';
+  }
+  return undefined;
+}
+
+function dispatchRealtimeMessageInsertEvent(
+  rawNew: SupabaseMessageRow,
+  mapped: ChatMessage | null
+): void {
+  if (!mapped || typeof window === 'undefined') return;
+  const text =
+    mapped.content ??
+    mapped.text ??
+    mapped.body ??
+    mapped.message ??
+    mapped.decryptedText ??
+    mapped.originalText ??
+    '';
+  const effectFromRow =
+    (typeof rawNew.effect === 'string' && rawNew.effect.trim()) ||
+    (rawNew.metadata && typeof rawNew.metadata === 'object' && typeof rawNew.metadata.effect === 'string'
+      ? rawNew.metadata.effect.trim()
+      : '') ||
+    mapped.effect ||
+    mapped.occasionKey ||
+    detectGreetingEffectFromText(text) ||
+    null;
+  window.dispatchEvent(
+    new CustomEvent('pkchat-realtime-message-insert', {
+      detail: {
+        messageId: mapped.messageId,
+        chatId: mapped.chatId,
+        senderId: mapped.senderId,
+        effect: effectFromRow,
+        metadata:
+          rawNew.metadata && typeof rawNew.metadata === 'object'
+            ? rawNew.metadata
+            : effectFromRow
+              ? { effect: effectFromRow }
+              : mapped.metadata ?? null,
+        occasionKey: mapped.occasionKey ?? null,
+        text,
+      },
+    })
+  );
+}
+
 function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | null {
   if (!row || typeof row !== 'object') return null;
   const messageId = String(row.message_id || row.id || '').trim();
@@ -2074,14 +2331,31 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
   ]);
   const rawType = String(row.msg_type || row.message_type || 'text') as ChatMessage['messageType'];
   const messageType = validMessageTypes.has(rawType) ? rawType : 'text';
+  const rawVoiceCandidate =
+    messageType === 'voice'
+      ? (typeof row.audio_url === 'string' && row.audio_url.trim()) ||
+        (typeof row.media_url === 'string' && row.media_url.trim()) ||
+        ''
+      : '';
+  const directVoiceUrl =
+    messageType === 'voice'
+      ? getDirectVoiceAudioUrl({
+          audioUrl: row.audio_url,
+          rawUrl: row.media_url,
+          storagePath: row.storage_path,
+          storageBucket: row.storage_bucket,
+        })
+      : '';
   const safeMediaUrl =
-    isValidHttpsMediaUrl(row.media_url)
-      ? row.media_url!.trim()
-      : messageType === 'voice'
-        ? sanitizeServerMediaRef(row.media_url, {
-            allowSmallAudioDataUrl: true,
-            maxDataUrlBytes: 260_000,
-          }) || undefined
+    messageType === 'voice'
+      ? directVoiceUrl ||
+        sanitizeServerMediaRef(rawVoiceCandidate, {
+          allowSmallAudioDataUrl: true,
+          maxDataUrlBytes: 260_000,
+        }) ||
+        undefined
+      : isValidHttpsMediaUrl(row.media_url)
+        ? row.media_url!.trim()
         : undefined;
   const safeThumbUrl = isValidHttpsMediaUrl(row.thumbnail_url)
     ? row.thumbnail_url!.trim()
@@ -2119,6 +2393,122 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
       ? row.media_duration
       : undefined;
 
+  const pickNonEmptyText = (...candidates: unknown[]): string => {
+    for (const candidate of candidates) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.slice(0, 10000);
+      }
+    }
+    return '';
+  };
+
+  const rowMetadata =
+    row.metadata && typeof row.metadata === 'object' && !Array.isArray(row.metadata)
+      ? (row.metadata as Record<string, unknown>)
+      : undefined;
+  const resolvedEffectRaw = pickNonEmptyText(row.effect, rowMetadata?.effect);
+  const resolvedEffect = resolvedEffectRaw ? resolvedEffectRaw.trim().slice(0, 64) : undefined;
+  const rawTextCandidate = pickNonEmptyText(
+    row.content,
+    row.text,
+    row.body,
+    row.message,
+    row.decrypted_text,
+    row.decryptedText,
+    row.original_text
+  );
+  const rawTextIsCiphertext =
+    rawTextCandidate.startsWith('v3:') ||
+    rawTextCandidate.startsWith('v2:') ||
+    rawTextCandidate.startsWith('v1:');
+  const effectiveEncryptedPayload =
+    encryptedPayload || (rawTextIsCiphertext ? rawTextCandidate.trim() : undefined);
+  const resolvedPlainText = rawTextIsCiphertext ? '' : rawTextCandidate;
+  const rawOccasionKey = row.occasion_key ? String(row.occasion_key).trim().slice(0, 64) : undefined;
+  const normalizedEffectLower = (resolvedEffect || '').toLowerCase();
+  const derivedOccasionKey =
+    rawOccasionKey ||
+    (normalizedEffectLower === 'good_morning' ||
+    normalizedEffectLower === 'sunrise' ||
+    normalizedEffectLower === 'sun' ||
+    normalizedEffectLower === 'morning'
+      ? 'good_morning'
+      : normalizedEffectLower === 'good_night' ||
+          normalizedEffectLower === 'night' ||
+          normalizedEffectLower === 'moon'
+        ? 'good_night'
+        : undefined);
+
+  const rawStoragePath =
+    (typeof row.storage_path === 'string' && row.storage_path.trim()) ||
+    (rowMetadata && typeof rowMetadata.storage_path === 'string' ? rowMetadata.storage_path.trim() : '') ||
+    (rowMetadata && typeof rowMetadata.storagePath === 'string' ? rowMetadata.storagePath.trim() : '');
+  const rawStorageBucket =
+    (typeof row.storage_bucket === 'string' && row.storage_bucket.trim()) ||
+    (rowMetadata && typeof rowMetadata.storage_bucket === 'string' ? rowMetadata.storage_bucket.trim() : '') ||
+    (rowMetadata && typeof rowMetadata.storageBucket === 'string' ? rowMetadata.storageBucket.trim() : '') ||
+    (messageType === 'voice' ? VOICE_MESSAGES_BUCKET : undefined);
+  const parsedStorageRef =
+    rawStoragePath
+      ? parseSupabaseStorageRef(rawStoragePath, rawStorageBucket || VOICE_MESSAGES_BUCKET)
+      : messageType === 'voice' && safeMediaUrl
+        ? parseSupabaseStorageRef(safeMediaUrl, rawStorageBucket || VOICE_MESSAGES_BUCKET)
+        : null;
+  const toFiniteNumber = (val: unknown): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      const parsed = Number(val.trim());
+      if (Number.isFinite(parsed)) return parsed;
+    }
+    return undefined;
+  };
+  const resolvedLat =
+    toFiniteNumber(row.lat) ??
+    toFiniteNumber(row.latitude) ??
+    toFiniteNumber(rowMetadata?.lat) ??
+    toFiniteNumber(rowMetadata?.latitude);
+  const resolvedLng =
+    toFiniteNumber(row.lng) ??
+    toFiniteNumber(row.longitude) ??
+    toFiniteNumber(rowMetadata?.lng) ??
+    toFiniteNumber(rowMetadata?.longitude);
+  const rawAccuracy =
+    toFiniteNumber(row.accuracy) ?? toFiniteNumber(rowMetadata?.accuracy);
+  const resolvedAccuracy = rawAccuracy !== undefined ? Math.round(rawAccuracy) : undefined;
+  const rawMapsUrlCandidate =
+    (typeof row.maps_url === 'string' && row.maps_url.trim()) ||
+    (rowMetadata && typeof rowMetadata.mapsUrl === 'string' && rowMetadata.mapsUrl.trim()) ||
+    (rowMetadata && typeof rowMetadata.maps_url === 'string' && rowMetadata.maps_url.trim()) ||
+    '';
+  const resolvedMapsUrl =
+    rawMapsUrlCandidate && /^https?:\/\//i.test(rawMapsUrlCandidate)
+      ? rawMapsUrlCandidate
+      : resolvedLat !== undefined && resolvedLng !== undefined
+        ? `https://maps.google.com/?q=${resolvedLat.toFixed(6)},${resolvedLng.toFixed(6)}`
+        : undefined;
+
+  const safeFieldText = (val: unknown): string | undefined => {
+    if (typeof val !== 'string') return undefined;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.startsWith('v3:') || trimmed.startsWith('v2:') || trimmed.startsWith('v1:')) {
+      return undefined;
+    }
+    return val.slice(0, 10000);
+  };
+
+  const isLocationRow =
+    messageType === 'location' || (resolvedLat !== undefined && resolvedLng !== undefined);
+  const normalizedRowMetadata =
+    rowMetadata || isLocationRow
+      ? {
+          ...(rowMetadata || {}),
+          ...(resolvedLat !== undefined ? { lat: resolvedLat } : {}),
+          ...(resolvedLng !== undefined ? { lng: resolvedLng } : {}),
+          ...(resolvedAccuracy !== undefined ? { accuracy: resolvedAccuracy } : {}),
+          ...(resolvedMapsUrl ? { mapsUrl: resolvedMapsUrl } : {}),
+        }
+      : undefined;
+
   return {
     messageId,
     chatId,
@@ -2129,10 +2519,19 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
     senderId,
     senderName: String(row.sender_name || 'Friend').slice(0, 100),
     senderLanguage: String(row.sender_language || 'en').slice(0, 16),
-    messageType,
-    msgType: row.msg_type ? String(row.msg_type).slice(0, 32) : messageType,
-    originalText: encryptedPayload ? '' : String(row.original_text || '').slice(0, 10000),
-    ...(encryptedPayload ? { encryptedPayload } : {}),
+    messageType: isLocationRow ? 'location' : messageType,
+    msgType: row.msg_type ? String(row.msg_type).slice(0, 32) : isLocationRow ? 'location' : messageType,
+    originalText: resolvedPlainText,
+    ...(safeFieldText(row.content) ? { content: safeFieldText(row.content) } : resolvedPlainText ? { content: resolvedPlainText } : {}),
+    ...(safeFieldText(row.text) ? { text: safeFieldText(row.text) } : resolvedPlainText ? { text: resolvedPlainText } : {}),
+    ...(safeFieldText(row.body) ? { body: safeFieldText(row.body) } : resolvedPlainText ? { body: resolvedPlainText } : {}),
+    ...(safeFieldText(row.message) ? { message: safeFieldText(row.message) } : resolvedPlainText ? { message: resolvedPlainText } : {}),
+    ...(safeFieldText(row.decrypted_text)
+      ? { decryptedText: safeFieldText(row.decrypted_text) }
+      : safeFieldText(row.decryptedText)
+        ? { decryptedText: safeFieldText(row.decryptedText) }
+        : {}),
+    ...(effectiveEncryptedPayload ? { encryptedPayload: effectiveEncryptedPayload } : {}),
     ...(iv ? { iv } : {}),
     ...(typeof row.sender_key_id === 'string' && row.sender_key_id.trim()
       ? { senderKeyId: row.sender_key_id.trim().slice(0, 64) }
@@ -2140,17 +2539,28 @@ function mapSupabaseRowToChatMessage(row: SupabaseMessageRow): ChatMessage | nul
     ...(typeof row.recipient_key_id === 'string' && row.recipient_key_id.trim()
       ? { recipientKeyId: row.recipient_key_id.trim().slice(0, 64) }
       : {}),
-    e2eeEnabled: Boolean(encryptedPayload),
-    mediaName: encryptedPayload ? undefined : row.media_name ? String(row.media_name).slice(0, 255) : undefined,
-    mediaMimeType: encryptedPayload ? undefined : row.media_mime_type ? String(row.media_mime_type).slice(0, 100) : undefined,
+    e2eeEnabled: isLocationRow ? false : Boolean(effectiveEncryptedPayload),
+    mediaName: effectiveEncryptedPayload ? undefined : row.media_name ? String(row.media_name).slice(0, 255) : undefined,
+    mediaMimeType: effectiveEncryptedPayload ? undefined : row.media_mime_type ? String(row.media_mime_type).slice(0, 100) : undefined,
     ...(typeof mediaSize === 'number' && !encryptedPayload ? { mediaSize } : {}),
     ...(typeof mediaDuration === 'number' ? { mediaDuration } : {}),
     ...(safeThumbUrl && !encryptedPayload ? { thumbnailUrl: safeThumbUrl } : {}),
     mediaPreviewData: safeMediaUrl,
+    ...(messageType === 'voice' && safeMediaUrl ? { audioUrl: safeMediaUrl } : {}),
+    ...(parsedStorageRef?.path ? { storagePath: parsedStorageRef.path } : {}),
+    ...(parsedStorageRef?.bucket ? { storageBucket: parsedStorageRef.bucket } : {}),
+    ...(resolvedLat !== undefined ? { lat: resolvedLat } : {}),
+    ...(resolvedLng !== undefined ? { lng: resolvedLng } : {}),
+    ...(resolvedAccuracy !== undefined ? { accuracy: resolvedAccuracy } : {}),
+    ...(resolvedMapsUrl ? { mapsUrl: resolvedMapsUrl } : {}),
     replyToId: row.reply_to_id ? String(row.reply_to_id).slice(0, 128) : undefined,
     replyToText: row.reply_to_text ? String(row.reply_to_text).slice(0, 300) : undefined,
     replyToSender: row.reply_to_sender ? String(row.reply_to_sender).slice(0, 100) : undefined,
-    occasionKey: row.occasion_key ? String(row.occasion_key).slice(0, 64) : undefined,
+    occasionKey: derivedOccasionKey,
+    ...(resolvedEffect ? { effect: resolvedEffect } : {}),
+    ...(normalizedRowMetadata && Object.keys(normalizedRowMetadata).length > 0
+      ? { metadata: normalizedRowMetadata }
+      : {}),
     ...(typeof expiresAtMs === 'number' ? { expiresAtMs } : {}),
     deliveredTo: mappedDeliveredTo,
     readBy: mappedReadBy,
@@ -2168,8 +2578,13 @@ export async function uploadVoiceMessageToSupabase(params: {
   blob: Blob;
   mimeType?: string;
   onProgress?: (pct: number) => void;
-}): Promise<{ publicUrl: string; storagePath: string } | null> {
-  if (!params.blob || params.blob.size === 0 || params.blob.size > MAX_VOICE_UPLOAD_BYTES) {
+}): Promise<{ publicUrl: string; storagePath: string; storageBucket: string } | null> {
+  if (!params.blob || params.blob.size <= 0) {
+    console.warn('[PKCHAT Voice] Refusing to upload empty (0-byte) voice blob.');
+    return null;
+  }
+  if (params.blob.size > MAX_VOICE_UPLOAD_BYTES) {
+    console.warn('[PKCHAT Voice] Voice blob exceeds max upload bytes:', params.blob.size);
     return null;
   }
 
@@ -2181,7 +2596,10 @@ export async function uploadVoiceMessageToSupabase(params: {
   const ext = audioExtensionForMime(contentType);
   const fileToken = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   // First folder segment is `<uid>` so `(storage.foldername(name))[1] = auth.uid()::text` passes strictly
-  const storagePath = `${safeUid}/${safeChat}/${fileToken}.${ext}`;
+  const storagePath = normalizeStoragePath(
+    VOICE_MESSAGES_BUCKET,
+    `${safeUid}/${safeChat}/${fileToken}.${ext}`
+  );
   const voiceBuckets = [
     VOICE_MESSAGES_BUCKET,
     MEDIA_BUCKET,
@@ -2192,11 +2610,12 @@ export async function uploadVoiceMessageToSupabase(params: {
   const client = getSupabaseClient();
   for (let bIdx = 0; bIdx < voiceBuckets.length; bIdx += 1) {
     const bucket = voiceBuckets[bIdx];
+    const cleanObjectPath = normalizeStoragePath(bucket, storagePath);
     for (let attempt = 0; attempt < 2; attempt += 1) {
       params.onProgress?.(Math.min(90, 25 + bIdx * 15 + attempt * 8));
       let timeoutId: number | undefined;
       try {
-        const uploadPromise = client.storage.from(bucket).upload(storagePath, params.blob, {
+        const uploadPromise = client.storage.from(bucket).upload(cleanObjectPath, params.blob, {
           contentType,
           cacheControl: '3600',
           upsert: false,
@@ -2213,6 +2632,7 @@ export async function uploadVoiceMessageToSupabase(params: {
 
         if (result?.error) {
           const msg = String(result.error.message || '');
+          console.warn('[PKCHAT Voice] Storage upload error:', bucket, cleanObjectPath, msg);
           if (/not found|bucket|policy|permission|unauthorized|403|404/i.test(msg)) {
             break;
           }
@@ -2224,17 +2644,19 @@ export async function uploadVoiceMessageToSupabase(params: {
 
         const resolvedUrl = await resolveUploadedStorageUrl(
           bucket,
-          storagePath,
+          cleanObjectPath,
           DEFAULT_SIGNED_URL_TTL_SECONDS
         );
         if (resolvedUrl) {
           params.onProgress?.(100);
           return {
             publicUrl: resolvedUrl,
-            storagePath: `${bucket}/${storagePath}`,
+            storagePath: cleanObjectPath,
+            storageBucket: bucket,
           };
         }
-      } catch {
+      } catch (err) {
+        console.warn('[PKCHAT Voice] Upload exception:', bucket, err);
         if (attempt === 0) {
           await new Promise((r) => window.setTimeout(r, 400));
         }
@@ -2673,10 +3095,18 @@ export async function publishMessageToSupabaseDetailed(msg: {
   mediaDuration?: number;
   thumbnailUrl?: string;
   mediaUrl?: string;
+  storagePath?: string;
+  storageBucket?: string;
+  lat?: number;
+  lng?: number;
+  accuracy?: number;
+  mapsUrl?: string;
   replyToId?: string;
   replyToText?: string;
   replyToSender?: string;
   occasionKey?: string;
+  effect?: string;
+  metadata?: Record<string, unknown>;
   expiresAtMs?: number;
 }): Promise<PublishMessageResult> {
   const safeChatId = sanitizeSupabaseChannelKey(msg.chatId);
@@ -2781,7 +3211,12 @@ export async function publishMessageToSupabaseDetailed(msg: {
     ? msg.thumbnailUrl!.trim().slice(0, 2048)
     : undefined;
   const resolvedMsgType = String(msg.msgType || msg.messageType || 'text').slice(0, 32);
+  const isLocationPublish =
+    msg.messageType === 'location' ||
+    resolvedMsgType === 'location' ||
+    (typeof msg.lat === 'number' && Number.isFinite(msg.lat) && typeof msg.lng === 'number' && Number.isFinite(msg.lng));
   const hasEncryptedEnvelope =
+    !isLocationPublish &&
     Boolean(msg.encryptedPayload && msg.encryptedPayload.trim().length > 0);
   const expiresAtIso =
     typeof msg.expiresAtMs === 'number' && Number.isFinite(msg.expiresAtMs) && msg.expiresAtMs > Date.now()
@@ -2790,7 +3225,7 @@ export async function publishMessageToSupabaseDetailed(msg: {
 
   // Enforce zero-plaintext E2EE boundary: when E2EE is enabled and encrypted_payload is provided,
   // never transmit plaintext original_text or reply_to_text to Supabase DB or Realtime broadcast.
-  if (msg.e2eeEnabled && !hasEncryptedEnvelope) {
+  if (!isLocationPublish && msg.e2eeEnabled && !hasEncryptedEnvelope) {
     return {
       ok: false,
       dbOk: false,
@@ -2842,6 +3277,35 @@ export async function publishMessageToSupabaseDetailed(msg: {
     }
   }
 
+  const normalizedPlainText = hasEncryptedEnvelope
+    ? ''
+    : String(msg.originalText ?? '').slice(0, 10000);
+  const cleanStorageBucket = msg.storageBucket?.trim() || (isVoiceMsg ? VOICE_MESSAGES_BUCKET : undefined);
+  const cleanStoragePath = msg.storagePath?.trim()
+    ? normalizeStoragePath(cleanStorageBucket || VOICE_MESSAGES_BUCKET, msg.storagePath)
+    : undefined;
+  const mergedMetadata: Record<string, unknown> = {
+    ...(msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}),
+    ...(cleanStoragePath ? { storage_path: cleanStoragePath } : {}),
+    ...(cleanStorageBucket && cleanStoragePath ? { storage_bucket: cleanStorageBucket } : {}),
+    ...(typeof msg.lat === 'number' && Number.isFinite(msg.lat) ? { lat: msg.lat } : {}),
+    ...(typeof msg.lng === 'number' && Number.isFinite(msg.lng) ? { lng: msg.lng } : {}),
+    ...(typeof msg.accuracy === 'number' && Number.isFinite(msg.accuracy)
+      ? { accuracy: Math.round(msg.accuracy) }
+      : {}),
+    ...(msg.mapsUrl?.trim() ? { mapsUrl: msg.mapsUrl.trim() } : {}),
+  };
+  const derivedEffect =
+    msg.effect?.trim() ||
+    (msg.occasionKey === 'good_morning' || msg.occasionKey === 'good_night'
+      ? msg.occasionKey
+      : undefined) ||
+    (!hasEncryptedEnvelope ? detectGreetingEffectFromText(normalizedPlainText) : undefined);
+  if (derivedEffect) {
+    mergedMetadata.effect = derivedEffect.slice(0, 64);
+  }
+  const hasMergedMetadata = Object.keys(mergedMetadata).length > 0;
+
   const rowPayload: SupabaseMessageRow = omitNullishFields(
     buildLightweightServerPayload(
       {
@@ -2856,7 +3320,15 @@ export async function publishMessageToSupabaseDetailed(msg: {
         sender_language: msg.senderLanguage.slice(0, 16),
         message_type: msg.messageType || 'text',
         msg_type: resolvedMsgType,
-        original_text: hasEncryptedEnvelope ? '' : msg.originalText.slice(0, 10000),
+        original_text: normalizedPlainText,
+        ...(!hasEncryptedEnvelope && normalizedPlainText
+          ? {
+              content: normalizedPlainText,
+              text: normalizedPlainText,
+              body: normalizedPlainText,
+              message: normalizedPlainText,
+            }
+          : {}),
         ...(hasEncryptedEnvelope ? { encrypted_payload: msg.encryptedPayload!.trim().slice(0, 64000) } : {}),
         ...(hasEncryptedEnvelope && msg.iv?.trim() ? { iv: msg.iv.trim().slice(0, 128) } : {}),
         ...(hasEncryptedEnvelope && msg.senderKeyId?.trim()
@@ -2866,6 +3338,8 @@ export async function publishMessageToSupabaseDetailed(msg: {
           ? { recipient_key_id: msg.recipientKeyId.trim().slice(0, 64) }
           : {}),
         ...(safeMediaUrl ? { media_url: safeMediaUrl } : {}),
+        ...(cleanStoragePath ? { storage_path: cleanStoragePath } : {}),
+        ...(cleanStorageBucket && cleanStoragePath ? { storage_bucket: cleanStorageBucket } : {}),
         ...(!hasEncryptedEnvelope && msg.mediaName?.trim()
           ? { media_name: msg.mediaName.trim().slice(0, 255) }
           : {}),
@@ -2883,6 +3357,14 @@ export async function publishMessageToSupabaseDetailed(msg: {
           : {}),
         ...(msg.replyToSender?.trim() ? { reply_to_sender: msg.replyToSender.trim().slice(0, 100) } : {}),
         ...(msg.occasionKey?.trim() ? { occasion_key: msg.occasionKey.trim().slice(0, 64) } : {}),
+        ...(derivedEffect ? { effect: derivedEffect.slice(0, 64) } : {}),
+        ...(typeof msg.lat === 'number' && Number.isFinite(msg.lat) ? { lat: msg.lat } : {}),
+        ...(typeof msg.lng === 'number' && Number.isFinite(msg.lng) ? { lng: msg.lng } : {}),
+        ...(typeof msg.accuracy === 'number' && Number.isFinite(msg.accuracy)
+          ? { accuracy: Math.round(msg.accuracy) }
+          : {}),
+        ...(msg.mapsUrl?.trim() ? { maps_url: msg.mapsUrl.trim() } : {}),
+        ...(hasMergedMetadata ? { metadata: mergedMetadata } : {}),
         delivered_to: [sessionUid],
         read_by: [sessionUid],
         ...(expiresAtIso ? { expires_at: expiresAtIso } : {}),
@@ -3037,11 +3519,23 @@ export async function publishMessageToSupabaseDetailed(msg: {
       'room_id',
       'conversation_id',
       'msg_type',
+      'content',
+      'text',
+      'body',
+      'message',
+      'storage_path',
+      'storage_bucket',
       'media_size',
       'media_duration',
       'thumbnail_url',
       'reply_to_sender',
       'occasion_key',
+      'effect',
+      'lat',
+      'lng',
+      'accuracy',
+      'maps_url',
+      'metadata',
       'expires_at',
       'sender_key_id',
       'recipient_key_id',
@@ -3124,10 +3618,32 @@ export async function publishMessageToSupabaseDetailed(msg: {
     }
   };
 
+  const broadcastGreetingEffect =
+    (typeof rowPayload.effect === 'string' && rowPayload.effect.trim()) ||
+    msg.effect?.trim() ||
+    (msg.occasionKey === 'good_morning' || msg.occasionKey === 'good_night'
+      ? msg.occasionKey
+      : undefined) ||
+    (!hasEncryptedEnvelope ? detectGreetingEffectFromText(msg.originalText) : undefined);
+  const broadcastPayload: Record<string, unknown> = {
+    ...(rowPayload as unknown as Record<string, unknown>),
+    ...(broadcastGreetingEffect
+      ? {
+          effect: broadcastGreetingEffect,
+          metadata: {
+            ...(msg.metadata && typeof msg.metadata === 'object' ? msg.metadata : {}),
+            effect: broadcastGreetingEffect,
+          },
+        }
+      : msg.metadata
+        ? { metadata: msg.metadata }
+        : {}),
+  };
+
   const chatBroadcastTask = sendSubscribedBroadcast(
     `pkchat:chat:${safeChatId}`,
     'new-message',
-    rowPayload as unknown as Record<string, unknown>
+    broadcastPayload
   );
 
   const inboxBroadcastTask = (async (): Promise<boolean> => {
@@ -3143,7 +3659,7 @@ export async function publishMessageToSupabaseDetailed(msg: {
           return sendSubscribedBroadcast(
             `pkchat:inbox:${safeRecipient}`,
             'new-message',
-            rowPayload as unknown as Record<string, unknown>
+            broadcastPayload
           );
         })
       );
@@ -4023,8 +4539,51 @@ export function subscribeChatMessagesFromSupabase(
       },
       (payload) => {
         if (disposed) return;
-        const mapped = mapSupabaseRowToChatMessage((payload?.new || {}) as SupabaseMessageRow);
-        handleIncomingMessage(mapped);
+        const rawNew = (payload?.new || {}) as SupabaseMessageRow;
+        const hasAnyText = Boolean(
+          (typeof rawNew.original_text === 'string' && rawNew.original_text.trim()) ||
+            (typeof rawNew.content === 'string' && rawNew.content.trim()) ||
+            (typeof rawNew.text === 'string' && rawNew.text.trim()) ||
+            (typeof rawNew.body === 'string' && rawNew.body.trim()) ||
+            (typeof rawNew.message === 'string' && rawNew.message.trim()) ||
+            (typeof rawNew.encrypted_payload === 'string' && rawNew.encrypted_payload.trim()) ||
+            (typeof rawNew.media_url === 'string' && rawNew.media_url.trim())
+        );
+        const isLocRow = rawNew.message_type === 'location' || rawNew.msg_type === 'location';
+        const isFiniteCoord = (v: unknown): boolean =>
+          (typeof v === 'number' && Number.isFinite(v)) ||
+          (typeof v === 'string' && v.trim().length > 0 && Number.isFinite(Number(v.trim())));
+        const metaObj =
+          rawNew.metadata && typeof rawNew.metadata === 'object'
+            ? (rawNew.metadata as Record<string, unknown>)
+            : null;
+        const hasLocationCoords = Boolean(
+          (isFiniteCoord(rawNew.lat) && isFiniteCoord(rawNew.lng)) ||
+            (isFiniteCoord(rawNew.latitude) && isFiniteCoord(rawNew.longitude)) ||
+            (metaObj && isFiniteCoord(metaObj.lat) && isFiniteCoord(metaObj.lng)) ||
+            (metaObj && isFiniteCoord(metaObj.latitude) && isFiniteCoord(metaObj.longitude))
+        );
+        const dispatchMappedRow = (row: SupabaseMessageRow) => {
+          if (disposed) return;
+          const mapped = mapSupabaseRowToChatMessage(row);
+          dispatchRealtimeMessageInsertEvent(row, mapped);
+          handleIncomingMessage(mapped);
+        };
+        if ((!hasAnyText || (isLocRow && !hasLocationCoords)) && (rawNew.id || rawNew.message_id)) {
+          const idCol = rawNew.id ? 'id' : 'message_id';
+          const idVal = String(rawNew.id || rawNew.message_id || '').trim();
+          void Promise.resolve(
+            client.from('messages').select('*').eq(idCol, idVal).maybeSingle()
+          )
+            .then(({ data }) => {
+              dispatchMappedRow((data as SupabaseMessageRow | null) || rawNew);
+            })
+            .catch(() => {
+              dispatchMappedRow(rawNew);
+            });
+          return;
+        }
+        dispatchMappedRow(rawNew);
       }
     )
     .on(
@@ -4110,7 +4669,9 @@ export function subscribeChatMessagesFromSupabase(
       }
     )
     .on('broadcast', { event: 'new-message' }, (payload) => {
-      const mapped = mapSupabaseRowToChatMessage((payload.payload || {}) as SupabaseMessageRow);
+      const rawNew = (payload.payload || {}) as SupabaseMessageRow;
+      const mapped = mapSupabaseRowToChatMessage(rawNew);
+      dispatchRealtimeMessageInsertEvent(rawNew, mapped);
       handleIncomingMessage(mapped);
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
@@ -4156,7 +4717,9 @@ export function subscribeChatMessagesFromSupabase(
       config: { broadcast: { self: false } },
     })
     .on('broadcast', { event: 'new-message' }, (payload) => {
-      const mapped = mapSupabaseRowToChatMessage((payload.payload || {}) as SupabaseMessageRow);
+      const rawNew = (payload.payload || {}) as SupabaseMessageRow;
+      const mapped = mapSupabaseRowToChatMessage(rawNew);
+      dispatchRealtimeMessageInsertEvent(rawNew, mapped);
       handleIncomingMessage(mapped);
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
@@ -4316,8 +4879,53 @@ export function subscribeAllUserMessagesFromSupabase(
       },
       (payload) => {
         if (disposed) return;
-        const mapped = mapSupabaseRowToChatMessage((payload?.new || {}) as SupabaseMessageRow);
-        if (belongsToUser(mapped)) onMessage(mapped);
+        const rawNew = (payload?.new || {}) as SupabaseMessageRow;
+        const hasAnyText = Boolean(
+          (typeof rawNew.original_text === 'string' && rawNew.original_text.trim()) ||
+            (typeof rawNew.content === 'string' && rawNew.content.trim()) ||
+            (typeof rawNew.text === 'string' && rawNew.text.trim()) ||
+            (typeof rawNew.body === 'string' && rawNew.body.trim()) ||
+            (typeof rawNew.message === 'string' && rawNew.message.trim()) ||
+            (typeof rawNew.encrypted_payload === 'string' && rawNew.encrypted_payload.trim()) ||
+            (typeof rawNew.media_url === 'string' && rawNew.media_url.trim())
+        );
+        const isLocRow = rawNew.message_type === 'location' || rawNew.msg_type === 'location';
+        const isFiniteCoord = (v: unknown): boolean =>
+          (typeof v === 'number' && Number.isFinite(v)) ||
+          (typeof v === 'string' && v.trim().length > 0 && Number.isFinite(Number(v.trim())));
+        const metaObj =
+          rawNew.metadata && typeof rawNew.metadata === 'object'
+            ? (rawNew.metadata as Record<string, unknown>)
+            : null;
+        const hasLocationCoords = Boolean(
+          (isFiniteCoord(rawNew.lat) && isFiniteCoord(rawNew.lng)) ||
+            (isFiniteCoord(rawNew.latitude) && isFiniteCoord(rawNew.longitude)) ||
+            (metaObj && isFiniteCoord(metaObj.lat) && isFiniteCoord(metaObj.lng)) ||
+            (metaObj && isFiniteCoord(metaObj.latitude) && isFiniteCoord(metaObj.longitude))
+        );
+        const dispatchMappedRow = (row: SupabaseMessageRow) => {
+          if (disposed) return;
+          const mapped = mapSupabaseRowToChatMessage(row);
+          if (belongsToUser(mapped)) {
+            dispatchRealtimeMessageInsertEvent(row, mapped);
+            onMessage(mapped);
+          }
+        };
+        if ((!hasAnyText || (isLocRow && !hasLocationCoords)) && (rawNew.id || rawNew.message_id)) {
+          const idCol = rawNew.id ? 'id' : 'message_id';
+          const idVal = String(rawNew.id || rawNew.message_id || '').trim();
+          void Promise.resolve(
+            client.from('messages').select('*').eq(idCol, idVal).maybeSingle()
+          )
+            .then(({ data }) => {
+              dispatchMappedRow((data as SupabaseMessageRow | null) || rawNew);
+            })
+            .catch(() => {
+              dispatchMappedRow(rawNew);
+            });
+          return;
+        }
+        dispatchMappedRow(rawNew);
       }
     )
     .on(
@@ -4428,8 +5036,12 @@ export function subscribeAllUserMessagesFromSupabase(
     })
     .on('broadcast', { event: 'new-message' }, (payload) => {
       if (disposed) return;
-      const mapped = mapSupabaseRowToChatMessage((payload?.payload || {}) as SupabaseMessageRow);
-      if (belongsToUser(mapped)) onMessage(mapped);
+      const rawNew = (payload?.payload || {}) as SupabaseMessageRow;
+      const mapped = mapSupabaseRowToChatMessage(rawNew);
+      if (belongsToUser(mapped)) {
+        dispatchRealtimeMessageInsertEvent(rawNew, mapped);
+        onMessage(mapped);
+      }
     })
     .on('broadcast', { event: 'message-read' }, (payload) => {
       if (disposed) return;

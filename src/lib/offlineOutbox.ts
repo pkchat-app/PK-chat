@@ -23,6 +23,14 @@ export interface OfflineQueuedMessageRecord {
   replyToId?: string;
   replyToText?: string;
   forwardedFrom?: string;
+  lat?: number;
+  lng?: number;
+  accuracy?: number;
+  mapsUrl?: string;
+  effect?: string;
+  metadata?: Record<string, unknown>;
+  senderKeyId?: string;
+  recipientKeyId?: string;
   burnAfterSeconds?: number;
   expiresAtMs?: number;
   queuedAtIso: string;
@@ -143,6 +151,16 @@ export function queuedRecordToChatMessage(record: OfflineQueuedMessageRecord): C
     replyToId: record.replyToId,
     replyToText: record.replyToText,
     forwardedFrom: record.forwardedFrom,
+    ...(typeof record.lat === 'number' && Number.isFinite(record.lat) ? { lat: record.lat } : {}),
+    ...(typeof record.lng === 'number' && Number.isFinite(record.lng) ? { lng: record.lng } : {}),
+    ...(typeof record.accuracy === 'number' && Number.isFinite(record.accuracy)
+      ? { accuracy: Math.round(record.accuracy) }
+      : {}),
+    ...(record.mapsUrl ? { mapsUrl: record.mapsUrl } : {}),
+    ...(record.effect ? { effect: record.effect } : {}),
+    ...(record.metadata ? { metadata: record.metadata } : {}),
+    ...(record.senderKeyId ? { senderKeyId: record.senderKeyId } : {}),
+    ...(record.recipientKeyId ? { recipientKeyId: record.recipientKeyId } : {}),
     burnAfterSeconds: record.burnAfterSeconds,
     expiresAtMs: record.expiresAtMs,
     deleted: false,

@@ -403,10 +403,15 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
     try {
       const res = await triggerQuickSosOneTap();
       setSosConfirmModalOpen(false);
+      const gpsSuffix = res.hasGps
+        ? ' with live GPS & direct call number'
+        : res.locationError
+          ? ` (GPS unavailable: ${res.locationError})`
+          : ' with direct call number';
       showTemporarySosToast(
         res.queuedOffline
           ? `🆘 Device offline — SOS alert queued locally and will send automatically when data returns${res.offlineSmsDispatched ? ' · Cellular SIM SMS ready' : ''}.`
-          : `🆘 Urgent SOS sent (3-Contact Relay Chain active for ${Math.min(3, Math.max(1, res.sentContacts))} contact(s))${res.hasGps ? ' with live GPS & direct call number' : ' with direct call number'}${res.offlineSmsDispatched ? ' · SIM SMS ready' : ''}.`
+          : `🆘 Urgent SOS sent (3-Contact Relay Chain active for ${Math.min(3, Math.max(1, res.sentContacts))} contact(s))${gpsSuffix}${res.offlineSmsDispatched ? ' · SIM SMS ready' : ''}.`
       );
     } catch {
       setSosConfirmModalOpen(false);

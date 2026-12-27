@@ -8,13 +8,17 @@ import {
   X,
 } from 'lucide-react';
 import { tryReadAndroidBridgeGps } from '../lib/offlineSmsSos';
-import { getCachedGpsFix, saveCachedGpsFix } from '../lib/connectivityAndDnd';
+import { saveCachedGpsFix } from '../lib/connectivityAndDnd';
+import {
+  buildStandardGoogleMapsUrl,
+  getCurrentLocationSafe,
+} from '../lib/locationSafe';
 import {
   stopLiveLocationInSupabase,
   upsertLiveLocationToSupabase,
 } from '../lib/supabaseRealtime';
 import { formatCountdownMs } from '../hooks/useCompassAndSos';
-import { PkOsmMap, buildGoogleMapsUrl } from './PkOsmMap';
+import { PkOsmMap } from './PkOsmMap';
 
 export interface PkLiveLocationModalProps {
   open: boolean;
@@ -30,6 +34,7 @@ export interface PkLiveLocationModalProps {
   onShareLocationToChat?: (payload: {
     lat: number;
     lng: number;
+    accuracy?: number;
     mode: 'current' | 'live_8h';
     label: string;
     expiresAtMs?: number;
@@ -59,6 +64,7 @@ export function PkLiveLocationModal({
       : null
   );
   const [liveTrackingActive, setLiveTrackingActive] = useState(initialMode === 'live_8h');
+  const [liveDurationMin, setLiveDurationMin] = useState<15 | 60 | 480>(60);
   const [liveLocationId, setLiveLocationId] = useState<string | null>(null);
   const [liveExpiresAtMs, setLiveExpiresAtMs] = useState<number | null>(null);
   const [liveNowMs, setLiveNowMs] = useState<number>(() => Date.now());
@@ -70,88 +76,35 @@ export function PkLiveLocationModal({
   const captureHighAccuracyGps = useCallback(async () => {
     setLoadingGps(true);
     setErrorMsg(null);
+    setStatusNotice(null);
 
-    const bridgeGps = tryReadAndroidBridgeGps();
-    if (bridgeGps) {
+    const safeLoc = await getCurrentLocationSafe();
+    if (safeLoc.ok && typeof safeLoc.lat === 'number' && typeof safeLoc.lng === 'number') {
       const next = {
-        lat: bridgeGps.latitude,
-        lng: bridgeGps.longitude,
-        accuracy: bridgeGps.accuracyMeters,
+        lat: safeLoc.lat,
+        lng: safeLoc.lng,
+        accuracy: safeLoc.accuracy,
       };
       setCoords(next);
+      if (safeLoc.errorMessage) {
+        setStatusNotice(safeLoc.errorMessage);
+      }
       setLoadingGps(false);
       return next;
     }
 
-    if (typeof navigator !== 'undefined' && navigator.geolocation) {
-      try {
-        const pos = await new Promise<GeolocationPosition>((resolve, reject) =>
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            enableHighAccuracy: true,
-            timeout: 10000,
-            maximumAge: 0,
-          })
-        );
-        const next = {
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
-          accuracy: pos.coords.accuracy ? Math.round(pos.coords.accuracy) : undefined,
-        };
-        setCoords(next);
-        saveCachedGpsFix({
-          latitude: next.lat,
-          longitude: next.lng,
-          accuracyMeters: next.accuracy,
-          source: 'live_gps',
-          capturedAtMs: Date.now(),
-        });
-        setLoadingGps(false);
-        return next;
-      } catch (geoErr) {
-        const errCode =
-          typeof geoErr === 'object' && geoErr !== null && 'code' in geoErr
-            ? Number((geoErr as { code?: unknown }).code)
-            : 0;
-        if (errCode === 1) {
-          console.warn('[PKCHAT LiveLocation] Geolocation permission denied (code 1).');
-          setErrorMsg(
-            'Location permission is denied. Enable Location access in your browser site settings or Android Settings -> Apps -> PK Chat -> Permissions -> Location, then tap Refresh GPS.'
-          );
-        } else if (errCode === 2) {
-          console.warn('[PKCHAT LiveLocation] GPS position unavailable (code 2).');
-          setStatusNotice(
-            'GPS signal is currently unavailable. Move near a window or turn on device Location/GPS and tap Refresh GPS.'
-          );
-        } else if (errCode === 3) {
-          console.warn('[PKCHAT LiveLocation] High-accuracy GPS timed out (code 3).');
-          setStatusNotice(
-            'High-accuracy GPS timed out. Using cached fix if available — tap Refresh GPS to retry.'
-          );
-        } else {
-          console.warn('[PKCHAT LiveLocation] Geolocation error:', errCode, geoErr);
-        }
-      }
-    }
-
-    const cached = getCachedGpsFix();
-    if (cached) {
-      const cachedNext = {
-        lat: cached.latitude,
-        lng: cached.longitude,
-        accuracy: cached.accuracyMeters,
-      };
-      setCoords(cachedNext);
-      setStatusNotice((prev) => prev || 'Using last cached high-accuracy GPS fix until live GPS updates.');
-      setLoadingGps(false);
-      return cachedNext;
-    }
-
     if (coords) {
+      setStatusNotice(
+        safeLoc.errorMessage || 'Using your previously captured coordinates.'
+      );
       setLoadingGps(false);
       return coords;
     }
 
-    setStatusNotice((prev) => prev || 'Enable device GPS permission and tap Refresh GPS for exact live coordinates.');
+    setErrorMsg(
+      safeLoc.errorMessage ||
+        'Enable device GPS permission and tap Refresh GPS for exact live coordinates.'
+    );
     setLoadingGps(false);
     return null;
   }, [coords]);
@@ -284,8 +237,10 @@ export function PkLiveLocationModal({
         return;
       }
       let expiresAtMs: number | undefined;
+      const durationLabel =
+        liveDurationMin === 15 ? '15m' : liveDurationMin === 60 ? '1h' : '8h';
       if (mode === 'live_8h') {
-        expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
+        expiresAtMs = Date.now() + liveDurationMin * 60 * 1000;
         setLiveTrackingActive(true);
         setLiveExpiresAtMs(expiresAtMs);
         setLiveNowMs(Date.now());
@@ -297,7 +252,7 @@ export function PkLiveLocationModal({
           latitude: fix.lat,
           longitude: fix.lng,
           accuracyMeters: fix.accuracy,
-          label: `8-Hour Live Location · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`,
+          label: `Live Location (${durationLabel}) · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`,
           expiresAtMs,
         })
           .then((syncRes) => {
@@ -306,24 +261,25 @@ export function PkLiveLocationModal({
               console.warn('[PKCHAT LiveLocation] Initial upsert failed:', syncRes.errorCode, syncRes.errorMessage);
               setErrorMsg(`Live location could not sync to server: ${syncRes.errorMessage}`);
             } else if (syncRes?.dbOk) {
-              console.log('[PKCHAT LiveLocation] Initial 8h live location synced:', syncRes.id);
+              console.log('[PKCHAT LiveLocation] Initial live location synced:', syncRes.id);
             }
           })
           .catch((err) => {
             console.warn('[PKCHAT LiveLocation] Initial upsert threw:', err);
-            // Keep local 8-hour live sharing active even if Supabase sync is offline
+            // Keep local live sharing active even if Supabase sync is offline
           });
       }
 
       const label =
         mode === 'live_8h'
-          ? `Live Location (8h) · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`
-          : `Current GPS Location · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`;
+          ? `Live Location (${durationLabel}) · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`
+          : `Current Location · ${fix.lat.toFixed(4)}, ${fix.lng.toFixed(4)}`;
 
       if (onShareLocationToChat) {
         await onShareLocationToChat({
           lat: fix.lat,
           lng: fix.lng,
+          ...(typeof fix.accuracy === 'number' ? { accuracy: fix.accuracy } : {}),
           mode,
           label,
           expiresAtMs,
@@ -332,8 +288,8 @@ export function PkLiveLocationModal({
 
       setStatusNotice(
         mode === 'live_8h'
-          ? 'Shared 8-Hour Live Location (auto-expires after 8 hours).'
-          : 'Shared Current Location pin to chat.'
+          ? `Sharing Live Location (${durationLabel}) via Realtime.`
+          : 'Sent Current Location pin with map preview link.'
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to share location right now.');
@@ -360,7 +316,7 @@ export function PkLiveLocationModal({
   const activeLng = coords?.lng;
   const googleMapsHref =
     typeof activeLat === 'number' && typeof activeLng === 'number'
-      ? buildGoogleMapsUrl(activeLat, activeLng)
+      ? buildStandardGoogleMapsUrl(activeLat, activeLng)
       : null;
   const mapMode = initialMode === 'sos' ? 'sos' : liveTrackingActive || initialMode === 'live_8h' ? 'live' : 'pin';
 
@@ -452,21 +408,58 @@ export function PkLiveLocationModal({
                   rel="noopener noreferrer"
                   className="min-h-[36px] px-3 py-1 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white text-[11px] font-bold inline-flex items-center gap-1 shadow-xs"
                 >
-                  <span>Open in Google Maps</span>
+                  <span>Google Maps</span>
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+              {hasValidCoords && typeof activeLat === 'number' && typeof activeLng === 'number' && (
+                <a
+                  href={`https://www.openstreetmap.org/?mlat=${activeLat.toFixed(6)}&mlon=${activeLng.toFixed(6)}#map=16/${activeLat.toFixed(6)}/${activeLng.toFixed(6)}`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[36px] px-2.5 py-1 rounded-xl bg-white dark:bg-slate-800 border border-[#7dd3fc] dark:border-slate-600 text-[#0369a1] dark:text-sky-200 text-[11px] font-bold inline-flex items-center gap-1"
+                >
+                  <span>Map Preview</span>
                   <ExternalLink className="w-3 h-3" />
                 </a>
               )}
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
+          <div className="flex items-center justify-between gap-2 text-[11px]">
+            <span className="font-semibold text-slate-600 dark:text-slate-300">
+              Live Duration:
+            </span>
+            <div className="flex items-center gap-1.5">
+              {([
+                { min: 15 as const, label: '15 min' },
+                { min: 60 as const, label: '1 hour' },
+                { min: 480 as const, label: '8 hours' },
+              ]).map((opt) => (
+                <button
+                  key={opt.min}
+                  type="button"
+                  onClick={() => setLiveDurationMin(opt.min)}
+                  className={`px-2.5 py-1 rounded-lg font-semibold border transition-colors ${
+                    liveDurationMin === opt.min
+                      ? 'bg-[#0284c7] text-white border-[#0284c7]'
+                      : 'bg-white dark:bg-[#111b21] text-slate-700 dark:text-slate-200 border-[#bae6fd] dark:border-slate-700 hover:bg-sky-50'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
             <button
               type="button"
               onClick={() => void handleShareLocation('current')}
               className="min-h-[44px] py-2.5 px-3 rounded-xl bg-[#0284c7] hover:bg-[#0369a1] text-white font-semibold flex items-center justify-center gap-1.5"
             >
               <Send className="w-3.5 h-3.5 shrink-0" />
-              <span>Send Current Loc</span>
+              <span>Send Current Location</span>
             </button>
             <button
               type="button"
@@ -474,7 +467,7 @@ export function PkLiveLocationModal({
               className="min-h-[44px] py-2.5 px-3 rounded-xl bg-sky-50 dark:bg-[#111b21] border border-[#0284c7] text-[#0284c7] dark:text-[#38bdf8] hover:bg-[#0284c7]/10 font-semibold flex items-center justify-center gap-1.5"
             >
               <Radio className="w-3.5 h-3.5 shrink-0" />
-              <span>Share Live (8h)</span>
+              <span>Share Live Location</span>
             </button>
           </div>
 

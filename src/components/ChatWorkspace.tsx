@@ -107,7 +107,11 @@ import {
   openAndroidAppSettings,
 } from '../lib/androidPermissions';
 import {
+  audioExtensionForMime,
   fetchProfileFromSupabase,
+  getDirectVoiceAudioUrl,
+  normalizeAudioMimeType,
+  resolveFreshVoicePlaybackUrl,
   uploadVoiceMessageToSupabase,
 } from '../lib/supabaseRealtime';
 import {
@@ -116,7 +120,10 @@ import {
   FESTIVAL_3D_CARDS,
   getUniversalBroadcastPresets,
 } from '../data/festivals';
-import { getFastAccurateGps } from '../lib/connectivityAndDnd';
+import {
+  buildStandardGoogleMapsUrl,
+  getCurrentLocationSafe,
+} from '../lib/locationSafe';
 import {
   TEMP_ALERT_TEST_COUNTRIES,
   TEMP_TEST_CHAT_ENABLED,
@@ -245,10 +252,20 @@ import {
   toggleMutedChatId,
   toggleStarredMessageId,
 } from '../lib/chatThemes';
-import { decryptE2eePayload, secureShredMediaObjectUrl } from '../lib/crypto';
+import {
+  ENCRYPTED_FALLBACK_PLACEHOLDER,
+  decryptE2eePayload,
+  getDecryptErrorReason,
+  isEncryptedEnvelopeText,
+  isMessageDecryptUnrecoverable,
+  markMessageDecryptUnrecoverable,
+  sanitizeVisibleChatText,
+  secureShredMediaObjectUrl,
+} from '../lib/crypto';
 import {
   decryptE2eeMessageEnvelope,
   fetchPeerPublicKeyFromSupabase,
+  isUserKeysRemoteAvailable,
 } from '../lib/e2eeKeyStore';
 import { useAppI18n } from '../lib/i18n';
 import { getSubscriptionEntitlement } from '../lib/subscriptionBilling';
@@ -295,6 +312,7 @@ import {
   extractSmallEmojiMessage,
   hasPlayedMessageFx,
   markMessageFxPlayed,
+  resolveOccasionFromKey,
 } from '../lib/occasionStickersEngine';
 import {
   PkMiniEmojiShowerOverlay,
@@ -302,6 +320,41 @@ import {
   PkOccasionStickerCard,
   PkSettledEmojiBubble,
 } from './PkOccasionAnimationsAndStickers';
+
+function resolveChatMessagePlainText(msg: ChatMessage, cachedDecrypted?: string): string {
+  const safeCached = sanitizeVisibleChatText(cachedDecrypted);
+  if (safeCached.trim().length > 0) {
+    return safeCached;
+  }
+  const candidates = [
+    msg.decryptedText,
+    msg.content,
+    msg.text,
+    msg.body,
+    msg.message,
+    msg.originalText,
+  ];
+  for (const candidate of candidates) {
+    const clean = sanitizeVisibleChatText(candidate);
+    if (clean.trim().length > 0) {
+      return clean;
+    }
+  }
+  return '';
+}
+
+function resolveGreetingOccasionFromEffect(effectRaw?: unknown): DetectedOccasion | null {
+  if (typeof effectRaw !== 'string') return null;
+  const key = effectRaw.trim().toLowerCase();
+  if (!key) return null;
+  if (key === 'good_morning' || key === 'sunrise' || key === 'sun' || key === 'morning' || key === 'gm') {
+    return resolveOccasionFromKey('good_morning');
+  }
+  if (key === 'good_night' || key === 'night' || key === 'moon' || key === 'gn') {
+    return resolveOccasionFromKey('good_night');
+  }
+  return resolveOccasionFromKey(key);
+}
 import {
   VIBER_STYLE_STICKERS,
   YEAR_TIME_GREETING_EMOJIS,
@@ -498,25 +551,91 @@ function formatLastSeenLabel(ts: unknown): string {
 interface ParsedPkLocation {
   lat: number;
   lng: number;
+  accuracy?: number;
+  mapsUrl?: string;
   mode: 'current' | 'live_8h';
   label: string;
   expiresAtMs?: number;
 }
 
-function parsePkLocationPayload(text: string): ParsedPkLocation | null {
+function parsePkLocationPayload(text: string, msg?: Partial<ChatMessage>): ParsedPkLocation | null {
   const match = text.match(/\[PK_LOC\|(-?\d+(?:\.\d+)?)\|(-?\d+(?:\.\d+)?)\|(current|live_8h)\|([^|\]]+)(?:\|(\d+))?\]/);
-  if (!match) return null;
-  const lat = Number(match[1]);
-  const lng = Number(match[2]);
-  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
-  const parsedExpiry = match[5] ? Number(match[5]) : undefined;
-  return {
-    lat,
-    lng,
-    mode: match[3] === 'live_8h' ? 'live_8h' : 'current',
-    label: match[4],
-    expiresAtMs: typeof parsedExpiry === 'number' && Number.isFinite(parsedExpiry) ? parsedExpiry : undefined,
+  if (match) {
+    const lat = Number(match[1]);
+    const lng = Number(match[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      const parsedExpiry = match[5] ? Number(match[5]) : undefined;
+      const accuracy =
+        typeof msg?.accuracy === 'number' && Number.isFinite(msg.accuracy)
+          ? Math.round(msg.accuracy)
+          : msg?.metadata && typeof msg.metadata.accuracy === 'number' && Number.isFinite(msg.metadata.accuracy)
+            ? Math.round(msg.metadata.accuracy)
+            : undefined;
+      return {
+        lat,
+        lng,
+        ...(accuracy !== undefined ? { accuracy } : {}),
+        mapsUrl: msg?.mapsUrl || buildStandardGoogleMapsUrl(lat, lng),
+        mode: match[3] === 'live_8h' ? 'live_8h' : 'current',
+        label: match[4],
+        expiresAtMs: typeof parsedExpiry === 'number' && Number.isFinite(parsedExpiry) ? parsedExpiry : undefined,
+      };
+    }
+  }
+
+  const meta = msg?.metadata && typeof msg.metadata === 'object' ? msg.metadata : undefined;
+  const toFiniteCoord = (val: unknown): number | undefined => {
+    if (typeof val === 'number' && Number.isFinite(val)) return val;
+    if (typeof val === 'string' && val.trim().length > 0) {
+      const n = Number(val.trim());
+      if (Number.isFinite(n)) return n;
+    }
+    return undefined;
   };
+  const metaLat =
+    toFiniteCoord(msg?.lat) ?? toFiniteCoord(meta?.lat) ?? toFiniteCoord(meta?.latitude);
+  const metaLng =
+    toFiniteCoord(msg?.lng) ?? toFiniteCoord(meta?.lng) ?? toFiniteCoord(meta?.longitude);
+  if (metaLat !== undefined && metaLng !== undefined) {
+    const rawAcc = toFiniteCoord(msg?.accuracy) ?? toFiniteCoord(meta?.accuracy);
+    const metaAcc = rawAcc !== undefined ? Math.round(rawAcc) : undefined;
+    const isLive =
+      meta?.mode === 'live_8h' || (typeof msg?.expiresAtMs === 'number' && msg.expiresAtMs > 0);
+    return {
+      lat: metaLat,
+      lng: metaLng,
+      ...(metaAcc !== undefined ? { accuracy: metaAcc } : {}),
+      mapsUrl:
+        (typeof msg?.mapsUrl === 'string' && msg.mapsUrl) ||
+        (meta && typeof meta.mapsUrl === 'string' && meta.mapsUrl) ||
+        (meta && typeof meta.maps_url === 'string' && meta.maps_url) ||
+        buildStandardGoogleMapsUrl(metaLat, metaLng),
+      mode: isLive ? 'live_8h' : 'current',
+      label:
+        (meta && typeof meta.label === 'string' && meta.label.trim()) ||
+        (isLive ? 'Live Location' : 'Current Location'),
+      expiresAtMs: msg?.expiresAtMs,
+    };
+  }
+
+  const mapsLinkMatch = text.match(
+    /https?:\/\/(?:maps\.google\.com|www\.google\.com\/maps)\/\?q=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/i
+  );
+  if (mapsLinkMatch) {
+    const lat = Number(mapsLinkMatch[1]);
+    const lng = Number(mapsLinkMatch[2]);
+    if (Number.isFinite(lat) && Number.isFinite(lng)) {
+      return {
+        lat,
+        lng,
+        mapsUrl: buildStandardGoogleMapsUrl(lat, lng),
+        mode: 'current',
+        label: 'Shared Location',
+      };
+    }
+  }
+
+  return null;
 }
 
 const CONSENT_BLUR_PREFIX = '[PK_BLUR_CONSENT]';
@@ -605,15 +724,9 @@ async function resolveExactVoiceDurationSec(src: string): Promise<number | null>
       }
       buf = bytes.buffer;
     } else {
-      const respController = new AbortController();
-      const respTimer = window.setTimeout(() => respController.abort(), 10_000);
-      try {
-        const resp = await fetch(src, { signal: respController.signal });
-        if (!resp.ok) return null;
-        buf = await resp.arrayBuffer();
-      } finally {
-        window.clearTimeout(respTimer);
-      }
+      const resp = await fetch(src);
+      if (!resp.ok) return null;
+      buf = await resp.arrayBuffer();
     }
     if (!buf || buf.byteLength === 0) return null;
     ctx = new AudioCtx();
@@ -654,6 +767,9 @@ function readAudioElementFiniteDuration(el: HTMLAudioElement | null): number {
 function WhatsAppVoiceNoteBubble({
   messageId,
   src,
+  audioUrl,
+  storagePath,
+  storageBucket,
   mimeType: propMimeType,
   isMine,
   originalText,
@@ -674,6 +790,9 @@ function WhatsAppVoiceNoteBubble({
 }: {
   messageId?: string;
   src: string;
+  audioUrl?: string;
+  storagePath?: string;
+  storageBucket?: string;
   mimeType?: string;
   isMine: boolean;
   originalText?: string;
@@ -692,30 +811,42 @@ function WhatsAppVoiceNoteBubble({
   timestampLabel?: string;
   metaTrailing?: React.ReactNode;
 }) {
-  const safeSrc = typeof src === 'string' ? src.trim() : '';
+  const initialSrc = getDirectVoiceAudioUrl({
+    audioUrl,
+    rawUrl: src,
+    storagePath,
+    storageBucket,
+  });
+  const [activeSrc, setActiveSrc] = useState<string>(initialSrc);
+  const [audioLoadError, setAudioLoadError] = useState<string | null>(null);
+  const [refreshingAudioUrl, setRefreshingAudioUrl] = useState(false);
+  const safeSrc = activeSrc;
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const instanceIdRef = useRef<string>(
     `vn_${Math.random().toString(36).slice(2, 9)}_${Date.now().toString(36)}`
   );
-  const rafRef = useRef<number | null>(null);
-  const endResetTimerRef = useRef<number | null>(null);
   const autoRequestedKeyRef = useRef<string | null>(null);
   const voiceMountedRef = useRef(true);
-  const durationRef = useRef<number>((safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0);
+  const durationRef = useRef<number>((initialSrc && VOICE_DURATION_CACHE.get(initialSrc)) || 0);
 
   const [playing, setPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState<number>(() => (safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0);
-  const [completedAtEnd, setCompletedAtEnd] = useState(false);
+  const [duration, setDuration] = useState<number>(() => (initialSrc && VOICE_DURATION_CACHE.get(initialSrc)) || 0);
   const [rate, setRate] = useState<1 | 1.5 | 2>(1);
   const [transcribing, setTranscribing] = useState(false);
   const [transcriptText, setTranscriptText] = useState<string | null>(null);
-  const [transcriptErr, setTranscriptErr] = useState<string | null>(null);
   const [localShowOrig, setLocalShowOrig] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
 
+  useEffect(() => {
+    if (initialSrc && initialSrc !== activeSrc) {
+      setActiveSrc(initialSrc);
+      setAudioLoadError(null);
+    }
+  }, [initialSrc, activeSrc]);
+
   const effectiveTranslating = Boolean(translatingExternal || transcribing);
-  const effectiveError = translationErrorExternal || transcriptErr;
+  const isUploadedAudioSrc = Boolean(safeSrc) && !safeSrc.startsWith('blob:');
   const effectiveShowOriginal = onToggleShowOriginal ? showOriginalPref : localShowOrig;
   const resolvedTargetLang = cachedTranslation?.targetLanguage || targetLanguage || 'en';
   const resolvedTargetLangName = cachedTranslation?.targetLanguageName || targetLanguageName || 'English';
@@ -743,32 +874,14 @@ function WhatsAppVoiceNoteBubble({
     [safeSrc]
   );
 
-  // Resolve exact finite duration up front (fixes Chrome/WebView WebM Infinity duration bug)
+  // Resolve cached finite duration only (never reset playing audio or abort playback on source updates)
   useEffect(() => {
-    let cancelled = false;
     const cached = (safeSrc && VOICE_DURATION_CACHE.get(safeSrc)) || 0;
-    durationRef.current = cached;
-    setDuration(cached);
-    setCurrentTime(0);
-    setCompletedAtEnd(false);
-    setPlaying(false);
-
-    if (cached <= 0 && safeSrc) {
-      void resolveExactVoiceDurationSec(safeSrc)
-        .then((exact) => {
-          if (!cancelled && exact && exact > 0) {
-            updateResolvedDuration(exact);
-          }
-        })
-        .catch(() => {
-          // ignore duration probe errors
-        });
+    if (cached > 0 && durationRef.current <= 0) {
+      durationRef.current = cached;
+      setDuration(cached);
     }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [safeSrc, updateResolvedDuration]);
+  }, [safeSrc]);
 
   // Pause this voice note cleanly if another voice note starts playing
   useEffect(() => {
@@ -785,67 +898,80 @@ function WhatsAppVoiceNoteBubble({
     };
   }, []);
 
-  // Smooth 60fps progress animation while playing so ECG indicator reaches 100% fluidly
-  useEffect(() => {
-    if (!playing) {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      return;
-    }
-
-    const tick = () => {
-      const el = audioRef.current;
-      if (el && !el.paused && !el.ended) {
-        const elDur = readAudioElementFiniteDuration(el);
-        if (elDur > 0) {
-          updateResolvedDuration(elDur);
-        }
-        setCurrentTime(el.currentTime);
-      }
-      rafRef.current = window.requestAnimationFrame(tick);
-    };
-
-    rafRef.current = window.requestAnimationFrame(tick);
-    return () => {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-    };
-  }, [playing, updateResolvedDuration]);
-
-  // Clean up timers, RAF, and voice-note ringtone guard on unmount
+  // Track mounted state only — never abort or reset audio during React cleanup
   useEffect(() => {
     voiceMountedRef.current = true;
-    const myId = instanceIdRef.current;
     return () => {
       voiceMountedRef.current = false;
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      if (endResetTimerRef.current !== null) {
-        window.clearTimeout(endResetTimerRef.current);
-        endResetTimerRef.current = null;
-      }
-      endVoiceNotePlayback(myId);
     };
   }, []);
 
+  const refreshAndReplayVoiceUrl = async (forcePlay = true) => {
+    if (refreshingAudioUrl) return;
+    setRefreshingAudioUrl(true);
+    setAudioLoadError(null);
+    try {
+      const directUrl = getDirectVoiceAudioUrl({
+        audioUrl,
+        rawUrl: activeSrc || src,
+        storagePath,
+        storageBucket,
+      });
+      const freshUrl =
+        directUrl && directUrl !== activeSrc
+          ? directUrl
+          : await resolveFreshVoicePlaybackUrl({
+              rawUrl: directUrl || activeSrc || src,
+              storagePath,
+              storageBucket,
+            });
+      if (!voiceMountedRef.current) return;
+      if (!freshUrl) {
+        setAudioLoadError('Voice note link unavailable. Tap Retry.');
+        return;
+      }
+      setActiveSrc(freshUrl);
+      const el = audioRef.current;
+      if (el && forcePlay) {
+        el.src = freshUrl;
+        el.playbackRate = rate;
+        await el.play();
+      }
+    } catch {
+      if (voiceMountedRef.current) {
+        setAudioLoadError('Unable to play voice note right now. Tap Retry.');
+        setPlaying(false);
+      }
+    } finally {
+      if (voiceMountedRef.current) {
+        setRefreshingAudioUrl(false);
+      }
+    }
+  };
+
   const togglePlay = () => {
     const el = audioRef.current;
-    if (!el || !safeSrc) return;
-
-    if (endResetTimerRef.current !== null) {
-      window.clearTimeout(endResetTimerRef.current);
-      endResetTimerRef.current = null;
-    }
+    if (!el) return;
 
     if (playing && !el.paused) {
       el.pause();
       return;
+    }
+
+    const directPlayUrl = getDirectVoiceAudioUrl({
+      audioUrl,
+      rawUrl: safeSrc || src,
+      storagePath,
+      storageBucket,
+    });
+    if (!directPlayUrl) {
+      setAudioLoadError('Voice note link unavailable. Tap Retry.');
+      return;
+    }
+
+    if (el.getAttribute('src') !== directPlayUrl) {
+      el.src = directPlayUrl;
+      setActiveSrc(directPlayUrl);
     }
 
     // Silence any non-call ringtone/notification audio before starting voice playback
@@ -858,57 +984,13 @@ function WhatsAppVoiceNoteBubble({
       // ignore CustomEvent errors in restricted webviews
     }
 
-    const knownDur = Math.max(durationRef.current, readAudioElementFiniteDuration(el));
-    const atEnd =
-      el.ended ||
-      completedAtEnd ||
-      (knownDur > 0 && el.currentTime >= Math.max(0, knownDur - 0.08));
-
-    if (atEnd) {
-      setCompletedAtEnd(false);
-      setCurrentTime(0);
-      try {
-        el.currentTime = 0;
-      } catch {
-        // ignore seek before readyState
-      }
-      // Chromium MediaRecorder WebM blobs without Cues can refuse to rewind via currentTime = 0
-      // after reaching ended; reloading the local/cached source guarantees a clean byte-0 replay.
-      if (el.ended || el.currentTime > 0.05) {
-        try {
-          el.load();
-        } catch {
-          // ignore
-        }
-      }
-    }
-
+    setAudioLoadError(null);
     el.playbackRate = rate;
-    void el
-      .play()
-      .then(() => {
-        setPlaying(true);
-      })
-      .catch(() => {
-        // Single clean recovery if browser evicted buffer after previous completion on replay
-        try {
-          el.load();
-          el.currentTime = 0;
-          el.playbackRate = rate;
-          void el
-            .play()
-            .then(() => {
-              setPlaying(true);
-            })
-            .catch(() => {
-              endVoiceNotePlayback(instanceIdRef.current);
-              setPlaying(false);
-            });
-        } catch {
-          endVoiceNotePlayback(instanceIdRef.current);
-          setPlaying(false);
-        }
-      });
+    void el.play().catch(() => {
+      endVoiceNotePlayback(instanceIdRef.current);
+      setPlaying(false);
+      setAudioLoadError('Audio could not play. Tap Retry.');
+    });
   };
 
   const cycleRate = () => {
@@ -919,43 +1001,37 @@ function WhatsAppVoiceNoteBubble({
 
   const handleTranscribeVoiceNote = useCallback(
     async (force = false) => {
-      if (effectiveTranslating || !safeSrc) return;
+      if (effectiveTranslating || !isUploadedAudioSrc) return;
       setPanelCollapsed(false);
       if (onRequestTranslate) {
-        await onRequestTranslate(force);
+        try {
+          await onRequestTranslate(force);
+        } catch {
+          // Non-blocking: hide transcription failures silently on short voice notes
+        }
         return;
       }
       setTranscribing(true);
-      setTranscriptErr(null);
       try {
         let audioBase64 = '';
-        let mimeType =
-          propMimeType && propMimeType !== 'application/octet-stream'
-            ? propMimeType
-            : 'audio/webm';
+        let mimeType = normalizeAudioMimeType(propMimeType, safeSrc);
         if (safeSrc.startsWith('data:')) {
           const commaIdx = safeSrc.indexOf(',');
+          if (commaIdx <= 0) return;
           const header = safeSrc.slice(5, commaIdx);
           const headerMime = header.split(';')[0]?.trim();
           if (headerMime && headerMime !== 'application/octet-stream') {
-            mimeType = headerMime;
+            mimeType = normalizeAudioMimeType(headerMime, safeSrc);
           }
           audioBase64 = safeSrc.slice(commaIdx + 1);
         } else {
-          const respController = new AbortController();
-          const respTimer = window.setTimeout(() => respController.abort(), 15_000);
-          let blob: Blob;
-          try {
-            const resp = await fetch(safeSrc, { signal: respController.signal });
-            if (!resp.ok) {
-              throw new Error(`Unable to fetch audio (${resp.status}).`);
-            }
-            blob = await resp.blob();
-          } finally {
-            window.clearTimeout(respTimer);
+          const resp = await fetch(safeSrc);
+          if (!resp.ok) {
+            return;
           }
+          const blob = await resp.blob();
           if (blob.type && blob.type !== 'application/octet-stream') {
-            mimeType = blob.type;
+            mimeType = normalizeAudioMimeType(blob.type, safeSrc);
           }
           audioBase64 = await new Promise<string>((resolve, reject) => {
             const reader = new FileReader();
@@ -968,8 +1044,8 @@ function WhatsAppVoiceNoteBubble({
           });
         }
 
-        if (!audioBase64) {
-          throw new Error('Audio unavailable for transcription.');
+        if (!audioBase64 || audioBase64.length < 8) {
+          return;
         }
 
         const res = await transcribeAndTranslateAudio({
@@ -988,19 +1064,12 @@ function WhatsAppVoiceNoteBubble({
           setTranscriptText(spoken || translated);
         } else if (cleanOriginalFallback) {
           setTranscriptText(cleanOriginalFallback);
-        } else {
-          setTranscriptText('No speech detected.');
         }
       } catch (err) {
+        console.warn('[PKCHAT Voice] Transcription skipped:', err);
         if (!voiceMountedRef.current) return;
         if (cleanOriginalFallback) {
           setTranscriptText(cleanOriginalFallback);
-        } else {
-          setTranscriptErr(
-            err instanceof Error && err.message
-              ? err.message
-              : 'Unable to transcribe right now.'
-          );
         }
       } finally {
         if (voiceMountedRef.current) {
@@ -1011,6 +1080,7 @@ function WhatsAppVoiceNoteBubble({
     [
       cleanOriginalFallback,
       effectiveTranslating,
+      isUploadedAudioSrc,
       onRequestTranslate,
       propMimeType,
       safeSrc,
@@ -1019,9 +1089,9 @@ function WhatsAppVoiceNoteBubble({
     ]
   );
 
-  // Automatically transcribe & translate incoming voice notes into recipient's selected language
+  // Automatically transcribe & translate incoming voice notes into recipient's selected language after upload completes
   useEffect(() => {
-    if (isMine || !autoTranslateIncoming || !safeSrc || !messageId || !onRequestTranslate) {
+    if (isMine || !autoTranslateIncoming || !isUploadedAudioSrc || !messageId || !onRequestTranslate) {
       return;
     }
     if (cachedTranslation || translatingExternal || translationErrorExternal) {
@@ -1031,26 +1101,24 @@ function WhatsAppVoiceNoteBubble({
     if (autoRequestedKeyRef.current === reqKey) return;
     autoRequestedKeyRef.current = reqKey;
     setPanelCollapsed(false);
-    void onRequestTranslate(false);
+    void Promise.resolve(onRequestTranslate(false)).catch(() => {
+      // Non-blocking: never surface transcription failure banners on short voice notes
+    });
   }, [
     autoTranslateIncoming,
     cachedTranslation,
     isMine,
+    isUploadedAudioSrc,
     messageId,
     onRequestTranslate,
-    safeSrc,
     targetLanguage,
     translatingExternal,
     translationErrorExternal,
   ]);
 
-  const progressRatio = completedAtEnd
-    ? 1
-    : duration > 0
-      ? Math.max(0, Math.min(1, currentTime / duration))
-      : playing && currentTime > 0
-        ? Math.min(0.95, 1 - Math.exp(-currentTime / 6))
-        : 0;
+  // Strictly driven by real audio play, timeupdate, pause, and ended events
+  const progressRatio =
+    duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
 
   return (
     <div className="w-full min-w-[184px] max-w-[252px] select-none">
@@ -1075,13 +1143,10 @@ function WhatsAppVoiceNoteBubble({
             const el = e.currentTarget;
             const d = readAudioElementFiniteDuration(el);
             if (d > 0) updateResolvedDuration(d);
-            if (!completedAtEnd) {
-              setCurrentTime(el.currentTime);
-            }
+            setCurrentTime(el.currentTime);
           }}
           onPlay={() => {
             beginVoiceNotePlayback(instanceIdRef.current);
-            setCompletedAtEnd(false);
             setPlaying(true);
           }}
           onPause={(e) => {
@@ -1092,40 +1157,24 @@ function WhatsAppVoiceNoteBubble({
           }}
           onEnded={(e) => {
             const el = e.currentTarget;
-            const actualEndTime =
-              Number.isFinite(el.currentTime) && el.currentTime > 0.1 ? el.currentTime : 0;
             const finalDur =
-              actualEndTime > 0
-                ? actualEndTime
-                : Math.max(durationRef.current, readAudioElementFiniteDuration(el));
+              readAudioElementFiniteDuration(el) ||
+              Math.max(durationRef.current, Number.isFinite(el.currentTime) ? el.currentTime : 0);
             if (finalDur > 0) {
               durationRef.current = finalDur;
               if (safeSrc) {
                 VOICE_DURATION_CACHE.set(safeSrc, finalDur);
               }
               setDuration(finalDur);
-              setCurrentTime(finalDur);
             }
-            setCompletedAtEnd(true);
             setPlaying(false);
+            setCurrentTime(0);
             endVoiceNotePlayback(instanceIdRef.current);
-
-            if (endResetTimerRef.current !== null) {
-              window.clearTimeout(endResetTimerRef.current);
-            }
-            // Show crisp 100% completion cleanly, then reset to 0:00 ready for next replay
-            endResetTimerRef.current = window.setTimeout(() => {
-              endResetTimerRef.current = null;
-              setCompletedAtEnd(false);
-              setCurrentTime(0);
-              if (audioRef.current && audioRef.current.paused) {
-                try {
-                  audioRef.current.currentTime = 0;
-                } catch {
-                  // ignore
-                }
-              }
-            }, 240);
+          }}
+          onError={() => {
+            endVoiceNotePlayback(instanceIdRef.current);
+            setPlaying(false);
+            setAudioLoadError('Audio could not load. Tap Retry to refresh.');
           }}
           className="hidden"
         />
@@ -1166,15 +1215,10 @@ function WhatsAppVoiceNoteBubble({
               min={0}
               max={duration > 0 ? duration : 1}
               step={0.01}
-              value={completedAtEnd ? (duration > 0 ? duration : 1) : Math.min(currentTime, duration > 0 ? duration : 1)}
+              value={Math.min(currentTime, duration > 0 ? duration : 1)}
               onClick={(ev) => ev.stopPropagation()}
               onChange={(e) => {
-                if (endResetTimerRef.current !== null) {
-                  window.clearTimeout(endResetTimerRef.current);
-                  endResetTimerRef.current = null;
-                }
                 const t = Number(e.target.value);
-                setCompletedAtEnd(false);
                 setCurrentTime(t);
                 if (audioRef.current && duration > 0) {
                   try {
@@ -1258,9 +1302,26 @@ function WhatsAppVoiceNoteBubble({
         </div>
       </div>
 
+      {audioLoadError && (
+        <div className="mt-1.5 flex items-center justify-between gap-2 text-[10.5px] text-rose-600 dark:text-rose-300">
+          <span className="truncate">{audioLoadError}</span>
+          <button
+            type="button"
+            disabled={refreshingAudioUrl}
+            onClick={(ev) => {
+              ev.stopPropagation();
+              void refreshAndReplayVoiceUrl(true);
+            }}
+            className="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-700 text-white font-semibold shrink-0 disabled:opacity-60"
+          >
+            {refreshingAudioUrl ? 'Loading...' : 'Retry'}
+          </button>
+        </div>
+      )}
+
       {/* Voice Note Transcription & 130-Language Translation Panel (Original audio + originalText fallback preserved) */}
       {!panelCollapsed &&
-        (effectiveTranslating || cachedTranslation || transcriptText || effectiveError) && (
+        (effectiveTranslating || cachedTranslation || transcriptText) && (
           <div className="mt-1.5 pt-1.5 border-t border-sky-900/10 dark:border-white/10 text-[11.5px] leading-snug text-[#000000] dark:text-sky-100 space-y-1 select-text">
             {effectiveTranslating && !cachedTranslation && (
               <p className="inline-flex items-center gap-1.5 text-[11px] text-[#0369A1] dark:text-sky-200">
@@ -1348,30 +1409,6 @@ function WhatsAppVoiceNoteBubble({
               <p dir="auto" className="whitespace-pre-wrap break-words">
                 {transcriptText}
               </p>
-            )}
-
-            {effectiveError && !cachedTranslation && (
-              <div className="space-y-1">
-                {cleanOriginalFallback && (
-                  <p dir="auto" className="whitespace-pre-wrap break-words text-[12px]">
-                    {cleanOriginalFallback}
-                  </p>
-                )}
-                <div className="flex items-center justify-between gap-2 text-[10.5px] text-rose-600 dark:text-rose-300">
-                  <span className="truncate">{effectiveError}</span>
-                  <button
-                    type="button"
-                    onClick={(ev) => {
-                      ev.stopPropagation();
-                      void handleTranscribeVoiceNote(true);
-                    }}
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-rose-100/80 dark:bg-rose-900/40 font-bold hover:opacity-90 shrink-0"
-                  >
-                    <RefreshCw className="w-2.5 h-2.5" />
-                    <span>Retry</span>
-                  </button>
-                </div>
-              </div>
             )}
           </div>
         )}
@@ -1986,6 +2023,7 @@ export function ChatWorkspace() {
     occasion: DetectedOccasion;
   } | null>(null);
   const occasionOverlayTimerRef = useRef<number | null>(null);
+  const lastOccasionFxRef = useRef<{ key: string; ts: number } | null>(null);
   const [miniEmojiShower, setMiniEmojiShower] = useState<{
     id: string;
     emojis: string[];
@@ -3195,6 +3233,7 @@ export function ChatWorkspace() {
     setAnimatedGreetingText(null);
     setActiveEffectOverlay(null);
     setMiniEmojiShower(null);
+    lastOccasionFxRef.current = { key: occasion.occasionKey, ts: Date.now() };
     const id = `occ_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     setActiveOccasionOverlay({ id, occasion });
     if (occasionOverlayTimerRef.current !== null) {
@@ -3353,7 +3392,66 @@ export function ChatWorkspace() {
     });
   }, [activeMessages, activeScreen, currentChatId, markMessageRead, supabaseUser?.id, userAccount?.uid, userProfile?.uid]);
 
-  // Auto-play receiver occasion reveals, directional mini emoji showers (bottom-to-top -> top-to-bottom),
+  // Trigger sun/moon greeting animations directly from Supabase Realtime INSERT payload
+  // (effect / metadata.effect / occasionKey / greeting text) on BOTH sender and receiver screens.
+  useEffect(() => {
+    if (
+      typeof window === 'undefined' ||
+      (activeScreen !== 'individual_chat' && activeScreen !== 'group_chat') ||
+      !currentChatId
+    ) {
+      return;
+    }
+    const onRealtimeInsert = (ev: Event) => {
+      const detail = (ev as CustomEvent<{
+        messageId?: string;
+        chatId?: string;
+        senderId?: string;
+        effect?: string | null;
+        metadata?: Record<string, unknown> | null;
+        occasionKey?: string | null;
+        text?: string;
+      }>).detail;
+      if (!detail || detail.chatId !== currentChatId) return;
+      const msgId = (detail.messageId || '').trim();
+      if (!msgId || hasPlayedMessageFx(msgId) || playedReceiverAmbientIdsRef.current.has(msgId)) {
+        return;
+      }
+      const effectFromMeta =
+        detail.metadata && typeof detail.metadata === 'object' ? detail.metadata.effect : undefined;
+      const occasionFromEffect =
+        resolveGreetingOccasionFromEffect(detail.effect) ||
+        resolveGreetingOccasionFromEffect(effectFromMeta) ||
+        resolveGreetingOccasionFromEffect(detail.occasionKey);
+      const textCandidate = typeof detail.text === 'string' ? detail.text.trim() : '';
+      const detectedOccasion =
+        occasionFromEffect ||
+        (textCandidate ? detectKeyOccasion(textCandidate, detail.occasionKey || undefined) : null);
+      if (!detectedOccasion) return;
+
+      markMessageFxPlayed(msgId);
+      playedReceiverAmbientIdsRef.current.add(msgId);
+
+      // Avoid double-replaying if the sender just played this exact occasion locally on send click
+      const isOwnInsert = Boolean(
+        detail.senderId &&
+          (detail.senderId === userProfile?.uid || detail.senderId === supabaseUser?.id)
+      );
+      const recentlyPlayedSame =
+        isOwnInsert &&
+        lastOccasionFxRef.current?.key === detectedOccasion.occasionKey &&
+        Date.now() - lastOccasionFxRef.current.ts < 2000;
+      if (recentlyPlayedSame) return;
+
+      launchOccasionOverlay(detectedOccasion);
+    };
+    window.addEventListener('pkchat-realtime-message-insert', onRealtimeInsert);
+    return () => {
+      window.removeEventListener('pkchat-realtime-message-insert', onRealtimeInsert);
+    };
+  }, [activeScreen, currentChatId, launchOccasionOverlay, supabaseUser?.id, userProfile?.uid]);
+
+  // Auto-play occasion reveals, directional mini emoji showers (bottom-to-top -> top-to-bottom),
   // and special ambient effects once when received live via Supabase Realtime or when opening a chat later.
   useEffect(() => {
     if (
@@ -3366,23 +3464,24 @@ export function ChatWorkspace() {
     }
     const myUid = userProfile.uid;
 
-    // Mark our own outgoing messages as seen so re-opening the thread never re-triggers transient animations
-    activeMessages.slice(-10).forEach((msg) => {
-      if (msg && msg.senderId === myUid && !hasPlayedMessageFx(msg.messageId)) {
-        markMessageFxPlayed(msg.messageId);
-      }
-    });
-
-    const recentIncoming = [...activeMessages]
+    const recentFxMsg = [...activeMessages]
       .slice(-10)
       .reverse()
       .find((msg) => {
-        if (!msg || msg.senderId === myUid) return false;
+        if (!msg) return false;
         if (msg.deleted || messageMetaMap[msg.messageId]?.deletedForEveryone) return false;
         if (hasPlayedMessageFx(msg.messageId) || playedReceiverAmbientIdsRef.current.has(msg.messageId)) {
           return false;
         }
-        const candidateText = `${msg.originalText || ''}`.trim();
+        const metaEffect =
+          msg.metadata && typeof msg.metadata === 'object' ? msg.metadata.effect : undefined;
+        const occasionFromEffect =
+          resolveGreetingOccasionFromEffect(msg.effect) ||
+          resolveGreetingOccasionFromEffect(metaEffect) ||
+          resolveGreetingOccasionFromEffect(msg.occasionKey);
+        if (occasionFromEffect) return true;
+        if (msg.senderId === myUid) return false;
+        const candidateText = resolveChatMessagePlainText(msg, decryptedCache[msg.messageId]).trim();
         if (!candidateText) return false;
         return Boolean(
           extractSmallEmojiMessage(candidateText) ||
@@ -3391,32 +3490,52 @@ export function ChatWorkspace() {
         );
       });
 
-    if (!recentIncoming) return;
-    const candidateText = `${recentIncoming.originalText || ''}`.trim();
+    if (!recentFxMsg) return;
+    const candidateText = resolveChatMessagePlainText(recentFxMsg, decryptedCache[recentFxMsg.messageId]).trim();
+    const metaEffect =
+      recentFxMsg.metadata && typeof recentFxMsg.metadata === 'object'
+        ? recentFxMsg.metadata.effect
+        : undefined;
+    const occasionFromEffect =
+      resolveGreetingOccasionFromEffect(recentFxMsg.effect) ||
+      resolveGreetingOccasionFromEffect(metaEffect) ||
+      resolveGreetingOccasionFromEffect(recentFxMsg.occasionKey);
 
     // 1) Small standalone emoji -> Recipient directional shower (bottom-to-top, then top-to-bottom), NO occasion animation
-    const smallEmojiInfo = extractSmallEmojiMessage(candidateText);
+    const smallEmojiInfo =
+      recentFxMsg.senderId !== myUid && candidateText ? extractSmallEmojiMessage(candidateText) : null;
     if (smallEmojiInfo) {
-      markMessageFxPlayed(recentIncoming.messageId);
-      playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
+      markMessageFxPlayed(recentFxMsg.messageId);
+      playedReceiverAmbientIdsRef.current.add(recentFxMsg.messageId);
       launchMiniEmojiShower(smallEmojiInfo.emojis, 'recipient_rise_then_fall');
       return;
     }
 
     // 2) Key occasion ONLY (Morning, Afternoon, Night, Birthday, Christmas, New Year, Festivals)
-    const detectedOccasion = detectKeyOccasion(candidateText, recentIncoming.occasionKey);
+    const detectedOccasion =
+      occasionFromEffect ||
+      (candidateText ? detectKeyOccasion(candidateText, recentFxMsg.occasionKey) : null);
     if (detectedOccasion) {
-      markMessageFxPlayed(recentIncoming.messageId);
-      playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
-      launchOccasionOverlay(detectedOccasion);
+      markMessageFxPlayed(recentFxMsg.messageId);
+      playedReceiverAmbientIdsRef.current.add(recentFxMsg.messageId);
+      const isOwn = recentFxMsg.senderId === myUid;
+      const recentlyPlayedSame =
+        isOwn &&
+        lastOccasionFxRef.current?.key === detectedOccasion.occasionKey &&
+        Date.now() - lastOccasionFxRef.current.ts < 2000;
+      if (!recentlyPlayedSame) {
+        launchOccasionOverlay(detectedOccasion);
+      }
       return;
     }
+
+    if (recentFxMsg.senderId === myUid) return;
 
     // 3) Preserved non-occasion special ambient effects (rain / plane)
     const effect = detectReceiverAmbientEffect(candidateText);
     if (!effect || effect === 'sunrise' || effect === 'night') return;
-    markMessageFxPlayed(recentIncoming.messageId);
-    playedReceiverAmbientIdsRef.current.add(recentIncoming.messageId);
+    markMessageFxPlayed(recentFxMsg.messageId);
+    playedReceiverAmbientIdsRef.current.add(recentFxMsg.messageId);
     try {
       window.sessionStorage.setItem(
         'pkchat_played_ambient_v1',
@@ -3430,12 +3549,13 @@ export function ChatWorkspace() {
       candidateText.slice(0, 4),
       undefined,
       effect === 'plane' ? 'recipient_landing' : 'sender_takeoff',
-      recentIncoming.messageId
+      recentFxMsg.messageId
     );
   }, [
     activeMessages,
     activeScreen,
     currentChatId,
+    decryptedCache,
     launchFullScreenEffectOverlay,
     launchMiniEmojiShower,
     launchOccasionOverlay,
@@ -3670,6 +3790,12 @@ export function ChatWorkspace() {
         replyToText: replyPreviewText,
         replyToSender: replyToSenderName,
         occasionKey: detectedOccasion?.occasionKey,
+        ...(detectedOccasion?.type === 'good_morning' || detectedOccasion?.type === 'good_night'
+          ? {
+              effect: detectedOccasion.type,
+              metadata: { effect: detectedOccasion.type },
+            }
+          : {}),
         burnAfterSeconds: disappearingSeconds,
       });
 
@@ -3747,6 +3873,12 @@ export function ChatWorkspace() {
         text: sticker,
         messageType: 'sticker',
         occasionKey: detectedOccasion?.occasionKey,
+        ...(detectedOccasion?.type === 'good_morning' || detectedOccasion?.type === 'good_night'
+          ? {
+              effect: detectedOccasion.type,
+              metadata: { effect: detectedOccasion.type },
+            }
+          : {}),
         e2eeEnabled: false,
       });
     } catch (err) {
@@ -3965,21 +4097,32 @@ export function ChatWorkspace() {
     setEditingMsgText('');
   };
 
-  const acquireCurrentGpsCoords = async (): Promise<{ lat: number; lng: number }> => {
-    const fix = await getFastAccurateGps(
-      consentedLocation?.latitude !== undefined && consentedLocation?.longitude !== undefined
-        ? { latitude: consentedLocation.latitude, longitude: consentedLocation.longitude }
-        : undefined
-    );
-    if (fix) {
-      return { lat: fix.latitude, lng: fix.longitude };
+  const acquireCurrentGpsCoords = async (): Promise<{
+    lat: number;
+    lng: number;
+    accuracy?: number;
+    mapsUrl: string;
+    notice?: string;
+  }> => {
+    const safeLoc = await getCurrentLocationSafe();
+    if (safeLoc.ok && typeof safeLoc.lat === 'number' && typeof safeLoc.lng === 'number') {
+      return {
+        lat: safeLoc.lat,
+        lng: safeLoc.lng,
+        accuracy: safeLoc.accuracy,
+        mapsUrl: safeLoc.mapsUrl || buildStandardGoogleMapsUrl(safeLoc.lat, safeLoc.lng),
+        notice: safeLoc.errorMessage,
+      };
     }
-    throw new Error('Enable device GPS or set your area in Safety/SOS before sharing location.');
+    throw new Error(
+      safeLoc.errorMessage ||
+        'Enable device GPS permission before sharing your location.'
+    );
   };
 
   const sendLocationToChat = async (
     mode: 'current' | 'live_8h',
-    override?: { lat: number; lng: number; label?: string; expiresAtMs?: number }
+    override?: { lat: number; lng: number; accuracy?: number; label?: string; expiresAtMs?: number }
   ) => {
     const targetChatId = currentChatId || directChats[0]?.chatId || groupChats[0]?.groupId || null;
     if (!targetChatId) {
@@ -3990,11 +4133,21 @@ export function ChatWorkspace() {
     setShowAttachMenu(false);
     setAttachingBusy(true);
     try {
-      const coords = override || (await acquireCurrentGpsCoords());
+      const coords = override
+        ? {
+            lat: Number(override.lat.toFixed(6)),
+            lng: Number(override.lng.toFixed(6)),
+            accuracy: override.accuracy,
+            mapsUrl: buildStandardGoogleMapsUrl(override.lat, override.lng),
+          }
+        : await acquireCurrentGpsCoords();
+      if ('notice' in coords && coords.notice) {
+        setChatActionError(coords.notice);
+      }
       const cleanLabel = (
         override?.label ||
         (mode === 'live_8h'
-          ? `Live Location · Route Tracking (8h)`
+          ? `Live Location · Route Tracking`
           : `Current Location · GPS Pin`)
       ).replace(/\|/g, '-');
       const liveExpiresAtMs =
@@ -4002,8 +4155,8 @@ export function ChatWorkspace() {
           ? override?.expiresAtMs || Date.now() + 8 * 60 * 60 * 1000
           : undefined;
       const payload = liveExpiresAtMs
-        ? `[PK_LOC|${coords.lat.toFixed(5)}|${coords.lng.toFixed(5)}|${mode}|${cleanLabel}|${liveExpiresAtMs}]`
-        : `[PK_LOC|${coords.lat.toFixed(5)}|${coords.lng.toFixed(5)}|${mode}|${cleanLabel}]`;
+        ? `[PK_LOC|${coords.lat.toFixed(6)}|${coords.lng.toFixed(6)}|${mode}|${cleanLabel}|${liveExpiresAtMs}]\n${coords.mapsUrl}`
+        : `[PK_LOC|${coords.lat.toFixed(6)}|${coords.lng.toFixed(6)}|${mode}|${cleanLabel}]\n${coords.mapsUrl}`;
       const targetDirect = directChats.find((c) => c.chatId === targetChatId);
       const targetGroup = groupChats.find((g) => g.groupId === targetChatId);
       const participantIds = targetGroup
@@ -4021,6 +4174,7 @@ export function ChatWorkspace() {
           sharedWith: sharedWithUids,
           latitude: coords.lat,
           longitude: coords.lng,
+          accuracyMeters: coords.accuracy,
           label: cleanLabel,
           expiresAtMs: liveExpiresAtMs,
         });
@@ -4031,9 +4185,24 @@ export function ChatWorkspace() {
         chatType: targetGroup ? 'group' : 'direct',
         participantIds,
         text: payload,
-        messageType: 'text',
-        e2eeEnabled: Boolean(targetDirect?.e2eeEnabled),
-        ...(mode === 'live_8h' ? { burnAfterSeconds: 8 * 60 * 60 } : {}),
+        messageType: 'location',
+        lat: coords.lat,
+        lng: coords.lng,
+        ...(typeof coords.accuracy === 'number' ? { accuracy: Math.round(coords.accuracy) } : {}),
+        mapsUrl: coords.mapsUrl,
+        metadata: {
+          lat: coords.lat,
+          lng: coords.lng,
+          ...(typeof coords.accuracy === 'number' ? { accuracy: Math.round(coords.accuracy) } : {}),
+          mapsUrl: coords.mapsUrl,
+          mode,
+          label: cleanLabel,
+          ...(liveExpiresAtMs ? { expiresAtMs: liveExpiresAtMs } : {}),
+        },
+        e2eeEnabled: false,
+        ...(mode === 'live_8h' && liveExpiresAtMs
+          ? { burnAfterSeconds: Math.max(60, Math.round((liveExpiresAtMs - Date.now()) / 1000)) }
+          : {}),
       });
 
       if (mode === 'live_8h' && !override) {
@@ -4317,22 +4486,6 @@ export function ChatWorkspace() {
       window.dispatchEvent(
         new CustomEvent(VOICE_EXCLUSIVE_PLAY_EVENT, { detail: { id: 'pk_voice_preview' } })
       );
-      const totalDur = readAudioElementFiniteDuration(el) || pendingVoiceNote?.durationSec || 0;
-      if (el.ended || voicePreviewProgress >= 0.99 || (totalDur > 0 && el.currentTime >= totalDur - 0.08)) {
-        try {
-          el.currentTime = 0;
-        } catch {
-          // ignore
-        }
-        if (el.ended || el.currentTime > 0.05) {
-          try {
-            el.load();
-          } catch {
-            // ignore
-          }
-        }
-        setVoicePreviewProgress(0);
-      }
       el.playbackRate = voicePlaybackSpeed;
       try {
         await el.play();
@@ -4399,6 +4552,10 @@ export function ChatWorkspace() {
     setChatActionError(null);
     setVoiceBusy(true);
     try {
+      if (!blob || blob.size <= 0) {
+        setChatActionError('Voice recording is empty. Please hold a bit longer and try again.');
+        return;
+      }
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => {
@@ -4409,17 +4566,23 @@ export function ChatWorkspace() {
         reader.onerror = () => reject(new Error('Unable to read recorded audio.'));
         reader.readAsDataURL(blob);
       });
+      const realVoiceMime = normalizeAudioMimeType(blob.type);
+      const realVoiceExt = audioExtensionForMime(realVoiceMime);
       let audioPreviewUrl: string | undefined;
+      let uploadedStoragePath: string | undefined;
+      let uploadedStorageBucket: string | undefined;
       if (userProfile?.uid && !isTempTestChatId(currentChatId)) {
         try {
           const uploaded = await uploadChatMediaFile({
             uid: userProfile.uid,
             kind: 'aud',
             blobOrFile: blob,
-            fileName: `voice_${Date.now()}.webm`,
-            mimeType: blob.type || 'audio/webm',
+            fileName: `voice_${Date.now()}.${realVoiceExt}`,
+            mimeType: realVoiceMime,
           });
           audioPreviewUrl = uploaded.url;
+          uploadedStoragePath = uploaded.storagePath;
+          uploadedStorageBucket = uploaded.storageBucket;
         } catch {
           audioPreviewUrl = undefined;
         }
@@ -4429,10 +4592,12 @@ export function ChatWorkspace() {
               uid: userProfile.uid,
               chatId: currentChatId,
               blob,
-              mimeType: blob.type || 'audio/webm',
+              mimeType: realVoiceMime,
             });
             if (directVoice?.publicUrl) {
               audioPreviewUrl = directVoice.publicUrl;
+              uploadedStoragePath = directVoice.storagePath;
+              uploadedStorageBucket = directVoice.storageBucket;
             }
           } catch {
             // Fall through to compact inline audio fallback
@@ -4462,8 +4627,10 @@ export function ChatWorkspace() {
         text: '',
         messageType: 'voice',
         mediaName: '',
-        mediaMimeType: blob.type || 'audio/webm',
+        mediaMimeType: realVoiceMime,
         mediaPreviewData: audioPreviewUrl,
+        ...(uploadedStoragePath ? { storagePath: uploadedStoragePath } : {}),
+        ...(uploadedStorageBucket ? { storageBucket: uploadedStorageBucket } : {}),
         burnAfterSeconds: burnAfterSeconds > 0 ? burnAfterSeconds : undefined,
       });
       if (previewUrlToRevoke) {
@@ -4528,6 +4695,13 @@ export function ChatWorkspace() {
     setRecording(false);
     try {
       if (rec.state !== 'inactive') {
+        if (typeof rec.requestData === 'function' && rec.state === 'recording') {
+          try {
+            rec.requestData();
+          } catch {
+            // ignore if recorder does not support requestData right before stop
+          }
+        }
         rec.stop();
       }
     } catch {
@@ -4625,9 +4799,12 @@ export function ChatWorkspace() {
           audioChunksRef.current = [];
           return;
         }
-        const resolvedMime = recorder.mimeType || preferredMime || 'audio/webm';
+        const resolvedMime = normalizeAudioMimeType(recorder.mimeType || preferredMime || 'audio/webm');
         const blob = new Blob(audioChunksRef.current, { type: resolvedMime });
-        if (blob.size === 0) return;
+        if (blob.size <= 0) {
+          setChatActionError('Recording was empty. Please hold the mic slightly longer and try again.');
+          return;
+        }
         if (shouldAutoSend) {
           void sendRecordedVoiceBlob(blob);
           return;
@@ -4776,30 +4953,69 @@ export function ChatWorkspace() {
   };
 
   const handleDecryptMessage = async (msg: ChatMessage) => {
-    if (!msg.encryptedPayload) return;
-    try {
-      const myUid = supabaseUser?.id || userProfile?.uid || '';
-      const chatDoc = directChats.find((c) => c.chatId === msg.chatId);
-      const peerUid = chatDoc?.participantIds.find((id) => id !== myUid);
-      const remoteKey = peerUid ? await fetchPeerPublicKeyFromSupabase(peerUid) : null;
-      const peerPubKey =
-        remoteKey?.publicKeyBase64 ||
-        (peerUid ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey : undefined);
-      const decrypted = await decryptE2eeMessageEnvelope({
-        encryptedPayload: msg.encryptedPayload,
+    if (msg.messageType === 'location' || msg.msgType === 'location' || parsePkLocationPayload(msg.originalText || '', msg)) {
+      return;
+    }
+    const cipherPayload =
+      msg.encryptedPayload ||
+      (isEncryptedEnvelopeText(msg.originalText) ? msg.originalText : '') ||
+      (isEncryptedEnvelopeText(msg.content) ? msg.content : '') ||
+      '';
+    if (!cipherPayload) return;
+    if (isMessageDecryptUnrecoverable(msg.chatId, msg.messageId)) {
+      const fallbackPlain = resolveChatMessagePlainText(msg) || ENCRYPTED_FALLBACK_PLACEHOLDER;
+      setDecryptedCache((prev) =>
+        prev[msg.messageId] ? prev : { ...prev, [msg.messageId]: fallbackPlain }
+      );
+      return;
+    }
+    const myUid = supabaseUser?.id || userProfile?.uid || '';
+    const chatDoc = directChats.find((c) => c.chatId === msg.chatId);
+    const peerUid = chatDoc?.participantIds.find((id) => id !== myUid);
+    const dirPubKey = peerUid
+      ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
+      : undefined;
+    const attemptDecrypt = async (forceRefreshPeerKey: boolean) => {
+      const remoteKey = peerUid
+        ? await fetchPeerPublicKeyFromSupabase(peerUid, forceRefreshPeerKey)
+        : null;
+      return decryptE2eeMessageEnvelope({
+        encryptedPayload: cipherPayload,
         iv: msg.iv,
         chatId: msg.chatId,
-        peerPublicKeyBase64: peerPubKey,
+        peerPublicKeyBase64: remoteKey?.publicKeyBase64 || dirPubKey,
       });
-      setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: decrypted.text }));
-    } catch {
-      if (msg.originalText && msg.originalText.trim().length > 0) {
-        setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: msg.originalText }));
-      } else {
-        setChatActionError(
-          'This encrypted message was locked with a different device key and cannot be decrypted on this device.'
-        );
+    };
+    try {
+      let decrypted;
+      try {
+        decrypted = await attemptDecrypt(false);
+      } catch (firstErr) {
+        const firstReason = getDecryptErrorReason(firstErr);
+        if (
+          peerUid &&
+          isUserKeysRemoteAvailable() &&
+          (firstReason === 'auth_mismatch' || firstReason === 'key_missing')
+        ) {
+          decrypted = await attemptDecrypt(true);
+        } else {
+          throw firstErr;
+        }
       }
+      const safeDecrypted = sanitizeVisibleChatText(decrypted.text);
+      const fallbackPlain = resolveChatMessagePlainText(msg);
+      const nextText = safeDecrypted.trim().length > 0 ? safeDecrypted : fallbackPlain;
+      if (nextText) {
+        setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: nextText }));
+      }
+    } catch (decErr) {
+      const reason = getDecryptErrorReason(decErr);
+      if (reason === 'auth_mismatch' || reason === 'malformed_payload' || reason === 'iv_missing') {
+        markMessageDecryptUnrecoverable(msg.chatId, msg.messageId, reason);
+      }
+      // Never fall back to or cache raw ciphertext on decrypt failure
+      const fallbackPlain = resolveChatMessagePlainText(msg) || ENCRYPTED_FALLBACK_PLACEHOLDER;
+      setDecryptedCache((prev) => ({ ...prev, [msg.messageId]: fallbackPlain }));
     }
   };
 
@@ -7524,8 +7740,8 @@ export function ChatWorkspace() {
                               (chat.lastSenderId === userProfile?.uid ||
                                 (Boolean(supabaseUser?.id) && chat.lastSenderId === supabaseUser?.id)) && (
                                 latestChatMessage?.deliveryStatus === 'sending' ? (
-                                  <Loader2
-                                    className="w-3 h-3 text-[#0284C7] animate-spin shrink-0"
+                                  <Clock
+                                    className="w-3 h-3 text-[#667781] dark:text-[#8696A0] shrink-0"
                                     aria-label="Sending"
                                   />
                                 ) : (
@@ -7558,10 +7774,17 @@ export function ChatWorkspace() {
                                 `🎬 Video${chat.lastMessage ? ` · ${chat.lastMessage}` : ''}`
                               ) : isSafeScannedDocument ? (
                                 `📄 ${latestChatMessage?.mediaName || 'Document'}`
+                              ) : latestChatMessage?.messageType === 'location' ||
+                                  latestChatMessage?.msgType === 'location' ||
+                                  (typeof latestChatMessage?.lat === 'number' &&
+                                    typeof latestChatMessage?.lng === 'number') ? (
+                                '📍 Location'
                               ) : chat.lastMessage === 'Online' && partner.isOnline ? (
                                 <span className="font-medium text-[#0284C7] dark:text-[#38BDF8]">
                                   Online
                                 </span>
+                              ) : isEncryptedEnvelopeText(chat.lastMessage) ? (
+                                '🔒 Encrypted message'
                               ) : (
                                 chat.lastMessage || 'Ready for encrypted messaging'
                               )}
@@ -7749,8 +7972,8 @@ export function ChatWorkspace() {
             }
             userId={userProfile?.uid}
             userName={userProfile?.fullName}
-            onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
-              sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
+            onShareLocationToChat={({ lat, lng, accuracy, mode, label, expiresAtMs }) =>
+              sendLocationToChat(mode, { lat, lng, accuracy, label, expiresAtMs })
             }
           />
         </SafeRenderBoundary>
@@ -7912,9 +8135,8 @@ export function ChatWorkspace() {
             >
               <ArrowLeft className="w-[21px] h-[21px]" />
             </button>
-            <button
-              type="button"
-              onClick={() => {
+            {(() => {
+              const openHeaderContactInfo = () => {
                 const matchedContact = activePartner?.uid
                   ? contacts.find((c) => c.contactUid === activePartner.uid)
                   : undefined;
@@ -7933,42 +8155,59 @@ export function ChatWorkspace() {
                   memberCount: Array.isArray(activeGroupChat?.memberIds) ? activeGroupChat.memberIds.length : 1,
                   fromChatHeader: true,
                 });
-              }}
-              className="flex items-center gap-2.5 min-w-0 text-left rounded-xl py-0.5 pr-1 hover:bg-white/10 transition-colors"
-              aria-label="View contact info"
-            >
-              <UserAvatar
-                src={activePartner?.avatar}
-                name={currentTitle}
-                isGroup={isGroup}
-                blocked={activePartner?.blocked}
-                size="sm"
-                className="!w-[40px] !h-[40px] border-white/40"
-              />
-              <div className="min-w-0">
-                <div className="flex items-center gap-1.5">
-                  <h1 className="text-[16px] font-semibold text-white truncate leading-tight">
-                    {currentTitle}
-                  </h1>
-                  {!isGroup && activeDirectChat?.e2eeEnabled && (
+              };
+              return (
+                <div className="flex items-center gap-2.5 min-w-0 rounded-xl py-0.5 pr-1 hover:bg-white/10 transition-colors">
+                  <button
+                    type="button"
+                    onClick={openHeaderContactInfo}
+                    className="shrink-0 rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                    aria-label="View contact info"
+                  >
+                    <UserAvatar
+                      src={activePartner?.avatar}
+                      name={currentTitle}
+                      isGroup={isGroup}
+                      blocked={activePartner?.blocked}
+                      size="sm"
+                      className="!w-[40px] !h-[40px] border-white/40"
+                    />
+                  </button>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={openHeaderContactInfo}
+                        className="min-w-0 text-left rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
+                        aria-label="View contact info"
+                      >
+                        <span className="block text-[16px] font-semibold text-white truncate leading-tight">
+                          {currentTitle}
+                        </span>
+                      </button>
+                      {!isGroup && activeDirectChat?.e2eeEnabled && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowSafetyNumberModal(true);
+                          }}
+                          title="End-to-End Encrypted — Tap to verify Safety Number"
+                          aria-label="Verify Safety Number"
+                          className="inline-flex shrink-0 p-0.5 rounded hover:bg-white/15 transition-colors"
+                        >
+                          <Lock className="w-3 h-3 text-white/90" />
+                        </button>
+                      )}
+                      {currentChatId && mutedChatIds.includes(currentChatId) && (
+                        <BellOff className="w-3.5 h-3.5 text-white/85 shrink-0" />
+                      )}
+                    </div>
                     <button
                       type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setShowSafetyNumberModal(true);
-                      }}
-                      title="End-to-End Encrypted — Tap to verify Safety Number"
-                      aria-label="Verify Safety Number"
-                      className="inline-flex shrink-0 p-0.5 rounded hover:bg-white/15 transition-colors"
+                      onClick={openHeaderContactInfo}
+                      className="text-[12px] truncate flex items-center gap-1.5 leading-tight mt-0.5 text-left max-w-full rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/80"
                     >
-                      <Lock className="w-3 h-3 text-white/90" />
-                    </button>
-                  )}
-                  {currentChatId && mutedChatIds.includes(currentChatId) && (
-                    <BellOff className="w-3.5 h-3.5 text-white/85 shrink-0" />
-                  )}
-                </div>
-                <p className="text-[12px] truncate flex items-center gap-1.5 leading-tight mt-0.5">
                   {(() => {
                     const liveAct =
                       currentChatId && chatActivities && typeof chatActivities === 'object'
@@ -8044,9 +8283,11 @@ export function ChatWorkspace() {
                       </span>
                     );
                   })()}
-                </p>
-              </div>
-            </button>
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -9027,9 +9268,10 @@ export function ChatWorkspace() {
                 const voiceCacheKey = `${msg.messageId}::${myTargetLang.toLowerCase()}`;
                 const showOrig = showOriginalMap[msg.messageId] ?? globalShowOriginal;
                 const decryptedText = decryptedCache[msg.messageId];
+                const resolvedPlainFallback = resolveChatMessagePlainText(msg, decryptedText);
                 const rawOriginal = msg.edited
-                  ? msg.originalText
-                  : msgMeta?.editedText || decryptedText || msg.originalText;
+                  ? resolveChatMessagePlainText(msg)
+                  : msgMeta?.editedText || resolvedPlainFallback;
                 const themeNotice = !isDeleted ? parseThemeNoticeMessage(rawOriginal) : null;
                 const dateSeparatorEl = showDateSeparator ? (
                   <div
@@ -9111,7 +9353,7 @@ export function ChatWorkspace() {
                   msg.messageType !== 'image' &&
                   msg.messageType !== 'video' &&
                   msg.messageType !== 'document' &&
-                  !parsePkLocationPayload(baseOriginal)
+                  !parsePkLocationPayload(baseOriginal, msg)
                     ? extractSmallEmojiMessage(displayedText) || extractSmallEmojiMessage(baseOriginal)
                     : null;
                 const detectedOccasionForBubble =
@@ -9123,8 +9365,14 @@ export function ChatWorkspace() {
                   msg.messageType !== 'image' &&
                   msg.messageType !== 'video' &&
                   msg.messageType !== 'document' &&
-                  !parsePkLocationPayload(baseOriginal)
-                    ? detectKeyOccasion(baseOriginal, msg.occasionKey) ||
+                  !parsePkLocationPayload(baseOriginal, msg)
+                    ? resolveGreetingOccasionFromEffect(msg.effect) ||
+                      resolveGreetingOccasionFromEffect(
+                        msg.metadata && typeof msg.metadata === 'object'
+                          ? msg.metadata.effect
+                          : undefined
+                      ) ||
+                      detectKeyOccasion(baseOriginal, msg.occasionKey) ||
                       detectKeyOccasion(displayedText, msg.occasionKey)
                     : null;
                 const isStandaloneEmojiBubble = Boolean(
@@ -9164,11 +9412,11 @@ export function ChatWorkspace() {
                     </span>
                   ) : msg.deliveryStatus === 'sending' ? (
                     <span
-                      className="inline-flex items-center gap-0.5 text-[10px] text-[#0284C7] dark:text-[#38BDF8] font-semibold"
+                      className="inline-flex items-center gap-0.5 text-[10px] text-[#667781] dark:text-[#8696A0] font-semibold"
                       title="Sending..."
                       aria-label="Sending message"
                     >
-                      <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                      <Clock className="w-3 h-3 shrink-0" />
                     </span>
                   ) : (
                     <PkReadReceiptTick
@@ -9723,6 +9971,9 @@ export function ChatWorkspace() {
                           <WhatsAppVoiceNoteBubble
                             messageId={msg.messageId}
                             src={typeof msg.mediaPreviewData === 'string' ? msg.mediaPreviewData : ''}
+                            audioUrl={msg.audioUrl || msg.mediaPreviewData}
+                            storagePath={msg.storagePath}
+                            storageBucket={msg.storageBucket}
                             mimeType={msg.mediaMimeType}
                             isMine={isMine}
                             originalText={baseOriginal}
@@ -9730,13 +9981,15 @@ export function ChatWorkspace() {
                             targetLanguageName={myTargetLangName}
                             autoTranslateIncoming={
                               !isMine &&
+                              msg.deliveryStatus !== 'sending' &&
+                              !String(msg.mediaPreviewData || '').startsWith('blob:') &&
                               (languagePref?.voiceTranslationEnabled ?? true) &&
                               !intentionalDataOff
                             }
                             cachedTranslation={translatedObj}
                             showOriginalPref={showOrig}
                             translatingExternal={Boolean(voiceTranslationPendingKeys[voiceCacheKey])}
-                            translationErrorExternal={voiceTranslationErrors[voiceCacheKey] || null}
+                            translationErrorExternal={null}
                             onRequestTranslate={async (force) => {
                               await translateVoiceMessage({
                                 message: msg,
@@ -9924,7 +10177,7 @@ export function ChatWorkspace() {
                             </div>
                           );
                         }
-                        const locPayload = parsePkLocationPayload(baseOriginal);
+                        const locPayload = parsePkLocationPayload(baseOriginal, msg);
                         if (locPayload) {
                           const effectiveLiveExpiryMs =
                             locPayload.mode === 'live_8h'
@@ -9941,6 +10194,8 @@ export function ChatWorkspace() {
                           ) {
                             return null;
                           }
+                          const mapsLink =
+                            locPayload.mapsUrl || buildStandardGoogleMapsUrl(locPayload.lat, locPayload.lng);
                           return (
                             <div className="min-w-[235px] max-w-[310px] p-3 rounded-xl bg-[#0b141a] text-white border border-[#38bdf8]/60 space-y-2">
                               <div className="flex items-center justify-between gap-2">
@@ -9952,7 +10207,7 @@ export function ChatWorkspace() {
                                   )}
                                   <span>
                                     {locPayload.mode === 'live_8h'
-                                      ? 'Live Location (8h)'
+                                      ? 'Live Location'
                                       : 'Shared GPS Location'}
                                   </span>
                                 </span>
@@ -9962,16 +10217,21 @@ export function ChatWorkspace() {
                                   </span>
                                 )}
                               </div>
-                              <PkOsmMap
-                                lat={locPayload.lat}
-                                lng={locPayload.lng}
-                                mode={locPayload.mode === 'live_8h' ? 'live' : 'pin'}
-                                heightClass="h-36"
-                                interactive={false}
-                              />
+                              <div className="rounded-lg overflow-hidden border border-[#38bdf8]/40 bg-slate-900">
+                                <PkOsmMap
+                                  lat={locPayload.lat}
+                                  lng={locPayload.lng}
+                                  accuracyMeters={locPayload.accuracy}
+                                  label={locPayload.label}
+                                  mode={locPayload.mode === 'live_8h' ? 'live' : 'pin'}
+                                  heightClass="h-40"
+                                  interactive={true}
+                                />
+                              </div>
                               <p className="text-xs text-slate-200">{locPayload.label}</p>
                               <p className="text-[11px] font-mono text-[#8696a0] tabular-nums">
                                 Lat {locPayload.lat.toFixed(5)} · Lng {locPayload.lng.toFixed(5)}
+                                {typeof locPayload.accuracy === 'number' ? ` · ±${locPayload.accuracy}m` : ''}
                               </p>
                               <div className="flex flex-wrap gap-2 pt-1">
                                 <button
@@ -9991,12 +10251,21 @@ export function ChatWorkspace() {
                                   <span>Live Map</span>
                                 </button>
                                 <a
-                                  href={buildGoogleMapsUrl(locPayload.lat, locPayload.lng)}
+                                  href={mapsLink}
                                   target="_blank"
                                   rel="noopener noreferrer"
                                   className="px-2.5 py-1.5 rounded-lg bg-[#202c33] hover:bg-[#2a3942] border border-[#38bdf8]/40 text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1"
                                 >
-                                  <span>Open in Google Maps</span>
+                                  <span>Google Maps</span>
+                                  <ExternalLink className="w-3 h-3 shrink-0" />
+                                </a>
+                                <a
+                                  href={`https://www.openstreetmap.org/?mlat=${locPayload.lat.toFixed(6)}&mlon=${locPayload.lng.toFixed(6)}#map=16/${locPayload.lat.toFixed(6)}/${locPayload.lng.toFixed(6)}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#202c33] hover:bg-[#2a3942] border border-[#38bdf8]/40 text-sky-200 text-[11px] font-semibold inline-flex items-center gap-1"
+                                >
+                                  <span>Map Preview</span>
                                   <ExternalLink className="w-3 h-3 shrink-0" />
                                 </a>
                               </div>
@@ -10133,11 +10402,44 @@ export function ChatWorkspace() {
                             </div>
                           );
                         }
+                        const safeBubbleText =
+                          displayedText && displayedText.trim().length > 0 && !isEncryptedEnvelopeText(displayedText)
+                            ? displayedText
+                            : resolveChatMessagePlainText(msg, decryptedText);
+                        const hasVisibleBody = safeBubbleText.trim().length > 0;
+                        const hasLocationMeta = Boolean(parsePkLocationPayload(baseOriginal, msg));
+                        if (hasLocationMeta) {
+                          return null;
+                        }
+                        const isEncryptedPlaceholder =
+                          !hasVisibleBody &&
+                          msg.messageType !== 'location' &&
+                          msg.msgType !== 'location' &&
+                          Boolean(
+                            msg.e2eeEnabled ||
+                              msg.encryptedPayload ||
+                              isEncryptedEnvelopeText(msg.originalText) ||
+                              isEncryptedEnvelopeText(msg.content)
+                          );
+                        if (!hasVisibleBody && !isEncryptedPlaceholder && msg.messageType !== 'text') {
+                          return null;
+                        }
                         return (
                           <div className={isVoiceBubbleWithIntegratedMeta ? 'mt-1.5 pt-1 border-t border-sky-900/10 dark:border-white/10 space-y-1' : 'space-y-1'}>
-                            <p className="text-[14.5px] leading-[1.42] whitespace-pre-wrap break-words">
-                              {displayedText}
-                            </p>
+                            {hasVisibleBody ? (
+                              <p className="text-[14.5px] leading-[1.42] whitespace-pre-wrap break-words">
+                                {safeBubbleText}
+                              </p>
+                            ) : isEncryptedPlaceholder ? (
+                              <p className="inline-flex items-center gap-1.5 text-[13px] italic text-[#475569] dark:text-sky-200/80">
+                                <Lock className="w-3.5 h-3.5 shrink-0 text-[#0284C7] dark:text-[#38BDF8]" />
+                                <span>Encrypted message</span>
+                              </p>
+                            ) : (
+                              <p className="text-[13px] italic text-[#475569] dark:text-sky-200/75">
+                                Message unavailable
+                              </p>
+                            )}
                           </div>
                         );
                       })()}
@@ -12468,8 +12770,8 @@ export function ChatWorkspace() {
           }
           userId={userProfile?.uid}
           userName={userProfile?.fullName}
-          onShareLocationToChat={({ lat, lng, mode, label, expiresAtMs }) =>
-            sendLocationToChat(mode, { lat, lng, label, expiresAtMs })
+          onShareLocationToChat={({ lat, lng, accuracy, mode, label, expiresAtMs }) =>
+            sendLocationToChat(mode, { lat, lng, accuracy, label, expiresAtMs })
           }
         />
       </SafeRenderBoundary>

@@ -63,6 +63,25 @@ export function clearLocalTurnConfig(): void {
   }
 }
 
+export function parseTurnUrlsEnv(raw?: string): string[] {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) {
+        return parsed.map((v) => String(v || '').trim()).filter(Boolean);
+      }
+    } catch {
+      // Fall through to delimiter split
+    }
+  }
+  return trimmed
+    .split(/[\s,;]+/)
+    .map((u) => u.trim())
+    .filter(Boolean);
+}
+
 function readTurnEnv(
   overrideEnv?: Record<string, string | undefined>
 ): Record<string, string | undefined> {
@@ -71,7 +90,10 @@ function readTurnEnv(
     (import.meta as unknown as { env?: Record<string, string | undefined> }).env || {};
   const remoteTurn = getRemoteTurnConfig();
   const localTurn = readLocalTurnConfig();
+  const turnUrls =
+    metaEnv.VITE_TURN_URLS || metaEnv.VITE_TURN_URL || localTurn.url || remoteTurn.turnUrl || undefined;
   return {
+    VITE_TURN_URLS: turnUrls,
     VITE_TURN_URL: metaEnv.VITE_TURN_URL || localTurn.url || remoteTurn.turnUrl || undefined,
     VITE_TURN_USERNAME:
       metaEnv.VITE_TURN_USERNAME || localTurn.username || remoteTurn.turnUsername || undefined,
@@ -117,18 +139,22 @@ export function buildRtcIceServers(
   ];
 
   const env = readTurnEnv(overrideEnv);
-  const turnUrl = env.VITE_TURN_URL?.trim();
-  const turnUsername = env.VITE_TURN_USERNAME?.trim();
+  const rawTurnUrls =
+    overrideEnv?.VITE_TURN_URLS?.trim() ||
+    overrideEnv?.VITE_TURN_URL?.trim() ||
+    env.VITE_TURN_URLS?.trim() ||
+    env.VITE_TURN_URL?.trim();
+  const turnUsername = overrideEnv?.VITE_TURN_USERNAME?.trim() || env.VITE_TURN_USERNAME?.trim();
   const turnCredential = overrideEnv?.VITE_TURN_CREDENTIAL?.trim() || env.VITE_TURN_CREDENTIAL?.trim();
 
-  if (turnUrl && turnCredential) {
-    const urls = expandTurnTransportUrls(turnUrl.split(','));
+  if (rawTurnUrls) {
+    const urls = expandTurnTransportUrls(parseTurnUrlsEnv(rawTurnUrls));
     if (urls.length > 0) {
       const turnEntry: RTCIceServer = {
         urls: urls.length === 1 ? urls[0] : urls,
       };
       if (turnUsername) turnEntry.username = turnUsername;
-      turnEntry.credential = turnCredential;
+      if (turnCredential) turnEntry.credential = turnCredential;
       iceServers.push(turnEntry);
     }
   }
@@ -165,24 +191,50 @@ export function clearServerIceCache(): void {
   cachedServerIceServers = null;
 }
 
+export function rtcConfigurationHasTurnRelay(config: RTCConfiguration): boolean {
+  const servers = Array.isArray(config?.iceServers) ? config.iceServers : [];
+  return servers.some((s) => {
+    const list = Array.isArray(s.urls) ? s.urls : [s.urls];
+    return list.some((u) => /^turns?:/i.test(String(u || '')));
+  });
+}
+
+export interface RtcConfigFetchResult {
+  config: RTCConfiguration;
+  hasTurnRelay: boolean;
+  serverFetchFailed: boolean;
+  source: 'server' | 'cache' | 'fallback';
+}
+
 /**
  * Fetches server-provisioned WebRTC ICE/TURN configuration from `/api/webrtc/ice-servers`
- * (ephemeral TURN HMAC credentials generated strictly on the server over UDP/TCP/TLS)
- * with retry backoff and merges with built-in STUN configuration.
+ * and reports whether a TURN relay is actually configured and whether the server fetch failed.
  */
-export async function fetchServerRtcPeerConfiguration(
+export async function fetchServerRtcPeerConfigurationWithStatus(
   overrideEnv?: Record<string, string | undefined>
-): Promise<RTCConfiguration> {
+): Promise<RtcConfigFetchResult> {
   const baseConfig = buildRtcPeerConfiguration(overrideEnv);
+  const baseHasTurn = rtcConfigurationHasTurnRelay(baseConfig);
   if (overrideEnv || isStaticHostedWithoutApi() || typeof fetch !== 'function') {
-    return baseConfig;
+    return {
+      config: baseConfig,
+      hasTurnRelay: baseHasTurn,
+      serverFetchFailed: false,
+      source: 'fallback',
+    };
   }
 
   const now = Date.now();
   if (cachedServerIceServers && now - cachedServerIceServers.fetchedAtMs < SERVER_ICE_CACHE_TTL_MS) {
-    return {
+    const cachedConfig: RTCConfiguration = {
       ...baseConfig,
       iceServers: cachedServerIceServers.servers,
+    };
+    return {
+      config: cachedConfig,
+      hasTurnRelay: rtcConfigurationHasTurnRelay(cachedConfig),
+      serverFetchFailed: false,
+      source: 'cache',
     };
   }
 
@@ -200,6 +252,7 @@ export async function fetchServerRtcPeerConfiguration(
     // Non-fatal: ICE config request still works with STUN fallback
   }
 
+  let lastFetchFailed = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const controller = new AbortController();
@@ -215,13 +268,19 @@ export async function fetchServerRtcPeerConfiguration(
         globalThis.clearTimeout(timer);
       }
       if (!res.ok) {
+        lastFetchFailed = true;
         if (attempt === 0 && res.status >= 500) {
           await new Promise((r) => globalThis.setTimeout(r, 300));
           continue;
         }
-        return baseConfig;
+        return {
+          config: baseConfig,
+          hasTurnRelay: baseHasTurn,
+          serverFetchFailed: true,
+          source: 'fallback',
+        };
       }
-      const data = (await res.json()) as { iceServers?: RTCIceServer[] };
+      const data = (await res.json()) as { iceServers?: RTCIceServer[]; hasTurnRelay?: boolean };
       if (Array.isArray(data.iceServers) && data.iceServers.length > 0) {
         const merged: RTCIceServer[] = [...data.iceServers];
         for (const localServer of baseConfig.iceServers || []) {
@@ -231,20 +290,45 @@ export async function fetchServerRtcPeerConfiguration(
           }
         }
         cachedServerIceServers = { servers: merged, fetchedAtMs: Date.now() };
-        return {
+        const serverConfig: RTCConfiguration = {
           ...baseConfig,
           iceServers: merged,
+        };
+        const hasTurn = Boolean(data.hasTurnRelay) || rtcConfigurationHasTurnRelay(serverConfig);
+        return {
+          config: serverConfig,
+          hasTurnRelay: hasTurn,
+          serverFetchFailed: false,
+          source: 'server',
         };
       }
       break;
     } catch {
+      lastFetchFailed = true;
       if (attempt === 0) {
         await new Promise((r) => globalThis.setTimeout(r, 300));
         continue;
       }
     }
   }
-  return baseConfig;
+  return {
+    config: baseConfig,
+    hasTurnRelay: baseHasTurn,
+    serverFetchFailed: lastFetchFailed,
+    source: 'fallback',
+  };
+}
+
+/**
+ * Fetches server-provisioned WebRTC ICE/TURN configuration from `/api/webrtc/ice-servers`
+ * (ephemeral TURN HMAC credentials generated strictly on the server over UDP/TCP/TLS)
+ * with retry backoff and merges with built-in STUN configuration.
+ */
+export async function fetchServerRtcPeerConfiguration(
+  overrideEnv?: Record<string, string | undefined>
+): Promise<RTCConfiguration> {
+  const result = await fetchServerRtcPeerConfigurationWithStatus(overrideEnv);
+  return result.config;
 }
 
 export function waitForIceGatheringComplete(

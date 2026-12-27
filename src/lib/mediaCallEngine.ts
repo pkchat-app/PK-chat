@@ -412,32 +412,159 @@ export function stopAndReleaseMediaStream(
   }
 }
 
+export type PeerFailureReason = 'ice_failed' | 'turn_unavailable' | 'max_attempts';
+
+export interface PeerDiagnostics {
+  iceConnectionState: string;
+  connectionState: string;
+  signalingState: string;
+  selectedCandidatePairState?: string;
+  localCandidateType?: string;
+  remoteCandidateType?: string;
+  localProtocol?: string;
+  remoteProtocol?: string;
+  candidateTypesSeen: string[];
+}
+
+/**
+ * Safely collects non-secret WebRTC connection diagnostics (`iceConnectionState`,
+ * `signalingState`, and `selectedCandidatePair` type such as relay/srflx/host).
+ */
+export async function collectPeerDiagnostics(
+  pc: RTCPeerConnection | null
+): Promise<PeerDiagnostics> {
+  if (!pc) {
+    return {
+      iceConnectionState: 'none',
+      connectionState: 'none',
+      signalingState: 'none',
+      candidateTypesSeen: [],
+    };
+  }
+  const base: PeerDiagnostics = {
+    iceConnectionState: pc.iceConnectionState || 'unknown',
+    connectionState: pc.connectionState || 'unknown',
+    signalingState: pc.signalingState || 'unknown',
+    candidateTypesSeen: [],
+  };
+  if (typeof pc.getStats !== 'function') return base;
+  try {
+    const stats = await pc.getStats();
+    const localCandidates = new Map<string, { candidateType?: string; protocol?: string }>();
+    const remoteCandidates = new Map<string, { candidateType?: string; protocol?: string }>();
+    const typesSeen = new Set<string>();
+    let selectedPair: {
+      state?: string;
+      localCandidateId?: string;
+      remoteCandidateId?: string;
+      nominated?: boolean;
+    } | null = null;
+
+    stats.forEach((report) => {
+      if (report.type === 'local-candidate') {
+        const cand = report as { id: string; candidateType?: string; protocol?: string };
+        localCandidates.set(cand.id, {
+          candidateType: cand.candidateType,
+          protocol: cand.protocol,
+        });
+        if (cand.candidateType) typesSeen.add(cand.candidateType);
+      } else if (report.type === 'remote-candidate') {
+        const cand = report as { id: string; candidateType?: string; protocol?: string };
+        remoteCandidates.set(cand.id, {
+          candidateType: cand.candidateType,
+          protocol: cand.protocol,
+        });
+        if (cand.candidateType) typesSeen.add(cand.candidateType);
+      } else if (report.type === 'candidate-pair') {
+        const pair = report as {
+          state?: string;
+          selected?: boolean;
+          nominated?: boolean;
+          localCandidateId?: string;
+          remoteCandidateId?: string;
+        };
+        if (pair.selected) {
+          selectedPair = pair;
+        } else if (!selectedPair && pair.nominated && pair.state === 'succeeded') {
+          selectedPair = pair;
+        }
+      } else if (report.type === 'transport' && !selectedPair) {
+        const transport = report as { selectedCandidatePairId?: string };
+        if (transport.selectedCandidatePairId) {
+          const found = stats.get(transport.selectedCandidatePairId) as
+            | {
+                state?: string;
+                localCandidateId?: string;
+                remoteCandidateId?: string;
+                nominated?: boolean;
+              }
+            | undefined;
+          if (found) selectedPair = found;
+        }
+      }
+    });
+
+    base.candidateTypesSeen = Array.from(typesSeen);
+    const chosen = selectedPair as {
+      state?: string;
+      localCandidateId?: string;
+      remoteCandidateId?: string;
+    } | null;
+    if (chosen) {
+      base.selectedCandidatePairState = chosen.state;
+      const local = chosen.localCandidateId
+        ? localCandidates.get(chosen.localCandidateId)
+        : undefined;
+      const remote = chosen.remoteCandidateId
+        ? remoteCandidates.get(chosen.remoteCandidateId)
+        : undefined;
+      if (local?.candidateType) base.localCandidateType = local.candidateType;
+      if (local?.protocol) base.localProtocol = local.protocol;
+      if (remote?.candidateType) base.remoteCandidateType = remote.candidateType;
+      if (remote?.protocol) base.remoteProtocol = remote.protocol;
+    }
+  } catch {
+    // Non-fatal: browser may have closed peer stats concurrently
+  }
+  return base;
+}
+
 export interface PeerAutoReconnectCallbacks {
   onConnected?: () => void;
   onReconnecting?: (attempt: number, maxAttempts: number) => void;
   onReconnected?: () => void;
-  onPermanentFailure?: () => void;
+  onPermanentFailure?: (reason: PeerFailureReason) => void;
   onIceRestartOffer?: (offerSdp: string) => void;
   maxAttempts?: number;
   disconnectGraceMs?: number;
   reconnectStallTimeoutMs?: number;
+  hasTurnRelay?: boolean;
+  turnConfigFailed?: boolean;
+  allowInitialIceRestart?: boolean;
+  maxIceRestartOffers?: number;
 }
 
 /**
  * Monitors an RTCPeerConnection for brief network drops ('disconnected' / 'failed')
  * and Wi-Fi <-> 4G/5G network interface switches, automatically triggering pc.restartIce()
- * and optional ICE-restart SDP renegotiation with bounded retries and stall recovery.
- * Returns a detach() function to cleanly remove all listeners and cancel timers on call end.
+ * and bounded ICE-restart SDP renegotiation. Stops cleanly after the allowed attempt limit
+ * (or after a single ICE restart when TURN/ICE config failed) instead of looping silently.
  */
 export function attachPeerAutoReconnect(
   pc: RTCPeerConnection,
   callbacks: PeerAutoReconnectCallbacks = {}
 ): () => void {
-  const maxAttempts = callbacks.maxAttempts ?? 4;
+  const hasTurnRelay = callbacks.hasTurnRelay ?? true;
+  const turnConfigFailed = callbacks.turnConfigFailed ?? false;
+  const maxAttempts = callbacks.maxAttempts ?? (turnConfigFailed ? 1 : 4);
+  const allowInitialIceRestart = callbacks.allowInitialIceRestart ?? true;
+  const maxIceRestartOffers =
+    callbacks.maxIceRestartOffers ?? (!hasTurnRelay || turnConfigFailed ? 1 : 2);
   const disconnectGraceMs = callbacks.disconnectGraceMs ?? 2000;
   const reconnectStallTimeoutMs = callbacks.reconnectStallTimeoutMs ?? 12000;
 
   let attempts = 0;
+  let iceRestartOffersSent = 0;
   let wasConnectedOnce = false;
   let disconnectTimer: number | null = null;
   let networkSwitchTimer: number | null = null;
@@ -461,15 +588,28 @@ export function attachPeerAutoReconnect(
     }
   };
 
+  const failPermanently = (reason: PeerFailureReason) => {
+    if (detached || permanentlyFailed) return;
+    permanentlyFailed = true;
+    clearTimer();
+    void collectPeerDiagnostics(pc).then((diag) => {
+      console.warn('[PKCHAT WebRTC] Permanent failure:', reason, diag);
+    });
+    callbacks.onPermanentFailure?.(reason);
+  };
+
   const triggerRestart = (reason: 'ice_drop' | 'network_switch' = 'ice_drop') => {
     if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
     if (reason === 'ice_drop' && attempts >= maxAttempts) {
-      permanentlyFailed = true;
-      clearTimer();
-      callbacks.onPermanentFailure?.();
+      const failureReason: PeerFailureReason =
+        turnConfigFailed || !hasTurnRelay ? 'turn_unavailable' : 'max_attempts';
+      failPermanently(failureReason);
       return;
     }
     attempts = Math.min(maxAttempts, attempts + 1);
+    console.warn(
+      `[PKCHAT WebRTC] ICE restart attempt ${attempts}/${maxAttempts} (ice=${pc.iceConnectionState}, conn=${pc.connectionState}, sig=${pc.signalingState}, turn=${hasTurnRelay}, turnErr=${turnConfigFailed})`
+    );
     callbacks.onReconnecting?.(attempts, maxAttempts);
 
     if (reconnectWatchdogTimer !== null) {
@@ -489,15 +629,16 @@ export function attachPeerAutoReconnect(
       if (typeof pc.restartIce === 'function') {
         pc.restartIce();
       }
-      // If peer connection is stable and caller/callee provided an ICE-restart offer publisher,
-      // generate a fresh iceRestart SDP offer so 4G/5G <-> Wi-Fi IP changes renegotiate seamlessly.
+      const canOfferRestart = wasConnectedOnce || allowInitialIceRestart;
       if (
         callbacks.onIceRestartOffer &&
         !restartingSdp &&
-        pc.signalingState === 'stable' &&
-        wasConnectedOnce
+        canOfferRestart &&
+        iceRestartOffersSent < maxIceRestartOffers &&
+        pc.signalingState === 'stable'
       ) {
         restartingSdp = true;
+        iceRestartOffersSent += 1;
         void pc
           .createOffer({ iceRestart: true })
           .then(async (offer) => {
@@ -508,8 +649,8 @@ export function attachPeerAutoReconnect(
               callbacks.onIceRestartOffer?.(sdp);
             }
           })
-          .catch(() => {
-            // Non-fatal: trickle ICE restart candidates still run
+          .catch((err) => {
+            console.warn('[PKCHAT WebRTC] ICE restart offer failed:', err instanceof Error ? err.message : String(err));
           })
           .finally(() => {
             restartingSdp = false;
@@ -530,6 +671,7 @@ export function attachPeerAutoReconnect(
       const recovering = wasConnectedOnce && attempts > 0;
       wasConnectedOnce = true;
       attempts = 0;
+      iceRestartOffersSent = 0;
       callbacks.onConnected?.();
       if (recovering) {
         callbacks.onReconnected?.();

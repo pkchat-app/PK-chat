@@ -1296,7 +1296,13 @@ export async function uploadChatMediaFile(params: {
   onProgress?: (pct: number) => void;
   onProgressDetail?: (detail: MediaUploadProgressDetail) => void;
   signal?: AbortSignal;
-}): Promise<{ url: string; mimeType: string; storedInStorage: boolean }> {
+}): Promise<{
+  url: string;
+  mimeType: string;
+  storedInStorage: boolean;
+  storagePath?: string;
+  storageBucket?: string;
+}> {
   const { uid, kind, blobOrFile, fileName, mimeType, onProgress, onProgressDetail, signal } = params;
   if (!uid) {
     throw new Error('User profile required.');
@@ -1334,7 +1340,13 @@ export async function uploadChatMediaFile(params: {
     if (sbUploaded?.publicUrl) {
       onProgress?.(100);
       onProgressDetail?.({ pct: 100, loadedBytes: blobOrFile.size, totalBytes: blobOrFile.size });
-      return { url: sbUploaded.publicUrl, mimeType: cleanMime, storedInStorage: true };
+      return {
+        url: sbUploaded.publicUrl,
+        mimeType: cleanMime,
+        storedInStorage: true,
+        storagePath: sbUploaded.storagePath,
+        storageBucket: sbUploaded.storageBucket,
+      };
     }
   }
 

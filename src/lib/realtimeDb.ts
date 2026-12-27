@@ -27,16 +27,44 @@ export {
   upsertCallParticipantToSupabase,
   type CallParticipantRecord,
 };
-import { getSupabaseClient } from './supabaseClient';
+import { getSupabaseClient, isProfilesUpsertRemoteAvailable } from './supabaseClient';
 import {
   subscribeGlobalPresenceSnapshot,
   trackGlobalPresenceUser,
 } from './supabaseRealtime';
 
 export const RTDB_MAX_DATA_URL_CHARS = 250000;
+export const CALL_SIGNAL_BACKOFF_DELAYS_MS = [600, 1500, 3200] as const;
 
 export function sanitizeRtdbKey(raw: string): string {
   return (raw || '').trim().replace(/[.#$/[\]\s]+/g, '_').slice(0, 128);
+}
+
+async function retryCallSignalWithBackoff(
+  label: string,
+  sendFn: () => Promise<boolean>,
+  delaysMs: readonly number[] = CALL_SIGNAL_BACKOFF_DELAYS_MS
+): Promise<boolean> {
+  try {
+    if (await sendFn()) return true;
+  } catch {
+    // fall through to retry loop
+  }
+  for (let i = 0; i < delaysMs.length; i += 1) {
+    const jitter = Math.floor(Math.random() * 250);
+    await new Promise<void>((resolve) => {
+      globalThis.setTimeout(resolve, delaysMs[i] + jitter);
+    });
+    try {
+      if (await sendFn()) return true;
+    } catch {
+      // keep retrying silently until exhausted
+    }
+  }
+  console.info(
+    `[PKCHAT Call Signal] ${label} deferred after retries — continuing smoothly via public.calls/local fallback.`
+  );
+  return false;
 }
 
 function readLocalJson<T>(key: string, fallback: T): T {
@@ -308,7 +336,7 @@ export async function updateCallInRtdb(params: {
   const remoteParticipants = params.participantIds.filter((pid) => pid && pid !== senderId);
   const sendAcceptedAlongsideAnswer = params.status === 'active' && Boolean(params.answerSdp);
 
-  await Promise.allSettled([
+  const results = await Promise.allSettled([
     updateCallInSupabase({
       callId: params.callId,
       status: params.status,
@@ -338,7 +366,70 @@ export async function updateCallInRtdb(params: {
         )
       : []),
   ]);
+
+  // If call-accepted / answer / offer broadcast timed out or failed, retry silently in background
+  // with exponential backoff while DB fallback keeps call state alive (never throws or cancels call).
+  if (params.status === 'active' || Boolean(params.offerSdp)) {
+    const roomBroadcastResult = results[1];
+    const roomOk = roomBroadcastResult?.status === 'fulfilled' && Boolean(roomBroadcastResult.value);
+    const acceptedIndex = sendAcceptedAlongsideAnswer ? 2 : -1;
+    const acceptedOk =
+      acceptedIndex === -1 ||
+      (results[acceptedIndex]?.status === 'fulfilled' && Boolean(results[acceptedIndex].value));
+
+    if (!roomOk || !acceptedOk) {
+      const roomTopic = buildActiveCallSignalTopic(params.callId);
+      const retryLabel =
+        event === 'webrtc-offer'
+          ? `webrtc-offer(${params.callId})`
+          : `call-accepted(${params.callId})`;
+      void retryCallSignalWithBackoff(retryLabel, async () => {
+        const retryCalls: Array<Promise<boolean>> = [
+          broadcastSupabaseCallSignal(roomTopic, event, payload),
+          ...remoteParticipants.map((pid) =>
+            broadcastSupabaseCallSignal(buildUserCallSignalTopic(pid), event, payload)
+          ),
+        ];
+        if (sendAcceptedAlongsideAnswer && event !== 'call-accepted') {
+          retryCalls.push(broadcastSupabaseCallSignal(roomTopic, 'call-accepted', payload));
+          remoteParticipants.forEach((pid) => {
+            retryCalls.push(
+              broadcastSupabaseCallSignal(buildUserCallSignalTopic(pid), 'call-accepted', payload)
+            );
+          });
+        }
+        const retryOutcomes = await Promise.allSettled(retryCalls);
+        return retryOutcomes.some((r) => r.status === 'fulfilled' && Boolean(r.value));
+      });
+    }
+  }
   return true;
+}
+
+export async function broadcastCallRingingAckWithRetry(params: {
+  callId: string;
+  senderId: string;
+  callerId: string;
+  participantIds: string[];
+  callType: 'audio' | 'video';
+}): Promise<boolean> {
+  if (!params.callId || !params.senderId || !params.callerId) return false;
+  const ackPayload = {
+    callId: params.callId,
+    senderId: params.senderId,
+    callerId: params.callerId,
+    participantIds: params.participantIds,
+    callType: params.callType,
+  };
+  const roomTopic = buildActiveCallSignalTopic(params.callId);
+  const callerTopic = buildUserCallSignalTopic(params.callerId);
+  return retryCallSignalWithBackoff(`call-ringing-ack(${params.callId})`, async () => {
+    const outcomes = await Promise.allSettled([
+      broadcastSupabaseCallSignal(roomTopic, 'call-ringing-ack', ackPayload),
+      broadcastSupabaseCallSignal(callerTopic, 'call-ringing-ack', ackPayload),
+    ]);
+    return outcomes.some((r) => r.status === 'fulfilled' && Boolean(r.value));
+  });
 }
 
 export function subscribeUserCallsFromRtdb(
@@ -353,14 +444,33 @@ export function subscribeUserCallsFromRtdb(
 export async function publishIceCandidateToRtdb(
   callId: string,
   senderId: string,
-  candidateJson: string
+  candidateJson: string,
+  participantIds?: string[]
 ): Promise<boolean> {
   if (!callId || !senderId || !candidateJson) return false;
-  return broadcastSupabaseCallSignal(buildActiveCallSignalTopic(callId), 'ice-candidate', {
+  const roomTopic = buildActiveCallSignalTopic(callId);
+  const remotePeers = Array.from(
+    new Set((participantIds || []).filter((pid) => pid && pid !== senderId))
+  );
+  const icePayload = {
     callId,
     senderId,
     candidate: candidateJson,
-  });
+  };
+
+  const sendOnce = async (): Promise<boolean> => {
+    const outcomes = await Promise.allSettled([
+      broadcastSupabaseCallSignal(roomTopic, 'ice-candidate', icePayload),
+      ...remotePeers.map((pid) =>
+        broadcastSupabaseCallSignal(buildUserCallSignalTopic(pid), 'ice-candidate', icePayload)
+      ),
+    ]);
+    return outcomes.some((r) => r.status === 'fulfilled' && Boolean(r.value));
+  };
+
+  const ok = await sendOnce();
+  if (ok) return true;
+  return retryCallSignalWithBackoff(`ice-candidate(${callId})`, sendOnce);
 }
 
 export function subscribeIceCandidatesFromRtdb(
@@ -380,7 +490,10 @@ export async function broadcastCallLanguageSyncInRtdb(params: {
   languageName?: string;
   country?: string;
 }): Promise<boolean> {
-  return broadcastCallLanguageSyncToSupabase(params);
+  if (!params.callId || !params.senderId || !params.languageCode) return false;
+  return retryCallSignalWithBackoff(`call-language-sync(${params.callId})`, () =>
+    broadcastCallLanguageSyncToSupabase(params)
+  );
 }
 
 export async function broadcastCallSpeechTurnInRtdb(params: {
@@ -520,7 +633,11 @@ export async function setChatTypingInRtdb(
               payload: toSend,
             });
           }
-        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+        } else if (status === 'TIMED_OUT') {
+          current.subscribed = false;
+          // Keep cached channel alive so Supabase Realtime exponential backoff can rejoin cleanly
+          resetTypingChannelIdleTimer(safeChat, current);
+        } else if (status === 'CLOSED' || status === 'CHANNEL_ERROR') {
           current.subscribed = false;
           activeTypingChannels.delete(safeChat);
         }
@@ -614,16 +731,18 @@ export async function setUserOnlinePresenceInRtdb(uid: string, online: boolean):
 
     await trackGlobalPresenceUser(cleanUid, online);
 
-    // Best-effort Supabase profiles last_seen + online_status update when authenticated
-    const { data: sessionData } = await client.auth.getSession();
-    if (sessionData?.session?.user?.id === cleanUid) {
-      await client
-        .from('profiles')
-        .update({
-          last_seen: nowIso,
-          online_status: online ? 'online' : 'offline',
-        })
-        .eq('id', cleanUid);
+    // Best-effort Supabase profiles last_seen update when authenticated and remote writes are healthy
+    if (isProfilesUpsertRemoteAvailable()) {
+      const { data: sessionData } = await client.auth.getSession();
+      if (sessionData?.session?.user?.id === cleanUid) {
+        await client
+          .from('profiles')
+          .update({
+            last_seen: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', cleanUid);
+      }
     }
   } catch {
     // Non-fatal

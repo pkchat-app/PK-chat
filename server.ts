@@ -2606,27 +2606,31 @@ async function startServer() {
       }
 
       if (!transcript) {
-        const transcriptionResponse = await withPromiseTimeout(
-          ai.models.generateContent({
-            model: 'gemini-3.5-transcribe',
-            contents: {
-              parts: [
-                {
-                  inlineData: {
-                    mimeType: forensics.normalizedMime,
-                    data: compactAudioB64,
+        try {
+          const transcriptionResponse = await withPromiseTimeout(
+            ai.models.generateContent({
+              model: 'gemini-3.5-transcribe',
+              contents: {
+                parts: [
+                  {
+                    inlineData: {
+                      mimeType: forensics.normalizedMime,
+                      data: compactAudioB64,
+                    },
                   },
-                },
-                {
-                  text: transcriptionPrompt,
-                },
-              ],
-            },
-          }),
-          20_000,
-          'speech_transcribe'
-        );
-        transcript = (transcriptionResponse.text ?? '').trim();
+                  {
+                    text: transcriptionPrompt,
+                  },
+                ],
+              },
+            }),
+            20_000,
+            'speech_transcribe'
+          );
+          transcript = (transcriptionResponse.text ?? '').trim();
+        } catch {
+          transcript = '';
+        }
       }
 
       if (!transcript) {

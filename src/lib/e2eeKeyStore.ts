@@ -57,7 +57,87 @@ export interface EncryptedMessageBundle {
 }
 
 const peerPublicKeyCache = new Map<string, { record: PeerPublicKeyRecord; fetchedAtMs: number }>();
+const peerMissingKeyCache = new Map<string, number>();
 const PEER_KEY_CACHE_TTL_MS = 5 * 60_000;
+const PEER_MISSING_KEY_TTL_MS = 2 * 60_000;
+const USER_KEYS_UNAVAILABLE_SESSION_KEY = 'pkchat_user_keys_unavailable_session_v1';
+const USER_KEYS_UNAVAILABLE_LEGACY_KEY = 'pkchat_user_keys_unavailable_until_v1';
+
+let userKeysUnavailableForSession = false;
+let userKeysUnavailableNoticeLogged = false;
+let inFlightPublishByUid = new Map<string, Promise<boolean>>();
+
+function readPersistedUserKeysUnavailableForSession(): boolean {
+  if (userKeysUnavailableForSession) return true;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const flag = window.sessionStorage.getItem(USER_KEYS_UNAVAILABLE_SESSION_KEY);
+      if (flag === '1') {
+        userKeysUnavailableForSession = true;
+        return true;
+      }
+      const legacyRaw = Number(window.sessionStorage.getItem(USER_KEYS_UNAVAILABLE_LEGACY_KEY) || '0');
+      if (Number.isFinite(legacyRaw) && legacyRaw > 0) {
+        userKeysUnavailableForSession = true;
+        window.sessionStorage.setItem(USER_KEYS_UNAVAILABLE_SESSION_KEY, '1');
+        return true;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function markUserKeysTableUnavailable(reason: string): void {
+  userKeysUnavailableForSession = true;
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.setItem(USER_KEYS_UNAVAILABLE_SESSION_KEY, '1');
+    }
+  } catch {
+    // ignore storage errors
+  }
+  if (!userKeysUnavailableNoticeLogged) {
+    userKeysUnavailableNoticeLogged = true;
+    console.info(
+      '[PKCHAT E2EE] Supabase user_keys returned 404/unavailable; disabled remote user_keys calls for this session and using local device keys fallback:',
+      { reason }
+    );
+  }
+}
+
+export function isUserKeysRemoteAvailable(): boolean {
+  return !readPersistedUserKeysUnavailableForSession();
+}
+
+export function resetUserKeysAvailability(): void {
+  userKeysUnavailableForSession = false;
+  userKeysUnavailableNoticeLogged = false;
+  peerMissingKeyCache.clear();
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(USER_KEYS_UNAVAILABLE_SESSION_KEY);
+      window.sessionStorage.removeItem(USER_KEYS_UNAVAILABLE_LEGACY_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function isMissingUserKeysTableError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { status?: number | string; code?: string; message?: string; details?: string; hint?: string };
+  const status = Number(e.status || 0);
+  const code = String(e.code || '').toUpperCase();
+  const msg = `${e.message || ''} ${e.details || ''} ${e.hint || ''}`;
+  if (status === 404) return true;
+  if (code === 'PGRST205' || code === '42P01' || code === 'PGRST106') return true;
+  if (/could not find the table|relation .* does not exist|schema cache|not found/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
 
 function openKeyDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -175,47 +255,70 @@ export async function ensureLocalIdentityKey(ownerUid: string): Promise<LocalIde
  * to Supabase `public.user_keys`. Private keys and plaintext never leave the browser.
  */
 export async function publishIdentityPublicKeyToSupabase(ownerUid: string): Promise<boolean> {
-  const identity = await ensureLocalIdentityKey(ownerUid);
+  const cleanUid = String(ownerUid || '').trim();
+  if (!cleanUid || cleanUid === 'pkchat_local_user') return false;
+  // Always ensure a local ECDH P-256 identity key exists on device even when remote user_keys returns 404.
+  const identity = await ensureLocalIdentityKey(cleanUid);
   if (!identity) return false;
-  try {
-    const client = getSupabaseClient();
-    const { data: sessionData } = await client.auth.getSession().catch(() => ({ data: null }));
-    if (!sessionData?.session?.user?.id || sessionData.session.user.id !== identity.ownerUid) {
+  if (!isUserKeysRemoteAvailable()) return false;
+
+  const existingInFlight = inFlightPublishByUid.get(identity.ownerUid);
+  if (existingInFlight) return existingInFlight;
+
+  const publishTask = (async (): Promise<boolean> => {
+    try {
+      const client = getSupabaseClient();
+      const { data: sessionData } = await client.auth.getSession().catch(() => ({ data: null }));
+      if (!sessionData?.session?.user?.id || sessionData.session.user.id !== identity.ownerUid) {
+        return false;
+      }
+      const { error } = await client.from('user_keys').upsert(
+        {
+          user_id: identity.ownerUid,
+          key_id: identity.keyId,
+          public_key: identity.publicKeyBase64,
+          fingerprint: identity.fingerprint,
+          algorithm: identity.algorithm,
+          updated_at: identity.updatedAtIso,
+        },
+        { onConflict: 'user_id' }
+      );
+      if (error) {
+        if (isMissingUserKeysTableError(error)) {
+          markUserKeysTableUnavailable(String(error.code || '404'));
+        }
+        return false;
+      }
+      peerMissingKeyCache.delete(identity.ownerUid);
+      peerPublicKeyCache.set(identity.ownerUid, {
+        record: {
+          userId: identity.ownerUid,
+          keyId: identity.keyId,
+          publicKeyBase64: identity.publicKeyBase64,
+          fingerprint: identity.fingerprint,
+          algorithm: identity.algorithm,
+          updatedAtIso: identity.updatedAtIso,
+        },
+        fetchedAtMs: Date.now(),
+      });
+      return true;
+    } catch (err) {
+      if (isMissingUserKeysTableError(err)) {
+        markUserKeysTableUnavailable('network_404');
+      }
       return false;
+    } finally {
+      inFlightPublishByUid.delete(identity.ownerUid);
     }
-    const { error } = await client.from('user_keys').upsert(
-      {
-        user_id: identity.ownerUid,
-        key_id: identity.keyId,
-        public_key: identity.publicKeyBase64,
-        fingerprint: identity.fingerprint,
-        algorithm: identity.algorithm,
-        updated_at: identity.updatedAtIso,
-      },
-      { onConflict: 'user_id' }
-    );
-    if (error) {
-      return false;
-    }
-    peerPublicKeyCache.set(identity.ownerUid, {
-      record: {
-        userId: identity.ownerUid,
-        keyId: identity.keyId,
-        publicKeyBase64: identity.publicKeyBase64,
-        fingerprint: identity.fingerprint,
-        algorithm: identity.algorithm,
-        updatedAtIso: identity.updatedAtIso,
-      },
-      fetchedAtMs: Date.now(),
-    });
-    return true;
-  } catch {
-    return false;
-  }
+  })();
+
+  inFlightPublishByUid.set(identity.ownerUid, publishTask);
+  return publishTask;
 }
 
 /**
  * Fetches a recipient's public key from Supabase `public.user_keys` with short caching.
+ * Gracefully returns null without throwing or spamming 404 requests if `user_keys` is absent.
  */
 export async function fetchPeerPublicKeyFromSupabase(
   peerUid: string,
@@ -229,14 +332,32 @@ export async function fetchPeerPublicKeyFromSupabase(
     return cached.record;
   }
 
+  if (!isUserKeysRemoteAvailable()) {
+    return cached?.record || null;
+  }
+
+  const missingAt = peerMissingKeyCache.get(cleanPeer);
+  if (!forceRefresh && missingAt && Date.now() - missingAt < PEER_MISSING_KEY_TTL_MS) {
+    return cached?.record || null;
+  }
+
   try {
     const client = getSupabaseClient();
-    const { data, error } = await client
+    const { data, error, status } = await client
       .from('user_keys')
       .select('user_id, key_id, public_key, fingerprint, algorithm, updated_at')
       .eq('user_id', cleanPeer)
       .maybeSingle();
-    if (error || !data || typeof data.public_key !== 'string' || !data.public_key.trim()) {
+    if (error || status === 404) {
+      if (status === 404 || isMissingUserKeysTableError(error)) {
+        markUserKeysTableUnavailable(String(error?.code || status || '404'));
+      } else {
+        peerMissingKeyCache.set(cleanPeer, Date.now());
+      }
+      return cached?.record || null;
+    }
+    if (!data || typeof data.public_key !== 'string' || !data.public_key.trim()) {
+      peerMissingKeyCache.set(cleanPeer, Date.now());
       return cached?.record || null;
     }
     const record: PeerPublicKeyRecord = {
@@ -247,9 +368,15 @@ export async function fetchPeerPublicKeyFromSupabase(
       algorithm: String(data.algorithm || 'ECDH-P256'),
       updatedAtIso: typeof data.updated_at === 'string' ? data.updated_at : undefined,
     };
+    peerMissingKeyCache.delete(cleanPeer);
     peerPublicKeyCache.set(cleanPeer, { record, fetchedAtMs: Date.now() });
     return record;
-  } catch {
+  } catch (err) {
+    if (isMissingUserKeysTableError(err)) {
+      markUserKeysTableUnavailable('network_404');
+    } else {
+      peerMissingKeyCache.set(cleanPeer, Date.now());
+    }
     return cached?.record || null;
   }
 }

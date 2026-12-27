@@ -27,6 +27,7 @@ import {
   buildCanonicalDirectChatId,
   markMessageDeliveredInSupabase,
   markMessageReadInSupabase,
+  normalizeAudioMimeType,
   normalizeDirectParticipantIds,
   publishMessageToSupabaseDetailed,
   publishStatusToSupabase,
@@ -91,6 +92,10 @@ import {
   resolveSosEmergencyDialNumber,
 } from '../hooks/useCompassAndSos';
 import {
+  buildStandardGoogleMapsUrl,
+  getCurrentLocationSafe,
+} from '../lib/locationSafe';
+import {
   ALL_SCREENS_META,
   BUILT_IN_WALLPAPERS,
   COUNTRIES,
@@ -139,8 +144,14 @@ import {
 } from '../types/pkchat';
 import { WORLD_LANGUAGES_CATALOG, findWorldLanguage } from '../data/worldLanguages';
 import {
+  ENCRYPTED_FALLBACK_PLACEHOLDER,
   clearE2eeMemoryOnSignOut,
   decryptE2eePayload,
+  getDecryptErrorReason,
+  isEncryptedEnvelopeText,
+  isMessageDecryptUnrecoverable,
+  markMessageDecryptUnrecoverable,
+  sanitizeVisibleChatText,
   detectPlatformLabel,
   encryptE2eePayload,
   encryptE2eeText,
@@ -157,8 +168,55 @@ import {
   decryptE2eeMessageEnvelope,
   encryptE2eeMessageEnvelope,
   fetchPeerPublicKeyFromSupabase,
+  isUserKeysRemoteAvailable,
   publishIdentityPublicKeyToSupabase,
 } from '../lib/e2eeKeyStore';
+
+const loggedContextDecryptFailureIds = new Set<string>();
+const failedDecryptMessageKeys = new Map<string, number>();
+const FAILED_DECRYPT_RETRY_COOLDOWN_MS = 2 * 60_000;
+const PERMANENT_DECRYPT_FAILURE_REASONS = new Set([
+  'auth_mismatch',
+  'malformed_payload',
+  'iv_missing',
+]);
+
+function shouldSkipFailedDecryptRetry(key: string): boolean {
+  const failedAt = failedDecryptMessageKeys.get(key);
+  return Boolean(failedAt && Date.now() - failedAt < FAILED_DECRYPT_RETRY_COOLDOWN_MS);
+}
+
+function recordFailedDecrypt(key: string, label: string, payload: Record<string, unknown>): void {
+  if (failedDecryptMessageKeys.size > 300) {
+    failedDecryptMessageKeys.clear();
+  }
+  failedDecryptMessageKeys.set(key, Date.now());
+  const reason = String(payload.reason || '');
+  const chatId = String(payload.chatId || '');
+  const messageId = String(payload.messageId || '');
+  if (PERMANENT_DECRYPT_FAILURE_REASONS.has(reason) && messageId) {
+    markMessageDecryptUnrecoverable(chatId, messageId, reason as 'auth_mismatch' | 'malformed_payload' | 'iv_missing');
+  }
+  // Never spam console logs for old/mismatched messages — log at most once per label+chat+reason via info.
+  if (reason === 'auth_mismatch') {
+    const authLogKey = `${label}|${chatId}|auth_mismatch`;
+    if (loggedContextDecryptFailureIds.has(authLogKey)) return;
+    if (loggedContextDecryptFailureIds.size > 300) loggedContextDecryptFailureIds.clear();
+    loggedContextDecryptFailureIds.add(authLogKey);
+    console.info(`[PKCHAT E2EE] ${label} (showing placeholder, retries stopped for this session):`, {
+      chatId,
+      reason,
+    });
+    return;
+  }
+  const logKey = `${label}|${messageId}|${reason}`;
+  if (loggedContextDecryptFailureIds.has(logKey)) return;
+  if (loggedContextDecryptFailureIds.size > 300) {
+    loggedContextDecryptFailureIds.clear();
+  }
+  loggedContextDecryptFailureIds.add(logKey);
+  console.warn(`[PKCHAT E2EE] ${label}:`, payload);
+}
 import { initNativePushNotifications } from '../lib/nativePushNotifications';
 import {
   EYE_VERIFICATION_BUCKET,
@@ -280,6 +338,7 @@ import {
   uploadStatusMedia,
 } from '../lib/statusMedia';
 import {
+  broadcastCallRingingAckWithRetry,
   deleteMessageForEveryoneInRtdb,
   editMessageInRtdb,
   publishCallToRtdb,
@@ -624,10 +683,18 @@ interface PkChatContextValue {
     mediaDuration?: number;
     thumbnailUrl?: string;
     mediaPreviewData?: string;
+    storagePath?: string;
+    storageBucket?: string;
+    lat?: number;
+    lng?: number;
+    accuracy?: number;
+    mapsUrl?: string;
     replyToId?: string;
     replyToText?: string;
     replyToSender?: string;
     occasionKey?: string;
+    effect?: string;
+    metadata?: Record<string, unknown>;
     forwardedFrom?: string;
     burnAfterSeconds?: number;
   }) => Promise<void>;
@@ -897,6 +964,7 @@ interface PkChatContextValue {
     offlineSmsDispatched: boolean;
     queuedOffline?: boolean;
     alertId?: string;
+    locationError?: string;
   }>;
   triggerLongPressSosSiren: (options?: { demoLocalPreview?: boolean }) => Promise<{
     sentContacts: number;
@@ -1344,6 +1412,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   const flushingOutboxRef = useRef(false);
   const [realtimeReconnectEpoch, setRealtimeReconnectEpoch] = useState(0);
   const lastReconnectBumpMsRef = useRef(0);
+  const reconnectBackoffAttemptRef = useRef(0);
   const lastHiddenAtMsRef = useRef(0);
   const providerMountedRef = useRef(true);
 
@@ -1354,19 +1423,31 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const triggerRealtimeResync = useCallback(() => {
+  const triggerRealtimeResync = useCallback((options?: { resetBackoff?: boolean }) => {
     if (!providerMountedRef.current) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     const now = Date.now();
-    if (now - lastReconnectBumpMsRef.current < 2500) return;
+    const elapsed = now - lastReconnectBumpMsRef.current;
+    if (options?.resetBackoff || elapsed > 45_000) {
+      reconnectBackoffAttemptRef.current = 0;
+    }
+    const minWaitMs = Math.min(
+      30_000,
+      2_500 * Math.pow(2, reconnectBackoffAttemptRef.current)
+    );
+    if (!options?.resetBackoff && elapsed < minWaitMs) return;
     lastReconnectBumpMsRef.current = now;
+    reconnectBackoffAttemptRef.current = Math.min(
+      reconnectBackoffAttemptRef.current + 1,
+      4
+    );
     setRealtimeReconnectEpoch((prev) => prev + 1);
   }, []);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
-    const onOnline = () => triggerRealtimeResync();
-    const onHeal = () => triggerRealtimeResync();
+    const onOnline = () => triggerRealtimeResync({ resetBackoff: true });
+    const onHeal = () => triggerRealtimeResync({ resetBackoff: true });
     const onRealtimeDrop = () => triggerRealtimeResync();
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') {
@@ -1374,7 +1455,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       } else if (document.visibilityState === 'visible') {
         const hiddenDuration = lastHiddenAtMsRef.current ? Date.now() - lastHiddenAtMsRef.current : 0;
         if (hiddenDuration >= 3000) {
-          triggerRealtimeResync();
+          triggerRealtimeResync({ resetBackoff: true });
         }
       }
     };
@@ -2368,23 +2449,13 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           incomingCall.callerId !== uid &&
           uid !== 'pkchat_local_user'
         ) {
-          const ackPayload = {
+          void broadcastCallRingingAckWithRetry({
             callId: incomingCall.callId,
             senderId: uid,
             callerId: incomingCall.callerId,
             participantIds: incomingCall.participantIds,
             callType: incomingCall.callType,
-          };
-          void broadcastSupabaseCallSignal(
-            buildActiveCallSignalTopic(incomingCall.callId),
-            'call-ringing-ack',
-            ackPayload
-          );
-          void broadcastSupabaseCallSignal(
-            buildUserCallSignalTopic(incomingCall.callerId),
-            'call-ringing-ack',
-            ackPayload
-          );
+          }).catch(() => {});
         }
       },
       { phoneNumber: ownPhone }
@@ -2691,24 +2762,114 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     // Silently publish ONLY our ECDH P-256 public key to public.user_keys (private key stays local).
     void publishIdentityPublicKeyToSupabase(uid);
 
+    const pickFallbackPlainText = (m: ChatMessage): string => {
+      const candidates = [m.decryptedText, m.content, m.text, m.body, m.message, m.originalText];
+      for (const value of candidates) {
+        const clean = sanitizeVisibleChatText(value);
+        if (clean.trim().length > 0) return clean;
+      }
+      return '';
+    };
+
+    const pickCiphertextCandidate = (m: ChatMessage): string => {
+      if (typeof m.encryptedPayload === 'string' && m.encryptedPayload.trim().length > 0) {
+        return m.encryptedPayload.trim();
+      }
+      const candidates = [m.content, m.text, m.body, m.message, m.originalText];
+      for (const value of candidates) {
+        if (isEncryptedEnvelopeText(value)) return value!.trim();
+      }
+      return '';
+    };
+
+    const hasLocationPayload = (m: ChatMessage): boolean => {
+      const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : undefined;
+      return Boolean(
+        m.messageType === 'location' ||
+          m.msgType === 'location' ||
+          (typeof m.lat === 'number' && Number.isFinite(m.lat) && typeof m.lng === 'number' && Number.isFinite(m.lng)) ||
+          (meta && typeof meta.lat === 'number' && typeof meta.lng === 'number') ||
+          (typeof m.originalText === 'string' && m.originalText.trim().startsWith('[PK_LOC|'))
+      );
+    };
+
     const decryptIncomingClientSide = async (rawMsg: ChatMessage): Promise<ChatMessage> => {
-      if (!rawMsg.encryptedPayload || rawMsg.originalText?.trim()) return rawMsg;
-      try {
-        const peerUid = (rawMsg.participantIds || []).find((p) => p && p !== uid);
-        const dirPubKey = peerUid
-          ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
-          : undefined;
-        const remoteKey = peerUid ? await fetchPeerPublicKeyFromSupabase(peerUid) : null;
+      const existingRawText = pickFallbackPlainText(rawMsg);
+      if (hasLocationPayload(rawMsg)) {
+        return {
+          ...rawMsg,
+          messageType: 'location',
+          originalText: existingRawText,
+          e2eeEnabled: false,
+        };
+      }
+      const cipherText = pickCiphertextCandidate(rawMsg);
+      if (!cipherText) {
+        return existingRawText && rawMsg.originalText !== existingRawText
+          ? { ...rawMsg, originalText: existingRawText }
+          : rawMsg;
+      }
+      if (uid && uid !== 'pkchat_local_user') setCryptoOwnerUid(uid);
+      const peerUid = (rawMsg.participantIds || []).find((p) => p && p !== uid);
+      const dirPubKey = peerUid
+        ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
+        : undefined;
+      const failKey = `${rawMsg.messageId}|${peerUid || 'self'}|${dirPubKey ? 'd1' : 'd0'}`;
+      if (
+        isMessageDecryptUnrecoverable(rawMsg.chatId, rawMsg.messageId) ||
+        shouldSkipFailedDecryptRetry(failKey)
+      ) {
+        const fallbackDisplay = existingRawText || ENCRYPTED_FALLBACK_PLACEHOLDER;
+        return {
+          ...rawMsg,
+          originalText: fallbackDisplay,
+          content: fallbackDisplay,
+          text: fallbackDisplay,
+          body: fallbackDisplay,
+          message: fallbackDisplay,
+          encryptedPayload: cipherText,
+          e2eeEnabled: true,
+        };
+      }
+      const attemptDecrypt = async (forceRefreshPeerKey: boolean) => {
+        const remoteKey = peerUid
+          ? await fetchPeerPublicKeyFromSupabase(peerUid, forceRefreshPeerKey)
+          : null;
         const peerPubKey = remoteKey?.publicKeyBase64 || dirPubKey;
-        const decrypted = await decryptE2eeMessageEnvelope({
-          encryptedPayload: rawMsg.encryptedPayload,
+        return decryptE2eeMessageEnvelope({
+          encryptedPayload: cipherText,
           iv: rawMsg.iv,
           chatId: rawMsg.chatId,
           peerPublicKeyBase64: peerPubKey,
         });
+      };
+      try {
+        let decrypted;
+        try {
+          decrypted = await attemptDecrypt(false);
+        } catch (firstErr) {
+          const firstReason = getDecryptErrorReason(firstErr);
+          if (
+            peerUid &&
+            isUserKeysRemoteAvailable() &&
+            (firstReason === 'auth_mismatch' || firstReason === 'key_missing')
+          ) {
+            decrypted = await attemptDecrypt(true);
+          } else {
+            throw firstErr;
+          }
+        }
+        failedDecryptMessageKeys.delete(failKey);
+        const decryptedSafe = sanitizeVisibleChatText(decrypted.text);
+        const resolvedText =
+          decryptedSafe.trim().length > 0 ? decryptedSafe : existingRawText;
         return {
           ...rawMsg,
-          originalText: decrypted.text,
+          originalText: resolvedText,
+          ...(resolvedText
+            ? { content: resolvedText, text: resolvedText, body: resolvedText, message: resolvedText }
+            : {}),
+          ...(decryptedSafe.trim().length > 0 ? { decryptedText: decryptedSafe } : {}),
           ...(decrypted.mediaName ? { mediaName: decrypted.mediaName } : {}),
           ...(decrypted.mediaMimeType ? { mediaMimeType: decrypted.mediaMimeType } : {}),
           ...(typeof decrypted.mediaSize === 'number' ? { mediaSize: decrypted.mediaSize } : {}),
@@ -2717,10 +2878,29 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             : {}),
           ...(decrypted.thumbnailUrl ? { thumbnailUrl: decrypted.thumbnailUrl } : {}),
           ...(decrypted.replyToText ? { replyToText: decrypted.replyToText } : {}),
+          encryptedPayload: cipherText,
           e2eeEnabled: true,
         };
-      } catch {
-        return { ...rawMsg, e2eeEnabled: true };
+      } catch (decErr) {
+        const reason = getDecryptErrorReason(decErr);
+        recordFailedDecrypt(failKey, 'Incoming decrypt failed', {
+          messageId: rawMsg.messageId,
+          chatId: rawMsg.chatId,
+          reason,
+          hasIv: Boolean(rawMsg.iv),
+        });
+        const fallbackDisplay = existingRawText || ENCRYPTED_FALLBACK_PLACEHOLDER;
+        // Never fall back to raw ciphertext on decrypt failure
+        return {
+          ...rawMsg,
+          originalText: fallbackDisplay,
+          content: fallbackDisplay,
+          text: fallbackDisplay,
+          body: fallbackDisplay,
+          message: fallbackDisplay,
+          encryptedPayload: cipherText,
+          e2eeEnabled: true,
+        };
       }
     };
 
@@ -2762,6 +2942,21 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                 )
               : [...prev, normalizedIncoming]
           );
+          const resolvedPreview = sanitizeVisibleChatText(normalizedIncoming.originalText);
+          if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId && resolvedPreview.trim()) {
+            setDirectChats((prev) =>
+              prev.map((chat) =>
+                chat && chat.chatId === normalizedIncoming.chatId
+                  ? {
+                      ...chat,
+                      lastMessage: resolvedPreview.slice(0, 120),
+                      lastSenderId: normalizedIncoming.senderId,
+                      updatedAt: normalizedIncoming.createdAt,
+                    }
+                  : chat
+              )
+            );
+          }
         });
         const incomingDelivered = Array.isArray(incomingMsg.deliveredTo)
           ? incomingMsg.deliveredTo
@@ -2774,16 +2969,23 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
               }
             : incomingMsg;
         if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId) {
+          const cleanPreview = sanitizeVisibleChatText(normalizedIncoming.originalText);
+          const isIncomingLoc = hasLocationPayload(normalizedIncoming);
           const previewBody = (
-            normalizedIncoming.originalText ||
-            normalizedIncoming.mediaName ||
-            (normalizedIncoming.messageType === 'voice'
-              ? 'Voice message'
-              : normalizedIncoming.messageType === 'image'
-                ? 'Photo'
-                : normalizedIncoming.messageType === 'video'
-                  ? 'Video'
-                  : 'Message')
+            isIncomingLoc
+              ? 'Location'
+              : cleanPreview ||
+                (normalizedIncoming.messageType === 'voice'
+                  ? 'Voice message'
+                  : normalizedIncoming.messageType === 'image'
+                    ? 'Photo'
+                    : normalizedIncoming.messageType === 'video'
+                      ? 'Video'
+                      : normalizedIncoming.mediaName
+                        ? normalizedIncoming.mediaName
+                        : normalizedIncoming.encryptedPayload || normalizedIncoming.e2eeEnabled
+                          ? 'Encrypted message'
+                          : 'Message')
           ).slice(0, 120);
           setDirectChats((prev) => {
             const exists = prev.some((chat) => chat && chat.chatId === normalizedIncoming.chatId);
@@ -2886,14 +3088,151 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     const uid = supabaseUser?.id || userProfile?.uid || userAccount?.uid || '';
     let cancelled = false;
 
+    // Auto-ensure local ECDH identity key (and publish when user_keys exists) whenever a chat opens.
+    if (uid && uid !== 'pkchat_local_user') {
+      void publishIdentityPublicKeyToSupabase(uid);
+    }
+
     void loadLocalFirstMessages(activeChatId, uid || null).then((localChatMsgs) => {
       if (cancelled || localChatMsgs.length === 0) return;
       setMessages((prev) => mergeMessageListsSafely(localChatMsgs, prev));
     });
 
-    void fetchChatMessagesFromSupabase(activeChatId, 100).then((remoteMsgs) => {
+    const sanitizeChatMsgText = (m: ChatMessage): string => {
+      const candidates = [m.decryptedText, m.content, m.text, m.body, m.message, m.originalText];
+      for (const value of candidates) {
+        const clean = sanitizeVisibleChatText(value);
+        if (clean.trim().length > 0) return clean;
+      }
+      return '';
+    };
+
+    const getMsgCiphertext = (m: ChatMessage): string => {
+      if (typeof m.encryptedPayload === 'string' && m.encryptedPayload.trim().length > 0) {
+        return m.encryptedPayload.trim();
+      }
+      const candidates = [m.content, m.text, m.body, m.message, m.originalText];
+      for (const value of candidates) {
+        if (isEncryptedEnvelopeText(value)) return value!.trim();
+      }
+      return '';
+    };
+
+    const isLocationChatMsg = (m: ChatMessage): boolean => {
+      const meta = m.metadata && typeof m.metadata === 'object' ? m.metadata : undefined;
+      return Boolean(
+        m.messageType === 'location' ||
+          m.msgType === 'location' ||
+          (typeof m.lat === 'number' && Number.isFinite(m.lat) && typeof m.lng === 'number' && Number.isFinite(m.lng)) ||
+          (meta && typeof meta.lat === 'number' && typeof meta.lng === 'number') ||
+          (typeof m.originalText === 'string' && m.originalText.trim().startsWith('[PK_LOC|'))
+      );
+    };
+
+    const decryptActiveChatMessage = async (m: ChatMessage): Promise<ChatMessage> => {
+      const safePlain = sanitizeChatMsgText(m);
+      if (isLocationChatMsg(m)) {
+        return {
+          ...m,
+          messageType: 'location',
+          originalText: safePlain,
+          e2eeEnabled: false,
+        };
+      }
+      const cipherText = getMsgCiphertext(m);
+      if (!cipherText) {
+        return safePlain && m.originalText !== safePlain ? { ...m, originalText: safePlain } : m;
+      }
+      if (uid && uid !== 'pkchat_local_user') setCryptoOwnerUid(uid);
+      const peerUid = (m.participantIds || []).find((p) => p && p !== uid);
+      const dirPubKey = peerUid
+        ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
+        : undefined;
+      const failKey = `${m.messageId}|${peerUid || 'self'}|${dirPubKey ? 'd1' : 'd0'}`;
+      if (
+        isMessageDecryptUnrecoverable(m.chatId, m.messageId) ||
+        shouldSkipFailedDecryptRetry(failKey)
+      ) {
+        const fallbackDisplay = safePlain || ENCRYPTED_FALLBACK_PLACEHOLDER;
+        return {
+          ...m,
+          originalText: fallbackDisplay,
+          content: fallbackDisplay,
+          text: fallbackDisplay,
+          body: fallbackDisplay,
+          message: fallbackDisplay,
+          encryptedPayload: cipherText,
+          e2eeEnabled: true,
+        };
+      }
+      const attemptDecrypt = async (forceRefreshPeerKey: boolean) => {
+        const remoteKey = peerUid
+          ? await fetchPeerPublicKeyFromSupabase(peerUid, forceRefreshPeerKey)
+          : null;
+        return decryptE2eeMessageEnvelope({
+          encryptedPayload: cipherText,
+          iv: m.iv,
+          chatId: m.chatId,
+          peerPublicKeyBase64: remoteKey?.publicKeyBase64 || dirPubKey,
+        });
+      };
+      try {
+        let decrypted;
+        try {
+          decrypted = await attemptDecrypt(false);
+        } catch (firstErr) {
+          const firstReason = getDecryptErrorReason(firstErr);
+          if (
+            peerUid &&
+            isUserKeysRemoteAvailable() &&
+            (firstReason === 'auth_mismatch' || firstReason === 'key_missing')
+          ) {
+            decrypted = await attemptDecrypt(true);
+          } else {
+            throw firstErr;
+          }
+        }
+        failedDecryptMessageKeys.delete(failKey);
+        const decryptedSafe = sanitizeVisibleChatText(decrypted.text);
+        const nextText = decryptedSafe.trim().length > 0 ? decryptedSafe : safePlain;
+        return {
+          ...m,
+          originalText: nextText,
+          ...(nextText
+            ? { content: nextText, text: nextText, body: nextText, message: nextText }
+            : {}),
+          ...(decryptedSafe.trim().length > 0 ? { decryptedText: decryptedSafe } : {}),
+          encryptedPayload: cipherText,
+          e2eeEnabled: true,
+        };
+      } catch (decErr) {
+        const reason = getDecryptErrorReason(decErr);
+        recordFailedDecrypt(failKey, 'Active chat decrypt failed', {
+          messageId: m.messageId,
+          chatId: m.chatId,
+          reason,
+          hasIv: Boolean(m.iv),
+        });
+        const fallbackDisplay = safePlain || ENCRYPTED_FALLBACK_PLACEHOLDER;
+        // Never fall back to raw ciphertext on decrypt failure
+        return {
+          ...m,
+          originalText: fallbackDisplay,
+          content: fallbackDisplay,
+          text: fallbackDisplay,
+          body: fallbackDisplay,
+          message: fallbackDisplay,
+          encryptedPayload: cipherText,
+          e2eeEnabled: true,
+        };
+      }
+    };
+
+    void fetchChatMessagesFromSupabase(activeChatId, 100).then(async (remoteMsgs) => {
       if (cancelled || remoteMsgs.length === 0) return;
-      remoteMsgs.forEach((m) => {
+      const decryptedRemote = await Promise.all(remoteMsgs.map((m) => decryptActiveChatMessage(m)));
+      if (cancelled) return;
+      decryptedRemote.forEach((m) => {
         if (m.messageId) knownMessageIdsRef.current.add(m.messageId);
         // Flip sender from Single Tick -> Double Tick for messages received while this device was offline
         if (
@@ -2915,8 +3254,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           });
         }
       });
-      void saveLocalFirstMessagesBatch(remoteMsgs);
-      setMessages((prev) => mergeMessageListsSafely(prev, remoteMsgs));
+      void saveLocalFirstMessagesBatch(decryptedRemote);
+      setMessages((prev) => mergeMessageListsSafely(prev, decryptedRemote));
     });
 
     const unsubChat = subscribeChatMessagesFromSupabase(
@@ -2930,6 +3269,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         if (incomingMsg.messageId) {
           knownMessageIdsRef.current.add(incomingMsg.messageId);
         }
+        const safeIncomingText = sanitizeChatMsgText(incomingMsg);
+        const isLocIncoming = isLocationChatMsg(incomingMsg);
+        const cipherText = isLocIncoming ? '' : getMsgCiphertext(incomingMsg);
+        const normalizedIncoming: ChatMessage = {
+          ...incomingMsg,
+          ...(isLocIncoming ? { messageType: 'location', e2eeEnabled: false } : {}),
+          originalText: safeIncomingText,
+          ...(cipherText ? { encryptedPayload: cipherText, e2eeEnabled: true } : {}),
+          ...(uid &&
+          uid !== 'pkchat_local_user' &&
+          incomingMsg.senderId &&
+          incomingMsg.senderId !== uid &&
+          !incomingDelivered.includes(uid)
+            ? { deliveredTo: Array.from(new Set([...incomingDelivered, uid])) }
+            : {}),
+        };
         if (
           uid &&
           uid !== 'pkchat_local_user' &&
@@ -2941,7 +3296,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         ) {
           deliveredAckIdsRef.current.add(incomingMsg.messageId);
           void persistMessageAndAckCleanup({
-            message: incomingMsg,
+            message: normalizedIncoming,
             receiverUid: uid,
             emitDeliveryAck: () =>
               markMessageDeliveredInSupabase({
@@ -2954,19 +3309,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             cleanupServerRecord: async () => false,
           });
         } else {
-          void saveLocalFirstMessage(incomingMsg);
+          void saveLocalFirstMessage(normalizedIncoming);
         }
-        const normalizedIncoming: ChatMessage =
-          uid &&
-          uid !== 'pkchat_local_user' &&
-          incomingMsg.senderId &&
-          incomingMsg.senderId !== uid &&
-          !incomingDelivered.includes(uid)
-            ? {
-                ...incomingMsg,
-                deliveredTo: Array.from(new Set([...incomingDelivered, uid])),
-              }
-            : incomingMsg;
         setMessages((prev) =>
           prev.some((m) => m && m.messageId === normalizedIncoming.messageId)
             ? prev.map((m) =>
@@ -2976,17 +3320,59 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
               )
             : [...prev, normalizedIncoming]
         );
+        if (cipherText) {
+          void decryptActiveChatMessage(normalizedIncoming).then((resolved) => {
+            if (cancelled || !providerMountedRef.current) return;
+            const nextText = sanitizeChatMsgText(resolved);
+            if (!nextText) return;
+            void saveLocalFirstMessage(resolved);
+            setMessages((prev) =>
+              prev.map((m) =>
+                m && m.messageId === normalizedIncoming.messageId
+                  ? {
+                      ...m,
+                      originalText: nextText,
+                      content: nextText,
+                      text: nextText,
+                      body: nextText,
+                      message: nextText,
+                      decryptedText: resolved.decryptedText || nextText,
+                    }
+                  : m
+              )
+            );
+            if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId) {
+              setDirectChats((prev) =>
+                prev.map((chat) =>
+                  chat && chat.chatId === normalizedIncoming.chatId
+                    ? {
+                        ...chat,
+                        lastMessage: nextText.slice(0, 120),
+                        lastSenderId: normalizedIncoming.senderId,
+                        updatedAt: normalizedIncoming.createdAt,
+                      }
+                    : chat
+                )
+              );
+            }
+          });
+        }
         if (normalizedIncoming.chatType === 'direct' && normalizedIncoming.chatId) {
           const previewBody = (
-            normalizedIncoming.originalText ||
-            normalizedIncoming.mediaName ||
-            (normalizedIncoming.messageType === 'voice'
-              ? 'Voice message'
-              : normalizedIncoming.messageType === 'image'
-                ? 'Photo'
-                : normalizedIncoming.messageType === 'video'
-                  ? 'Video'
-                  : 'Message')
+            isLocIncoming
+              ? 'Location'
+              : safeIncomingText ||
+                (normalizedIncoming.messageType === 'voice'
+                  ? 'Voice message'
+                  : normalizedIncoming.messageType === 'image'
+                    ? 'Photo'
+                    : normalizedIncoming.messageType === 'video'
+                      ? 'Video'
+                      : normalizedIncoming.mediaName
+                        ? normalizedIncoming.mediaName
+                        : cipherText || normalizedIncoming.e2eeEnabled
+                          ? 'Encrypted message'
+                          : 'Message')
           ).slice(0, 120);
           setDirectChats((prev) =>
             prev.map((chat) =>
@@ -3215,6 +3601,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       uid,
       deviceId: currentDeviceId,
       onIncomingCallPush: (payload) => {
+        if (uid && uid !== 'pkchat_local_user') {
+          void publishIdentityPublicKeyToSupabase(uid);
+        }
         setActiveCallId(payload.callId);
         setActiveScreenState(payload.callType === 'video' ? 'video_call' : 'audio_call');
       },
@@ -3537,23 +3926,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
   const grantGpsLocation = useCallback(
     async (autoTravelUpdate = false): Promise<ConsentedLocation | null> => {
-      if (typeof navigator === 'undefined' || !navigator.geolocation) {
-        setLocationError('GPS geolocation is unavailable in this browser. Select your location manually.');
-        return null;
-      }
       setLocationLoading(true);
       setLocationError(null);
       try {
-        const position = await new Promise<GeolocationPosition>((resolve, reject) => {
-          navigator.geolocation.getCurrentPosition(resolve, reject, {
-            enableHighAccuracy: true,
-            timeout: 12_000,
-            maximumAge: 60_000,
-          });
-        });
-        const lat = Number(position.coords.latitude.toFixed(5));
-        const lng = Number(position.coords.longitude.toFixed(5));
-        const acc = Math.round(position.coords.accuracy || 0);
+        const safeLoc = await getCurrentLocationSafe();
+        if (!safeLoc.ok || typeof safeLoc.lat !== 'number' || typeof safeLoc.lng !== 'number') {
+          setLocationError(
+            safeLoc.errorMessage ||
+              'Unable to acquire GPS fix. You can select your country/province/city manually below.'
+          );
+          return null;
+        }
+        const lat = Number(safeLoc.lat.toFixed(5));
+        const lng = Number(safeLoc.lng.toFixed(5));
+        const acc = Math.round(safeLoc.accuracy || 0);
         const geo = await reverseGeocodeConsentedCoords(lat, lng).catch(() => ({
           country: userProfile?.country || selectedCountryRef.current.name,
           countryCode: userProfile?.countryCode || selectedCountryRef.current.code,
@@ -3577,6 +3963,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           accuracyMeters: acc,
         });
 
+        if (safeLoc.errorMessage) {
+          setLocationError(safeLoc.errorMessage);
+        }
+
         return {
           latitude: lat,
           longitude: lng,
@@ -3590,12 +3980,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           consentedAt: new Date().toISOString(),
         };
       } catch (err) {
-        const geoErr = err as { code?: number; message?: string };
-        if (geoErr?.code === 1) {
-          setLocationError('GPS location permission was denied. You can select your country/province/city manually below.');
-        } else {
-          setLocationError(geoErr?.message || 'Unable to acquire GPS fix. Use manual location selection.');
-        }
+        setLocationError(
+          err instanceof Error && err.message
+            ? err.message
+            : 'Unable to acquire GPS fix. Use manual location selection.'
+        );
         return null;
       } finally {
         setLocationLoading(false);
@@ -6217,10 +6606,18 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       mediaDuration?: number;
       thumbnailUrl?: string;
       mediaPreviewData?: string;
+      storagePath?: string;
+      storageBucket?: string;
+      lat?: number;
+      lng?: number;
+      accuracy?: number;
+      mapsUrl?: string;
       replyToId?: string;
       replyToText?: string;
       replyToSender?: string;
       occasionKey?: string;
+      effect?: string;
+      metadata?: Record<string, unknown>;
       forwardedFrom?: string;
       burnAfterSeconds?: number;
     }) => {
@@ -6312,11 +6709,36 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
 
       const messageId = `msg_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const useE2ee = Boolean(params.e2eeEnabled);
-      const remotePeerKey = peerUid ? await fetchPeerPublicKeyFromSupabase(peerUid) : null;
+      const isLocationMsg =
+        params.messageType === 'location' ||
+        params.msgType === 'location' ||
+        (typeof params.lat === 'number' && Number.isFinite(params.lat) && typeof params.lng === 'number' && Number.isFinite(params.lng)) ||
+        (typeof params.text === 'string' && params.text.trim().startsWith('[PK_LOC|'));
+      if (uid && uid !== 'pkchat_local_user') setCryptoOwnerUid(uid);
+      const remotePeerKey =
+        !isLocationMsg && params.e2eeEnabled && peerUid
+          ? await fetchPeerPublicKeyFromSupabase(peerUid)
+          : null;
       const peerPubKey =
-        remotePeerKey?.publicKeyBase64 ||
-        (peerUid ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey : undefined);
+        !isLocationMsg && params.e2eeEnabled
+          ? remotePeerKey?.publicKeyBase64 ||
+            (peerUid ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey : undefined)
+          : undefined;
+      // Only encrypt when we have a real shared v2 ECDH peer key and text is not already encrypted.
+      // Never lock outgoing messages with an unreadable device-local v3 random key, and keep location payloads readable.
+      const useE2ee = Boolean(
+        params.e2eeEnabled &&
+          !isLocationMsg &&
+          peerPubKey &&
+          !isEncryptedEnvelopeText(params.text)
+      );
+      if (params.e2eeEnabled && !isLocationMsg && !peerPubKey) {
+        console.warn('[PKCHAT E2EE] Skipping v3 device-only encryption; peer public key unavailable:', {
+          chatId: resolvedChatId,
+          peerUid: peerUid || null,
+          reason: 'key_missing',
+        });
+      }
       let encryptedPayload: string | undefined;
       let encryptedIv: string | undefined;
       let senderKeyId: string | undefined;
@@ -6343,6 +6765,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           senderKeyId = env.senderKeyId;
           recipientKeyId = env.recipientKeyId;
         } catch (encErr) {
+          console.warn('[PKCHAT E2EE] Outgoing encrypt failed:', {
+            messageId,
+            chatId: resolvedChatId,
+            reason: getDecryptErrorReason(encErr),
+          });
           e2eeErrorMessage =
             encErr instanceof Error ? encErr.message : 'Unable to encrypt message.';
         }
@@ -6362,8 +6789,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             ? 'sent'
             : isCurrentlyOffline
               ? 'queued'
-              : 'sent';
+              : 'sending';
 
+      const cleanLocalText = sanitizeVisibleChatText(params.text).slice(0, 10000);
       const localMsg: ChatMessage = {
         messageId,
         chatId: resolvedChatId,
@@ -6374,7 +6802,12 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         senderLanguage,
         messageType: params.messageType || 'text',
         msgType: params.msgType || params.messageType || 'text',
-        originalText: params.text.slice(0, 10000),
+        originalText: cleanLocalText,
+        content: cleanLocalText,
+        text: cleanLocalText,
+        body: cleanLocalText,
+        message: cleanLocalText,
+        ...(cleanLocalText ? { decryptedText: cleanLocalText } : {}),
         encryptedPayload,
         iv: encryptedIv,
         ...(senderKeyId ? { senderKeyId } : {}),
@@ -6396,10 +6829,20 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           params.mediaPreviewData && params.mediaPreviewData.length <= 5_000_000
             ? params.mediaPreviewData
             : undefined,
+        ...(params.storagePath ? { storagePath: params.storagePath } : {}),
+        ...(params.storageBucket ? { storageBucket: params.storageBucket } : {}),
+        ...(typeof params.lat === 'number' && Number.isFinite(params.lat) ? { lat: params.lat } : {}),
+        ...(typeof params.lng === 'number' && Number.isFinite(params.lng) ? { lng: params.lng } : {}),
+        ...(typeof params.accuracy === 'number' && Number.isFinite(params.accuracy)
+          ? { accuracy: Math.round(params.accuracy) }
+          : {}),
+        ...(params.mapsUrl ? { mapsUrl: params.mapsUrl } : {}),
         replyToId: params.replyToId,
         replyToText: params.replyToText?.slice(0, 300),
         replyToSender: params.replyToSender?.slice(0, 100),
         occasionKey: params.occasionKey?.slice(0, 64),
+        ...(params.effect?.trim() ? { effect: params.effect.trim().slice(0, 64) } : {}),
+        ...(params.metadata ? { metadata: params.metadata } : {}),
         forwardedFrom: params.forwardedFrom?.slice(0, 100),
         ...(burnAfterSeconds && expiresAtMs ? { burnAfterSeconds, expiresAtMs } : {}),
         deleted: false,
@@ -6423,12 +6866,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       const previewText =
         params.messageType === 'voice'
           ? ''
-          : params.text.trim().slice(0, 120) ||
-            (params.messageType === 'video'
-              ? 'Video'
-              : params.messageType === 'image'
-                ? 'Photo'
-                : '');
+          : params.messageType === 'location'
+            ? 'Location'
+            : params.text.trim().slice(0, 120) ||
+              (params.messageType === 'video'
+                ? 'Video'
+                : params.messageType === 'image'
+                  ? 'Photo'
+                  : '');
       setDirectChats((prev) => {
         const exists = prev.some((c) => c.chatId === resolvedChatId);
         if (exists) {
@@ -6550,6 +6995,14 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           replyToId: params.replyToId,
           replyToText: params.replyToText?.slice(0, 300),
           forwardedFrom: params.forwardedFrom?.slice(0, 100),
+          lat: params.lat,
+          lng: params.lng,
+          accuracy: params.accuracy,
+          mapsUrl: params.mapsUrl,
+          effect: params.effect?.trim().slice(0, 64),
+          metadata: params.metadata,
+          senderKeyId: useE2ee ? senderKeyId : undefined,
+          recipientKeyId: useE2ee ? recipientKeyId : undefined,
           burnAfterSeconds,
           expiresAtMs,
           queuedAtIso:
@@ -6588,10 +7041,18 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         mediaDuration: params.mediaDuration,
         thumbnailUrl: useE2ee ? undefined : params.thumbnailUrl,
         mediaUrl: resolvedMediaUrl,
+        storagePath: params.storagePath,
+        storageBucket: params.storageBucket,
+        lat: params.lat,
+        lng: params.lng,
+        accuracy: params.accuracy,
+        mapsUrl: params.mapsUrl,
         replyToId: params.replyToId,
         replyToText: useE2ee ? undefined : params.replyToText?.slice(0, 300),
         replyToSender: params.replyToSender?.slice(0, 100),
         occasionKey: params.occasionKey?.slice(0, 64),
+        effect: params.effect?.trim().slice(0, 64),
+        metadata: params.metadata,
         expiresAtMs,
       })
         .then((result) => {
@@ -6750,21 +7211,47 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           }
         }
 
-        let nextEncryptedPayload = targetMsg.encryptedPayload;
-        let nextIv = targetMsg.iv;
-        if (targetMsg.e2eeEnabled && (!nextEncryptedPayload || !nextIv || resolvedChatId !== targetMsg.chatId)) {
+        const isRetryLocationMsg =
+          targetMsg.messageType === 'location' ||
+          targetMsg.msgType === 'location' ||
+          (typeof targetMsg.lat === 'number' &&
+            Number.isFinite(targetMsg.lat) &&
+            typeof targetMsg.lng === 'number' &&
+            Number.isFinite(targetMsg.lng)) ||
+          (typeof targetMsg.originalText === 'string' &&
+            targetMsg.originalText.trim().startsWith('[PK_LOC|'));
+        let nextEncryptedPayload = isRetryLocationMsg ? undefined : targetMsg.encryptedPayload;
+        let nextIv = isRetryLocationMsg ? undefined : targetMsg.iv;
+        let nextUseE2ee = Boolean(!isRetryLocationMsg && targetMsg.e2eeEnabled);
+        if (
+          nextUseE2ee &&
+          !isEncryptedEnvelopeText(targetMsg.originalText) &&
+          (!nextEncryptedPayload || !nextIv || resolvedChatId !== targetMsg.chatId)
+        ) {
           try {
+            if (uid && uid !== 'pkchat_local_user') setCryptoOwnerUid(uid);
             const peerUid = resolvedParticipantIds.find((p) => p !== uid);
             const peerPubKey = peerUid
               ? directoryProfiles.find((p) => p.uid === peerUid)?.e2eePublicKey
               : undefined;
-            const env = await encryptE2eePayload(
-              targetMsg.originalText,
-              resolvedChatId,
-              peerPubKey
-            );
-            nextEncryptedPayload = env.encryptedPayload;
-            nextIv = env.iv;
+            if (peerPubKey) {
+              const env = await encryptE2eePayload(
+                targetMsg.originalText,
+                resolvedChatId,
+                peerPubKey
+              );
+              nextEncryptedPayload = env.encryptedPayload;
+              nextIv = env.iv;
+            } else {
+              console.warn('[PKCHAT E2EE] Retry sending plaintext; peer public key unavailable:', {
+                messageId,
+                chatId: resolvedChatId,
+                reason: 'key_missing',
+              });
+              nextUseE2ee = false;
+              nextEncryptedPayload = undefined;
+              nextIv = undefined;
+            }
           } catch (encErr) {
             const encMsg = encErr instanceof Error ? encErr.message : 'Unable to encrypt message.';
             setMessages((prev) =>
@@ -6783,6 +7270,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             return false;
           }
         }
+        if (nextUseE2ee && !nextEncryptedPayload) {
+          nextUseE2ee = false;
+        }
 
         setMessages((prev) =>
           prev.map((m) =>
@@ -6792,6 +7282,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                   chatId: resolvedChatId,
                   senderId: uid,
                   participantIds: resolvedParticipantIds,
+                  e2eeEnabled: nextUseE2ee,
                   encryptedPayload: nextEncryptedPayload,
                   iv: nextIv,
                   deliveredTo: Array.from(new Set([uid, ...(m.deliveredTo || [])])),
@@ -6822,20 +7313,28 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           senderId: uid,
           senderName: targetMsg.senderName || getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber),
           senderLanguage: targetMsg.senderLanguage || userProfile?.preferredLanguage || 'en',
-          messageType: targetMsg.messageType,
-          msgType: targetMsg.msgType || targetMsg.messageType,
-          originalText: targetMsg.e2eeEnabled ? '' : targetMsg.originalText,
-          e2eeEnabled: targetMsg.e2eeEnabled,
-          encryptedPayload: targetMsg.e2eeEnabled ? nextEncryptedPayload : undefined,
-          iv: targetMsg.e2eeEnabled ? nextIv : undefined,
+          messageType: isRetryLocationMsg ? 'location' : targetMsg.messageType,
+          msgType: isRetryLocationMsg ? 'location' : targetMsg.msgType || targetMsg.messageType,
+          originalText: nextUseE2ee ? '' : targetMsg.originalText,
+          e2eeEnabled: nextUseE2ee,
+          encryptedPayload: nextUseE2ee ? nextEncryptedPayload : undefined,
+          iv: nextUseE2ee ? nextIv : undefined,
+          senderKeyId: nextUseE2ee ? targetMsg.senderKeyId : undefined,
+          recipientKeyId: nextUseE2ee ? targetMsg.recipientKeyId : undefined,
           mediaName: targetMsg.mediaName,
           mediaMimeType: targetMsg.mediaMimeType,
           mediaSize: targetMsg.mediaSize,
           mediaDuration: targetMsg.mediaDuration,
           thumbnailUrl: targetMsg.thumbnailUrl,
           mediaUrl: resolvedMediaUrl,
+          lat: targetMsg.lat,
+          lng: targetMsg.lng,
+          accuracy: targetMsg.accuracy,
+          mapsUrl: targetMsg.mapsUrl,
+          effect: targetMsg.effect,
+          metadata: targetMsg.metadata,
           replyToId: targetMsg.replyToId,
-          replyToText: targetMsg.e2eeEnabled ? undefined : targetMsg.replyToText,
+          replyToText: nextUseE2ee ? undefined : targetMsg.replyToText,
           replyToSender: targetMsg.replyToSender,
           occasionKey: targetMsg.occasionKey,
           expiresAtMs: targetMsg.expiresAtMs,
@@ -6921,8 +7420,9 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     }): Promise<TranslatedMessage | null> => {
       const msg = params.message;
       if (!msg || msg.messageType !== 'voice' || msg.deleted) return null;
+      if (msg.deliveryStatus === 'sending') return null;
       const safeSrc = typeof msg.mediaPreviewData === 'string' ? msg.mediaPreviewData.trim() : '';
-      if (!safeSrc) return null;
+      if (!safeSrc || safeSrc.startsWith('blob:')) return null;
 
       const requestedLang = (
         params.targetLanguage ||
@@ -6966,25 +7466,22 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
 
         try {
           let audioBase64 = '';
-          let mimeType =
-            msg.mediaMimeType && msg.mediaMimeType !== 'application/octet-stream'
-              ? msg.mediaMimeType
-              : 'audio/webm';
+          let mimeType = normalizeAudioMimeType(msg.mediaMimeType, safeSrc);
 
           if (safeSrc.startsWith('data:')) {
             const commaIdx = safeSrc.indexOf(',');
             if (commaIdx <= 0) {
-              throw new Error('Voice note audio stream is incomplete.');
+              return null;
             }
             const header = safeSrc.slice(5, commaIdx);
             const headerMime = header.split(';')[0]?.trim();
             if (headerMime && headerMime !== 'application/octet-stream') {
-              mimeType = headerMime;
+              mimeType = normalizeAudioMimeType(headerMime, safeSrc);
             }
             audioBase64 = safeSrc.slice(commaIdx + 1);
           } else {
             if (intentionalDataOff || (typeof navigator !== 'undefined' && navigator.onLine === false)) {
-              throw new Error('You are offline. Connect to translate this voice note.');
+              return null;
             }
             const fetchUrl = safeSrc.startsWith('/') ? resolveApiUrl(safeSrc) : safeSrc;
             const headers: Record<string, string> = {};
@@ -7007,17 +7504,17 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                 headers: Object.keys(headers).length > 0 ? headers : undefined,
               });
               if (!resp.ok) {
-                throw new Error(`Unable to load voice audio (${resp.status}).`);
+                return null;
               }
               blob = await resp.blob();
             } finally {
               window.clearTimeout(timer);
             }
-            if (blob.size > 6_000_000) {
-              throw new Error('Voice note exceeds 6 MB translation limit.');
+            if (blob.size <= 0 || blob.size > 6_000_000) {
+              return null;
             }
             if (blob.type && blob.type !== 'application/octet-stream') {
-              mimeType = blob.type;
+              mimeType = normalizeAudioMimeType(blob.type, safeSrc);
             }
             audioBase64 = await new Promise<string>((resolve, reject) => {
               const reader = new FileReader();
@@ -7030,11 +7527,8 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             });
           }
 
-          if (!audioBase64 || audioBase64.length < 8) {
-            throw new Error('Audio unavailable for transcription.');
-          }
-          if (audioBase64.length > 8_000_000) {
-            throw new Error('Voice note exceeds 8 MB payload limit.');
+          if (!audioBase64 || audioBase64.length < 8 || audioBase64.length > 8_000_000) {
+            return null;
           }
 
           const res = await transcribeAndTranslateAudio({
@@ -7051,9 +7545,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             translated || spoken || fallbackOriginal;
 
           if (!effectiveTranslated) {
-            throw new Error(
-              res.clarificationPrompt || 'No speech could be transcribed from this voice note.'
-            );
+            return null;
           }
 
           const myUid = supabaseUser?.id || userProfile?.uid || 'pkchat_local_user';
@@ -7093,11 +7585,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           });
           return record;
         } catch (err) {
-          const errMsg =
-            err instanceof Error && err.message
-              ? err.message
-              : 'Unable to translate voice message right now.';
-          setVoiceTranslationErrors((prev) => ({ ...prev, [cacheKey]: errMsg }));
+          console.warn('[PKCHAT Voice] Transcription skipped:', err);
           return null;
         } finally {
           voiceTranslationInFlightRef.current.delete(cacheKey);
@@ -7366,6 +7854,10 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
         throw new Error('New audio and video calls are temporarily paused during Emergency Security Lockdown.');
       }
       const uid = userProfile?.uid || userAccount?.uid || supabaseUser?.id || 'pkchat_local_user';
+      if (uid !== 'pkchat_local_user') {
+        // Non-blocking: ensure local public key exists (and sync when user_keys exists) without delaying call signaling.
+        void publishIdentityPublicKeyToSupabase(uid);
+      }
       if (
         uid !== 'pkchat_local_user' &&
         (typeof navigator === 'undefined' || navigator.onLine !== false)
@@ -7571,18 +8063,25 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       }
 
       // Broadcast call status, languages & WebRTC SDP over Supabase Realtime + `calls` table (zero Firebase calls)
-      await updateCallInRtdb({
-        callId,
-        senderId: uid,
-        participantIds,
-        status,
-        durationSeconds: safeDuration,
-        answerSdp: cleanAnswerSdp,
-        offerSdp: cleanOfferSdp,
-        callType: renegotiation?.callType,
-        sourceLanguage: cleanSourceLang,
-        targetLanguage: cleanTargetLang,
-      });
+      try {
+        await updateCallInRtdb({
+          callId,
+          senderId: uid,
+          participantIds,
+          status,
+          durationSeconds: safeDuration,
+          answerSdp: cleanAnswerSdp,
+          offerSdp: cleanOfferSdp,
+          callType: renegotiation?.callType,
+          sourceLanguage: cleanSourceLang,
+          targetLanguage: cleanTargetLang,
+        });
+      } catch (rtdbErr) {
+        console.info(
+          '[PKCHAT Call Signal] updateCallInRtdb deferred — keeping local call state active:',
+          rtdbErr instanceof Error ? rtdbErr.message : String(rtdbErr)
+        );
+      }
     },
     [userProfile?.uid]
   );
@@ -8766,10 +9265,23 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   );
 
   const triggerQuickSosOneTap = useCallback(async () => {
-    const gpsFix = await getFastAccurateGps({
-      latitude: consentedLocation?.latitude,
-      longitude: consentedLocation?.longitude,
-    });
+    const safeLoc = await getCurrentLocationSafe();
+    const gpsFix =
+      safeLoc.ok && typeof safeLoc.lat === 'number' && typeof safeLoc.lng === 'number'
+        ? {
+            latitude: safeLoc.lat,
+            longitude: safeLoc.lng,
+            accuracyMeters: safeLoc.accuracy,
+          }
+        : typeof consentedLocation?.latitude === 'number' &&
+            typeof consentedLocation?.longitude === 'number'
+          ? {
+              latitude: consentedLocation.latitude,
+              longitude: consentedLocation.longitude,
+              accuracyMeters: consentedLocation.accuracyMeters,
+            }
+          : null;
+    const locationError = !safeLoc.ok ? safeLoc.errorMessage : safeLoc.errorMessage;
     const senderName = getDisplayNameForUi(userProfile?.fullName, userAccount?.phoneNumber);
     const senderPhone =
       sanitizePhoneForTel(userAccount?.phoneNumber || supabaseUser?.phone || initialLocalProfile.phoneNumber) ||
@@ -8782,11 +9294,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
     const expiresAtMs = Date.now() + 8 * 60 * 60 * 1000;
     const { targetPeerUids } = matchEmergencyContactsToProfiles();
     const mapsUrl = gpsFix
-      ? `https://www.google.com/maps?q=${gpsFix.latitude.toFixed(6)},${gpsFix.longitude.toFixed(6)}`
+      ? buildStandardGoogleMapsUrl(gpsFix.latitude, gpsFix.longitude)
       : '';
 
     const noteLine = `${SOS_URGENT_PROTECTION_MESSAGE} From ${senderName}${senderPhone ? ` (${senderPhone})` : ''}. ${
-      mapsUrl ? `Live GPS: ${mapsUrl}` : 'Live GPS pending.'
+      mapsUrl ? `Live GPS: ${mapsUrl}` : 'Live GPS unavailable.'
     }`;
 
     await triggerSosAlert({
@@ -8847,6 +9359,7 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       offlineSmsDispatched: relayResult.offlineSmsDispatched,
       queuedOffline: relayResult.queuedOffline,
       alertId,
+      ...(locationError ? { locationError } : {}),
     };
   }, [
     consentedLocation?.latitude,
@@ -10523,6 +11036,11 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
                 item.mediaPreviewData.length <= 260_000))
               ? item.mediaPreviewData
               : undefined;
+          const itemIsLocation =
+            item.messageType === 'location' ||
+            item.msgType === 'location' ||
+            (typeof item.lat === 'number' && Number.isFinite(item.lat) && typeof item.lng === 'number' && Number.isFinite(item.lng));
+          const itemUseE2ee = Boolean(!itemIsLocation && item.e2eeEnabled && item.encryptedPayload);
           const res = await publishMessageToSupabaseDetailed({
             messageId: item.messageId,
             chatId: effectiveChatId,
@@ -10531,20 +11049,28 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
             senderId: effectiveSenderId,
             senderName: item.senderName,
             senderLanguage: item.senderLanguage,
-            messageType: item.messageType,
-            msgType: item.msgType || item.messageType,
-            originalText: item.e2eeEnabled ? '' : item.originalText,
-            e2eeEnabled: item.e2eeEnabled,
-            encryptedPayload: item.e2eeEnabled ? item.encryptedPayload : undefined,
-            iv: item.e2eeEnabled ? item.iv : undefined,
+            messageType: itemIsLocation ? 'location' : item.messageType,
+            msgType: itemIsLocation ? 'location' : item.msgType || item.messageType,
+            originalText: itemUseE2ee ? '' : item.originalText,
+            e2eeEnabled: itemUseE2ee,
+            encryptedPayload: itemUseE2ee ? item.encryptedPayload : undefined,
+            iv: itemUseE2ee ? item.iv : undefined,
+            senderKeyId: itemUseE2ee ? item.senderKeyId : undefined,
+            recipientKeyId: itemUseE2ee ? item.recipientKeyId : undefined,
             mediaName: item.mediaName,
             mediaMimeType: item.mediaMimeType,
             mediaSize: item.mediaSize,
             mediaDuration: item.mediaDuration,
             thumbnailUrl: item.thumbnailUrl,
             mediaUrl: itemMediaUrl,
+            lat: item.lat,
+            lng: item.lng,
+            accuracy: item.accuracy,
+            mapsUrl: item.mapsUrl,
+            effect: item.effect,
+            metadata: item.metadata,
             replyToId: item.replyToId,
-            replyToText: item.e2eeEnabled ? undefined : item.replyToText,
+            replyToText: itemUseE2ee ? undefined : item.replyToText,
             expiresAtMs: item.expiresAtMs,
           });
           if (!res.ok) {
