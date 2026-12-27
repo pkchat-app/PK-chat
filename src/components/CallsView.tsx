@@ -232,7 +232,8 @@ export function CallsView() {
     setDurationSec(0);
   }, []);
   const [micMuted, setMicMuted] = useState(false);
-  const [speakerOn, setSpeakerOn] = useState<boolean>(() => isVideo);
+  const [speakerPreferred, setSpeakerPreferred] = useState<boolean>(() => isVideo);
+  const speakerOn = isVideo || speakerPreferred;
   const [callStatusLabel, setCallStatusLabel] = useState<'Idle' | 'Offline' | 'Connecting...' | 'Calling...' | 'Ringing...' | 'Connected' | 'Reconnecting...' | 'Failed' | 'Declined' | 'Missed' | 'Call Ended'>('Idle');
   const [cameraOff, setCameraOff] = useState(!isVideo);
   const [silentBeautyFilter, setSilentBeautyFilter] = useState<string>(() =>
