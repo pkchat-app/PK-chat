@@ -13,6 +13,7 @@ import {
 } from '../lib/audioTones';
 import { isFreshIncomingCall, resolveOrderedCallParticipants } from '../lib/callSignaling';
 import {
+  getActiveLockedCallScreenId,
   isCallHandled,
   isCallMediaActive,
   isCallScreenLockedByOther,
@@ -20,6 +21,7 @@ import {
   releaseCallActionLock,
   releaseCallRingtoneLock,
   releaseCallScreenLock,
+  setCallMediaActive,
   tryAcquireCallActionLock,
   tryAcquireCallRingtoneLock,
   tryAcquireCallScreenLock,
@@ -28,6 +30,8 @@ import {
   checkCallMediaPermissions,
   ensureFeaturePermissions,
 } from '../lib/androidPermissions';
+import { getSupabaseClient } from '../lib/supabaseClient';
+import { broadcastCallRingingAckWithRetry } from '../lib/realtimeDb';
 
 const IS_DEV_BUILD = (() => {
   try {
@@ -228,23 +232,74 @@ export function IncomingCallOverlay() {
             }
       );
     };
+    const onCallSessionClosed = (ev: Event) => {
+      if (!mountedRef.current) return;
+      const closedId = (
+        (ev as CustomEvent<{ callId?: string | null; reason?: string }>).detail?.callId || ''
+      ).trim();
+      if (closedId) {
+        handledCallIdsRef.current.add(closedId);
+        markCallHandled(closedId);
+        setCallMediaActive(closedId, false);
+        releaseCallActionLock(closedId);
+        releaseCallRingtoneLock(closedId);
+        releaseCallScreenLock(closedId);
+        if (actionInFlightCallIdRef.current === closedId) {
+          actionInFlightCallIdRef.current = null;
+        }
+        if (lastRingingRef.current?.callId === closedId) {
+          lastRingingRef.current = null;
+        }
+        setNativePushCall((prev) => (prev && prev.callId === closedId ? null : prev));
+        setSimulatedCall((prev) => (prev && prev.callId === closedId ? null : prev));
+      } else {
+        actionInFlightCallIdRef.current = null;
+        lastRingingRef.current = null;
+        setNativePushCall(null);
+      }
+      stopRingingLoop();
+      stopOutgoingRingbackLoop();
+    };
     window.addEventListener(RINGTONE_STATE_EVENT, onRingState);
     if (IS_DEV_BUILD) {
       window.addEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
     }
     window.addEventListener('pkchat-native-incoming-call', onNativeIncomingPush);
+    window.addEventListener('pkchat-call-session-closed', onCallSessionClosed);
     return () => {
       window.removeEventListener(RINGTONE_STATE_EVENT, onRingState);
       if (IS_DEV_BUILD) {
         window.removeEventListener('pkchat-simulate-incoming-call', onSimulateIncoming);
       }
       window.removeEventListener('pkchat-native-incoming-call', onNativeIncomingPush);
+      window.removeEventListener('pkchat-call-session-closed', onCallSessionClosed);
     };
   }, []);
 
   const safeCallRecords = Array.isArray(callRecords) ? callRecords : [];
   const safeContacts = Array.isArray(contacts) ? contacts : [];
   const currentUid = supabaseUser?.id || userProfile?.uid;
+
+  const isBlockedByAnotherLiveCall = (candidateCallId: string): boolean => {
+    const lockedId = getActiveLockedCallScreenId();
+    if (!lockedId || lockedId === candidateCallId) return false;
+    const lockedRec = safeCallRecords.find((r) => r && r.callId === lockedId);
+    const lockedStatus = lockedRec?.status as string | undefined;
+    const lockedIsTerminal =
+      lockedStatus === 'ended' ||
+      lockedStatus === 'declined' ||
+      lockedStatus === 'missed' ||
+      lockedStatus === 'cancelled';
+    if (lockedIsTerminal || (isCallHandled(lockedId) && !isCallMediaActive(lockedId))) {
+      setCallMediaActive(lockedId, false);
+      releaseCallRingtoneLock(lockedId);
+      releaseCallScreenLock(lockedId);
+      releaseCallActionLock(lockedId);
+      return false;
+    }
+    return isCallScreenLockedByOther(candidateCallId);
+  };
+
   const realIncomingCall = currentUid
     ? safeCallRecords.find(
         (c) =>
@@ -252,7 +307,7 @@ export function IncomingCallOverlay() {
           isFreshIncomingCall(c, currentUid, dismissedCallId) &&
           !isCallHandled(c.callId) &&
           !isCallMediaActive(c.callId) &&
-          !isCallScreenLockedByOther(c.callId)
+          !isBlockedByAnotherLiveCall(c.callId)
       ) || null
     : null;
 
@@ -281,7 +336,7 @@ export function IncomingCallOverlay() {
         nativePushCall.callId !== dismissedCallId &&
         !isCallHandled(nativePushCall.callId) &&
         !isCallMediaActive(nativePushCall.callId) &&
-        !isCallScreenLockedByOther(nativePushCall.callId)
+        !isBlockedByAnotherLiveCall(nativePushCall.callId)
       ? {
           callId: nativePushCall.callId,
           callerId: nativePushCall.callerId || '',
@@ -328,6 +383,9 @@ export function IncomingCallOverlay() {
     activeCallType,
     activeCallerName,
     activeCallerPhone,
+    activeCallerId: activeIncoming?.callerId || '',
+    activeParticipantIds: activeIncoming?.participantIds || ([] as string[]),
+    currentUid: currentUid || '',
   });
   incomingMetaRef.current = {
     activeCallIsGroup,
@@ -335,6 +393,9 @@ export function IncomingCallOverlay() {
     activeCallType,
     activeCallerName,
     activeCallerPhone,
+    activeCallerId: activeIncoming?.callerId || '',
+    activeParticipantIds: activeIncoming?.participantIds || [],
+    currentUid: currentUid || '',
   };
 
   useEffect(() => {
@@ -413,7 +474,13 @@ export function IncomingCallOverlay() {
       return undefined;
     }
     if (!tryAcquireCallScreenLock(activeCallKey)) {
-      return undefined;
+      const staleLockId = getActiveLockedCallScreenId();
+      if (staleLockId && staleLockId !== activeCallKey && isCallHandled(staleLockId) && !isCallMediaActive(staleLockId)) {
+        releaseCallScreenLock(staleLockId);
+      }
+      if (!tryAcquireCallScreenLock(activeCallKey)) {
+        return undefined;
+      }
     }
     const meta = incomingMetaRef.current;
     setMutedRing(false);
@@ -442,11 +509,41 @@ export function IncomingCallOverlay() {
       // Ignore notification errors in restricted sandbox
     }
 
-    const ringTimeoutMs = Math.max(DEFAULT_RING_TIMEOUT_MS, FULL_TRACK_RING_TIMEOUT_MS);
+    // Confirm ring delivery immediately to the caller via both Supabase Realtime broadcast and public.calls.ringing_ack
+    if (!meta.activeCallIsSimulated && meta.currentUid && meta.currentUid !== 'pkchat_local_user') {
+      if (meta.activeCallerId && meta.activeCallerId !== meta.currentUid) {
+        void broadcastCallRingingAckWithRetry({
+          callId: activeCallKey,
+          senderId: meta.currentUid,
+          callerId: meta.activeCallerId,
+          participantIds: meta.activeParticipantIds,
+          callType: meta.activeCallType,
+        }).catch(() => {});
+      }
+      void (async () => {
+        try {
+          const { error } = await getSupabaseClient()
+            .from('calls')
+            .update({ ringing_ack: true, updated_at: new Date().toISOString() })
+            .eq('call_id', activeCallKey)
+            .eq('status', 'ringing');
+          if (error) {
+            // Gracefully ignore missing ringing_ack column if DB migration has not been applied yet
+            console.debug('[PKCHAT Call] ringing_ack update skipped:', error.message);
+          }
+        } catch {
+          // Non-fatal: Realtime broadcast ACK already sent above
+        }
+      })();
+    }
+
+    const ringTimeoutMs = Math.min(30_000, DEFAULT_RING_TIMEOUT_MS, FULL_TRACK_RING_TIMEOUT_MS);
     const missedTimer = window.setTimeout(() => {
       stopRingingLoop();
       stopOutgoingRingbackLoop();
       markCallHandled(activeCallKey);
+      setCallMediaActive(activeCallKey, false);
+      releaseCallActionLock(activeCallKey);
       releaseCallRingtoneLock(activeCallKey);
       releaseCallScreenLock(activeCallKey);
       if (!mountedRef.current) return;
@@ -455,7 +552,13 @@ export function IncomingCallOverlay() {
         setSimulatedCall(null);
       } else {
         setDismissedCallId(activeCallKey);
+        setActiveCallId(null);
         void updateCallStatusRef.current(activeCallKey, 'missed', 0).catch(() => {});
+        window.dispatchEvent(
+          new CustomEvent('pkchat-call-session-closed', {
+            detail: { callId: activeCallKey, reason: 'missed' },
+          })
+        );
       }
       if (snapshot && snapshot.callId === activeCallKey) {
         triggerMissedCallAlertRef.current(snapshot);
@@ -644,6 +747,7 @@ export function IncomingCallOverlay() {
     actionInFlightCallIdRef.current = callId;
     handledCallIdsRef.current.add(callId);
     markCallHandled(callId);
+    setCallMediaActive(callId, false);
     releaseCallRingtoneLock(callId);
     releaseCallScreenLock(callId);
     setNativePushCall(null);
@@ -662,6 +766,11 @@ export function IncomingCallOverlay() {
     });
     setDismissedCallId(callId);
     setActiveCallId(null);
+    window.dispatchEvent(
+      new CustomEvent('pkchat-call-session-closed', {
+        detail: { callId, reason: 'declined' },
+      })
+    );
     try {
       await updateCallStatus(
         callId,

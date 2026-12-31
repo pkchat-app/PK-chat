@@ -1393,6 +1393,37 @@
   will-change: transform, opacity;
 }
 
+/* One-time Peace Dove flight across PK Chat Official chat box */
+@keyframes pk-peace-dove-flight {
+  0% {
+    transform: translate3d(-16vw, 18px, 0) scale(0.85) rotate(-6deg);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.96;
+  }
+  38% {
+    transform: translate3d(26vw, -8px, 0) scale(1.04) rotate(2deg);
+    opacity: 0.98;
+  }
+  68% {
+    transform: translate3d(68vw, 6px, 0) scale(0.98) rotate(-3deg);
+    opacity: 0.94;
+  }
+  92% {
+    opacity: 0.72;
+  }
+  100% {
+    transform: translate3d(114vw, -18px, 0) scale(0.82) rotate(5deg);
+    opacity: 0;
+  }
+}
+
+.animate-pk-peace-dove-flight {
+  animation: pk-peace-dove-flight 2.6s cubic-bezier(0.22, 0.61, 0.36, 1) forwards;
+  will-change: transform, opacity;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

@@ -75,6 +75,10 @@ export interface UserProfile {
   aboutVisibility?: 'everyone' | 'contacts' | 'nobody';
   blockedUserIds?: string[];
   e2eePublicKey?: string;
+  welcomeSent?: boolean;
+  welcome_sent?: boolean;
+  welcomeVoicePlayed?: boolean;
+  welcome_voice_played?: boolean;
   onlineStatus: 'online' | 'away' | 'offline';
   lastSeen?: unknown;
   createdAt?: unknown;

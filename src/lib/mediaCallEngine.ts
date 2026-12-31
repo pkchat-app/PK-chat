@@ -327,12 +327,13 @@ export async function acquireCrystalClearMediaStream(
       });
       const hasVideo = stream.getVideoTracks().some((t) => t.readyState === 'live');
       const hasAudio = stream.getAudioTracks().some((t) => t.readyState === 'live');
+      const degraded = wantVideo && !hasVideo && hasAudio;
       return {
         stream,
         hasVideo,
         hasAudio,
-        degradedToAudioOnly: wantVideo && !hasVideo && hasAudio,
-        lastError: null,
+        degradedToAudioOnly: degraded,
+        lastError: degraded ? lastError : null,
       };
     } catch (err) {
       lastError = err;
@@ -346,12 +347,13 @@ export async function acquireCrystalClearMediaStream(
           });
           const hasVideo = retried.getVideoTracks().some((t) => t.readyState === 'live');
           const hasAudio = retried.getAudioTracks().some((t) => t.readyState === 'live');
+          const degraded = wantVideo && !hasVideo && hasAudio;
           return {
             stream: retried,
             hasVideo,
             hasAudio,
-            degradedToAudioOnly: wantVideo && !hasVideo && hasAudio,
-            lastError: null,
+            degradedToAudioOnly: degraded,
+            lastError: degraded ? lastError : null,
           };
         } catch (retryErr) {
           lastError = retryErr;
@@ -538,6 +540,7 @@ export interface PeerAutoReconnectCallbacks {
   maxAttempts?: number;
   disconnectGraceMs?: number;
   reconnectStallTimeoutMs?: number;
+  permanentFailureGraceMs?: number;
   hasTurnRelay?: boolean;
   turnConfigFailed?: boolean;
   allowInitialIceRestart?: boolean;
@@ -547,8 +550,8 @@ export interface PeerAutoReconnectCallbacks {
 /**
  * Monitors an RTCPeerConnection for brief network drops ('disconnected' / 'failed')
  * and Wi-Fi <-> 4G/5G network interface switches, automatically triggering pc.restartIce()
- * and bounded ICE-restart SDP renegotiation. Stops cleanly after the allowed attempt limit
- * (or after a single ICE restart when TURN/ICE config failed) instead of looping silently.
+ * and bounded ICE-restart SDP renegotiation. Waits up to `permanentFailureGraceMs` (default 12s)
+ * before reporting permanent failure so brief handovers recover seamlessly.
  */
 export function attachPeerAutoReconnect(
   pc: RTCPeerConnection,
@@ -556,12 +559,12 @@ export function attachPeerAutoReconnect(
 ): () => void {
   const hasTurnRelay = callbacks.hasTurnRelay ?? true;
   const turnConfigFailed = callbacks.turnConfigFailed ?? false;
-  const maxAttempts = callbacks.maxAttempts ?? (turnConfigFailed ? 1 : 4);
+  const maxAttempts = callbacks.maxAttempts ?? 4;
   const allowInitialIceRestart = callbacks.allowInitialIceRestart ?? true;
-  const maxIceRestartOffers =
-    callbacks.maxIceRestartOffers ?? (!hasTurnRelay || turnConfigFailed ? 1 : 2);
-  const disconnectGraceMs = callbacks.disconnectGraceMs ?? 2000;
-  const reconnectStallTimeoutMs = callbacks.reconnectStallTimeoutMs ?? 12000;
+  const maxIceRestartOffers = callbacks.maxIceRestartOffers ?? 3;
+  const disconnectGraceMs = callbacks.disconnectGraceMs ?? 1500;
+  const reconnectStallTimeoutMs = callbacks.reconnectStallTimeoutMs ?? 4000;
+  const permanentFailureGraceMs = callbacks.permanentFailureGraceMs ?? 12000;
 
   let attempts = 0;
   let iceRestartOffersSent = 0;
@@ -569,6 +572,8 @@ export function attachPeerAutoReconnect(
   let disconnectTimer: number | null = null;
   let networkSwitchTimer: number | null = null;
   let reconnectWatchdogTimer: number | null = null;
+  let permanentFailureTimer: number | null = null;
+  let pendingRestartOfferOnStable = false;
   let restartingSdp = false;
   let permanentlyFailed = false;
   let detached = false;
@@ -586,6 +591,11 @@ export function attachPeerAutoReconnect(
       window.clearTimeout(reconnectWatchdogTimer);
       reconnectWatchdogTimer = null;
     }
+    if (permanentFailureTimer !== null) {
+      window.clearTimeout(permanentFailureTimer);
+      permanentFailureTimer = null;
+    }
+    pendingRestartOfferOnStable = false;
   };
 
   const failPermanently = (reason: PeerFailureReason) => {
@@ -598,66 +608,94 @@ export function attachPeerAutoReconnect(
     callbacks.onPermanentFailure?.(reason);
   };
 
+  const schedulePermanentFailureDeadline = (reason: PeerFailureReason) => {
+    if (detached || permanentlyFailed || permanentFailureTimer !== null) return;
+    permanentFailureTimer = window.setTimeout(() => {
+      permanentFailureTimer = null;
+      if (detached || permanentlyFailed || pc.connectionState === 'closed') return;
+      const ice = pc.iceConnectionState;
+      const conn = pc.connectionState;
+      if (ice !== 'connected' && ice !== 'completed' && conn !== 'connected') {
+        failPermanently(reason);
+      }
+    }, permanentFailureGraceMs);
+  };
+
+  const sendIceRestartOfferIfPossible = () => {
+    if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
+    const canOfferRestart = wasConnectedOnce || allowInitialIceRestart;
+    if (!callbacks.onIceRestartOffer || !canOfferRestart || iceRestartOffersSent >= maxIceRestartOffers) {
+      return;
+    }
+    if (restartingSdp) return;
+    if (pc.signalingState !== 'stable') {
+      pendingRestartOfferOnStable = true;
+      return;
+    }
+    pendingRestartOfferOnStable = false;
+    restartingSdp = true;
+    iceRestartOffersSent += 1;
+    void pc
+      .createOffer({ iceRestart: true })
+      .then(async (offer) => {
+        if (detached || pc.signalingState !== 'stable') return;
+        await pc.setLocalDescription(offer);
+        const sdp = pc.localDescription?.sdp || offer.sdp;
+        if (sdp && !detached) {
+          callbacks.onIceRestartOffer?.(sdp);
+        }
+      })
+      .catch((err) => {
+        console.warn('[PKCHAT WebRTC] ICE restart offer failed:', err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        restartingSdp = false;
+      });
+  };
+
   const triggerRestart = (reason: 'ice_drop' | 'network_switch' = 'ice_drop') => {
     if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
+    const failureReason: PeerFailureReason =
+      turnConfigFailed || !hasTurnRelay ? 'turn_unavailable' : 'max_attempts';
+    schedulePermanentFailureDeadline(failureReason);
     if (reason === 'ice_drop' && attempts >= maxAttempts) {
-      const failureReason: PeerFailureReason =
-        turnConfigFailed || !hasTurnRelay ? 'turn_unavailable' : 'max_attempts';
-      failPermanently(failureReason);
       return;
     }
     attempts = Math.min(maxAttempts, attempts + 1);
     console.warn(
-      `[PKCHAT WebRTC] ICE restart attempt ${attempts}/${maxAttempts} (ice=${pc.iceConnectionState}, conn=${pc.connectionState}, sig=${pc.signalingState}, turn=${hasTurnRelay}, turnErr=${turnConfigFailed})`
+      `[PKCHAT WebRTC] ICE restart attempt ${attempts}/${maxAttempts} (reason=${reason}, ice=${pc.iceConnectionState}, conn=${pc.connectionState}, sig=${pc.signalingState}, turn=${hasTurnRelay}, turnErr=${turnConfigFailed})`
     );
     callbacks.onReconnecting?.(attempts, maxAttempts);
 
     if (reconnectWatchdogTimer !== null) {
       window.clearTimeout(reconnectWatchdogTimer);
     }
-    reconnectWatchdogTimer = window.setTimeout(() => {
-      reconnectWatchdogTimer = null;
-      if (detached || permanentlyFailed || pc.connectionState === 'closed') return;
-      const ice = pc.iceConnectionState;
-      const conn = pc.connectionState;
-      if (ice !== 'connected' && ice !== 'completed' && conn !== 'connected') {
-        triggerRestart('ice_drop');
-      }
-    }, reconnectStallTimeoutMs);
+    if (attempts < maxAttempts) {
+      reconnectWatchdogTimer = window.setTimeout(() => {
+        reconnectWatchdogTimer = null;
+        if (detached || permanentlyFailed || pc.connectionState === 'closed') return;
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        if (ice !== 'connected' && ice !== 'completed' && conn !== 'connected') {
+          triggerRestart('ice_drop');
+        }
+      }, reconnectStallTimeoutMs);
+    }
 
     try {
       if (typeof pc.restartIce === 'function') {
         pc.restartIce();
       }
-      const canOfferRestart = wasConnectedOnce || allowInitialIceRestart;
-      if (
-        callbacks.onIceRestartOffer &&
-        !restartingSdp &&
-        canOfferRestart &&
-        iceRestartOffersSent < maxIceRestartOffers &&
-        pc.signalingState === 'stable'
-      ) {
-        restartingSdp = true;
-        iceRestartOffersSent += 1;
-        void pc
-          .createOffer({ iceRestart: true })
-          .then(async (offer) => {
-            if (detached || pc.signalingState !== 'stable') return;
-            await pc.setLocalDescription(offer);
-            const sdp = pc.localDescription?.sdp || offer.sdp;
-            if (sdp && !detached) {
-              callbacks.onIceRestartOffer?.(sdp);
-            }
-          })
-          .catch((err) => {
-            console.warn('[PKCHAT WebRTC] ICE restart offer failed:', err instanceof Error ? err.message : String(err));
-          })
-          .finally(() => {
-            restartingSdp = false;
-          });
-      }
+      sendIceRestartOfferIfPossible();
     } catch {
       // Peer may have closed concurrently
+    }
+  };
+
+  const handleSignalingStateChange = () => {
+    if (detached || permanentlyFailed) return;
+    if (pendingRestartOfferOnStable && pc.signalingState === 'stable') {
+      sendIceRestartOfferIfPossible();
     }
   };
 
@@ -667,8 +705,8 @@ export function attachPeerAutoReconnect(
     const conn = pc.connectionState;
 
     if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+      const recovering = wasConnectedOnce && (attempts > 0 || permanentFailureTimer !== null);
       clearTimer();
-      const recovering = wasConnectedOnce && attempts > 0;
       wasConnectedOnce = true;
       attempts = 0;
       iceRestartOffersSent = 0;
@@ -680,12 +718,18 @@ export function attachPeerAutoReconnect(
     }
 
     if (ice === 'failed' || conn === 'failed') {
-      clearTimer();
+      if (disconnectTimer !== null) {
+        window.clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
       triggerRestart('ice_drop');
       return;
     }
 
     if ((ice === 'disconnected' || conn === 'disconnected') && disconnectTimer === null) {
+      const failureReason: PeerFailureReason =
+        turnConfigFailed || !hasTurnRelay ? 'turn_unavailable' : 'max_attempts';
+      schedulePermanentFailureDeadline(failureReason);
       disconnectTimer = window.setTimeout(() => {
         disconnectTimer = null;
         if (detached || permanentlyFailed) return;
@@ -701,8 +745,16 @@ export function attachPeerAutoReconnect(
     }
   };
 
-  const handleNetworkHandoff = () => {
+  const handleNetworkOffline = () => {
     if (detached || permanentlyFailed || !wasConnectedOnce) return;
+    callbacks.onReconnecting?.(Math.max(1, attempts), maxAttempts);
+    const failureReason: PeerFailureReason =
+      turnConfigFailed || !hasTurnRelay ? 'turn_unavailable' : 'max_attempts';
+    schedulePermanentFailureDeadline(failureReason);
+  };
+
+  const handleNetworkHandoff = () => {
+    if (detached || permanentlyFailed || (!wasConnectedOnce && !allowInitialIceRestart)) return;
     if (networkSwitchTimer !== null) {
       window.clearTimeout(networkSwitchTimer);
     }
@@ -711,14 +763,16 @@ export function attachPeerAutoReconnect(
       networkSwitchTimer = null;
       if (detached || permanentlyFailed || pc.signalingState === 'closed' || pc.connectionState === 'closed') return;
       triggerRestart('network_switch');
-    }, 600);
+    }, 500);
   };
 
   pc.addEventListener('iceconnectionstatechange', evaluateState);
   pc.addEventListener('connectionstatechange', evaluateState);
+  pc.addEventListener('signalingstatechange', handleSignalingStateChange);
 
   if (typeof window !== 'undefined') {
     window.addEventListener('online', handleNetworkHandoff);
+    window.addEventListener('offline', handleNetworkOffline);
   }
   const navConn =
     typeof navigator !== 'undefined'
@@ -736,8 +790,10 @@ export function attachPeerAutoReconnect(
     clearTimer();
     pc.removeEventListener('iceconnectionstatechange', evaluateState);
     pc.removeEventListener('connectionstatechange', evaluateState);
+    pc.removeEventListener('signalingstatechange', handleSignalingStateChange);
     if (typeof window !== 'undefined') {
       window.removeEventListener('online', handleNetworkHandoff);
+      window.removeEventListener('offline', handleNetworkOffline);
     }
     navConn?.removeEventListener?.('change', handleNetworkHandoff);
   };

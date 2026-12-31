@@ -20,6 +20,7 @@ import {
   lazyWithRetry,
 } from './components/ErrorBoundary';
 import { IncomingCallOverlay } from './components/IncomingCallOverlay';
+import { WelcomeVoiceCallOverlay } from './components/WelcomeVoiceCallOverlay';
 import { AuthReloginModal } from './components/AuthReloginModal';
 import { getSupabaseConfigStatus } from './lib/supabaseClient';
 import { AppI18nProvider } from './lib/i18n';
@@ -80,6 +81,9 @@ function LocalizedAppShell() {
       </SafeRenderBoundary>
       <SafeRenderBoundary compact label="Session Sign In" fallback={null}>
         <AuthReloginModal />
+      </SafeRenderBoundary>
+      <SafeRenderBoundary compact label="Welcome Voice Call" fallback={null}>
+        <WelcomeVoiceCallOverlay />
       </SafeRenderBoundary>
     </AppI18nProvider>
   );

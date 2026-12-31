@@ -383,7 +383,7 @@ export function resolveFestivalGreetings(now = new Date(), userName?: string): F
     list.push({
       id: 'new-year',
       occasion: 'Happy New Year',
-      message: `${greetingName}, wishing you a healthy, peaceful, and bright New Year filled with warmth, togetherness, and every blessing. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing you a healthy, peaceful, and bright New Year filled with warmth, togetherness, and every blessing. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
       startsOneDayPrior: true,
     });
   }
@@ -391,70 +391,70 @@ export function resolveFestivalGreetings(now = new Date(), userName?: string): F
     list.push({
       id: 'thai-pongal',
       occasion: 'Thai Pongal & Makar Sankranti',
-      message: `${greetingName}, may this harvest season fill your home with abundance, gratitude, good health, and joyful moments together. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may this harvest season fill your home with abundance, gratitude, good health, and joyful moments together. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('lunar_new_year', year, mmdd)) {
     list.push({
       id: 'lunar-new-year',
       occasion: 'Lunar New Year',
-      message: `${greetingName}, wishing your household harmony, good fortune, and renewed joy in the Lunar New Year. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing your household harmony, good fortune, and renewed joy in the Lunar New Year. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('maha_shivaratri', year, mmdd)) {
     list.push({
       id: 'maha-shivaratri',
       occasion: 'Maha Shivaratri',
-      message: `${greetingName}, may the sacred night of Maha Shivaratri bring calm strength, grace, and serenity to your home. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may the sacred night of Maha Shivaratri bring calm strength, grace, and serenity to your home. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('ramadan_start', year, mmdd)) {
     list.push({
       id: 'ramadan-mubarak',
       occasion: 'Ramadan Mubarak',
-      message: `${greetingName}, wishing you a blessed and peaceful Ramadan filled with reflection, kindness, and togetherness. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing you a blessed and peaceful Ramadan filled with reflection, kindness, and togetherness. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('holi', year, mmdd)) {
     list.push({
       id: 'holi',
       occasion: 'Happy Holi',
-      message: `${greetingName}, may your home be filled with bright colors of unity, laughter, and heartfelt happiness this Holi. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may your home be filled with bright colors of unity, laughter, and heartfelt happiness this Holi. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (month === 3 && day === 8) {
     list.push({
       id: 'womens-day',
       occasion: "International Women's Day",
-      message: `${greetingName}, celebrating the strength, care, and inspiration of the wonderful women in your home and across every community. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, celebrating the strength, care, and inspiration of the wonderful women in your home and across every community. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('eid_al_fitr', year, mmdd)) {
     list.push({
       id: 'eid-al-fitr',
       occasion: 'Eid Mubarak (Eid al-Fitr)',
-      message: `${greetingName}, warm Eid Mubarak wishes! May peace, joy, and abundant blessings surround your home today and always. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, warm Eid Mubarak wishes! May peace, joy, and abundant blessings surround your home today and always. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('easter', year, mmdd)) {
     list.push({
       id: 'easter',
       occasion: 'Happy Easter',
-      message: `${greetingName}, wishing your home renewed hope, love, and quiet peace on this blessed Easter Sunday. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing your home renewed hope, love, and quiet peace on this blessed Easter Sunday. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (month === 4 && (day === 13 || day === 14)) {
     list.push({
       id: 'tamil-sinhala-new-year',
       occasion: 'Tamil & Sinhala New Year · Puthandu · Vishu · Baisakhi',
-      message: `${greetingName}, wishing you a joyful New Year filled with unity, good health, and prosperity for every generation in your home. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing you a joyful New Year filled with unity, good health, and prosperity for every generation in your home. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('vesak', year, mmdd)) {
     list.push({
       id: 'vesak',
       occasion: 'Vesak & Buddha Purnima',
-      message: `${greetingName}, may the gentle light of Vesak bring compassion, mindfulness, and lasting peace to your household. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may the gentle light of Vesak bring compassion, mindfulness, and lasting peace to your household. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   // Mother's Day (Second Sunday of May)
@@ -462,14 +462,14 @@ export function resolveFestivalGreetings(now = new Date(), userName?: string): F
     list.push({
       id: 'mothers-day',
       occasion: "Happy Mother's Day",
-      message: `${greetingName}, honoring every mother's endless warmth, care, and quiet sacrifices with heartfelt love and gratitude today. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, honoring every mother's endless warmth, care, and quiet sacrifices with heartfelt love and gratitude today. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('eid_al_adha', year, mmdd)) {
     list.push({
       id: 'eid-al-adha',
       occasion: 'Eid al-Adha Mubarak',
-      message: `${greetingName}, sending warm Eid al-Adha wishes of generosity, unity, and heartfelt peace to everyone in your home. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, sending warm Eid al-Adha wishes of generosity, unity, and heartfelt peace to everyone in your home. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   // Father's Day (Third Sunday of June)
@@ -477,56 +477,56 @@ export function resolveFestivalGreetings(now = new Date(), userName?: string): F
     list.push({
       id: 'fathers-day',
       occasion: "Happy Father's Day",
-      message: `${greetingName}, wishing every father strength, good health, and deep joy surrounded by loved ones today. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing every father strength, good health, and deep joy surrounded by loved ones today. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('onam', year, mmdd)) {
     list.push({
       id: 'onam',
       occasion: 'Happy Onam',
-      message: `${greetingName}, wishing your home a harvest of harmony, warmth, and joyful family gatherings this Onam. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing your home a harvest of harmony, warmth, and joyful family gatherings this Onam. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (month === 9 && day === 21) {
     list.push({
       id: 'peace-day',
       occasion: 'International Day of Peace',
-      message: `${greetingName}, may kindness, mutual respect, and harmony always unite our families and communities across the world. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may kindness, mutual respect, and harmony always unite our families and communities across the world. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('vijayadashami', year, mmdd)) {
     list.push({
       id: 'vijayadashami',
       occasion: 'Navaratri & Vijayadashami',
-      message: `${greetingName}, wishing you wisdom, fresh beginnings, and happiness across every step ahead this Vijayadashami. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing you wisdom, fresh beginnings, and happiness across every step ahead this Vijayadashami. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('deepavali', year, mmdd)) {
     list.push({
       id: 'deepavali',
       occasion: 'Happy Deepavali / Diwali',
-      message: `${greetingName}, may the Festival of Lights brighten your home with love, good health, and peaceful togetherness. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, may the Festival of Lights brighten your home with love, good health, and peaceful togetherness. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('guru_nanak_jayanti', year, mmdd)) {
     list.push({
       id: 'guru-nanak-jayanti',
       occasion: 'Guru Nanak Jayanti',
-      message: `${greetingName}, wishing you humility, kindness, and harmony on the blessed occasion of Guru Nanak Jayanti. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing you humility, kindness, and harmony on the blessed occasion of Guru Nanak Jayanti. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (matchesMultiYearDate('hanukkah', year, mmdd)) {
     list.push({
       id: 'hanukkah',
       occasion: 'Happy Hanukkah',
-      message: `${greetingName}, wishing your home warm light, gratitude, and peaceful celebration throughout Hanukkah. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing your home warm light, gratitude, and peaceful celebration throughout Hanukkah. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
   if (month === 12 && day >= 24 && day <= 26) {
     list.push({
       id: 'christmas',
       occasion: 'Merry Christmas',
-      message: `${greetingName}, wishing your home a warm, joyful Christmas filled with love, comfort, and peaceful togetherness. — PRASANTH KERANSIYA`,
+      message: `${greetingName}, wishing your home a warm, joyful Christmas filled with love, comfort, and peaceful togetherness. — With love, Founders: PRASANTH KERANSIYA (PK Chat Official)`,
     });
   }
 

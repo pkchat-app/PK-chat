@@ -15,6 +15,95 @@ export {
 
 export const OFFICIAL_READ_CHANGED_EVENT = 'pkchat-official-read-changed';
 
+export const OFFICIAL_WELCOME_UPDATED_EVENT = 'pkchat-official-welcome-updated';
+export const WELCOME_VOICE_TRIGGER_EVENT = 'pkchat-official-welcome-voice-trigger';
+export const WELCOME_VOICE_PLAYED_EVENT = 'pkchat-official-welcome-voice-played';
+export const WELCOME_GREETING_ID = 'greeting_welcome_official';
+export const OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_TA =
+  '— With love, Founders: ஈழத்தமிழர் PRASANTH KERANSIYA (PK Chat Official)';
+export const OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_EN =
+  '— With love, Founders: Eelam Tamil PRASANTH KERANSIYA (PK Chat Official)';
+export const OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_SI =
+  '— With love, Founders: ඊළාම් දෙමළ PRASANTH KERANSIYA (PK Chat Official)';
+export const OFFICIAL_WELCOME_FOUNDERS_SIGNATURE = OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_TA;
+export const OFFICIAL_FOUNDERS_SIGNATURE =
+  '— With love, Founders: PRASANTH KERANSIYA (PK Chat Official)';
+
+export function getLocalizedWelcomeFoundersSignature(langCode?: string): string {
+  const normalized = (langCode || '').trim().toLowerCase();
+  if (normalized === 'ta' || normalized.startsWith('ta-') || normalized === 'tanglish') {
+    return OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_TA;
+  }
+  if (normalized === 'si' || normalized.startsWith('si-')) {
+    return OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_SI;
+  }
+  return OFFICIAL_WELCOME_FOUNDERS_SIGNATURE_EN;
+}
+
+export type OfficialGreetingReaction = 'like' | 'heart';
+
+export interface OfficialAutoAckEntry {
+  id: string;
+  greetingId: string;
+  reaction: OfficialGreetingReaction;
+  text: string;
+  createdAtIso: string;
+}
+
+export interface WelcomeVoiceSegment {
+  id: 'ta' | 'en' | 'si';
+  langCode: 'ta' | 'en' | 'si';
+  langLabel: string;
+  languageName: string;
+  speechLocale: string;
+  text: string;
+  spokenText: string;
+  pauseAfterMs: number;
+}
+
+export const WELCOME_VOICE_SEGMENTS: readonly WelcomeVoiceSegment[] = [
+  {
+    id: 'ta',
+    langCode: 'ta',
+    langLabel: 'தமிழ் · Tamil',
+    languageName: 'Tamil',
+    speechLocale: 'ta-IN',
+    text: 'PK Chat-க்கு அன்புடன் வரவேற்கிறோம்! எங்கள் செயலியைப் பதிவிறக்கி இணைந்ததற்கு மனமார்ந்த நன்றி. பாதுகாப்பான மற்றும் தெளிவான உரையாடல்களுக்கு இந்த நாள் உங்களுக்கு இனிய நாளாக அமையட்டும்! With love, Founders: ஈழத்தமிழர் PRASANTH KERANSIYA, PK Chat Official.',
+    spokenText:
+      'PK Chat-க்கு அன்புடன் வரவேற்கிறோம்! எங்கள் செயலியைப் பதிவிறக்கி இணைந்ததற்கு மனமார்ந்த நன்றி. பாதுகாப்பான மற்றும் தெளிவான உரையாடல்களுக்கு இந்த நாள் உங்களுக்கு இனிய நாளாக அமையட்டும்! With love, Founders: ஈழத்தமிழர் Prasanth Keransiya, PK Chat Official.',
+    pauseAfterMs: 700,
+  },
+  {
+    id: 'en',
+    langCode: 'en',
+    langLabel: 'English',
+    languageName: 'English',
+    speechLocale: 'en-US',
+    text: 'Welcome to PK Chat! Thank you for downloading and joining our app. Wishing you a safe, clear, and wonderful day ahead! With love, Founders: PRASANTH KERANSIYA, PK Chat Official.',
+    spokenText:
+      'Welcome to PK Chat! Thank you for downloading and joining our app. Wishing you a safe, clear, and wonderful day ahead! With love, Founders: Prasanth Keransiya, PK Chat Official.',
+    pauseAfterMs: 700,
+  },
+  {
+    id: 'si',
+    langCode: 'si',
+    langLabel: 'සිංහල · Sinhala',
+    languageName: 'Sinhala',
+    speechLocale: 'si-LK',
+    text: 'PK Chat වෙත සාදරයෙන් පිළිගනිමු! අපගේ යෙදුම බාගත කර සම්බන්ධ වූවාට බෙහෙවින් ස්තූතියි. ආරක්ෂිත සහ පැහැදිලි කතාබහ සඳහා අද දිනය ඔබට සුබ දවසක් වේවා! With love, Founders: PRASANTH KERANSIYA, PK Chat Official.',
+    spokenText:
+      'PK Chat වෙත සාදරයෙන් පිළිගනිමු! අපගේ යෙදුම බාගත කර සම්බන්ධ වූවාට බෙහෙවින් ස්තූතියි. ආරක්ෂිත සහ පැහැදිලි කතාබහ සඳහා අද දිනය ඔබට සුබ දවසක් වේවා! With love, Founders: Prasanth Keransiya, PK Chat Official.',
+    pauseAfterMs: 0,
+  },
+];
+
+export interface OfficialGreetingSections {
+  en: string;
+  ta: string;
+  si: string;
+  signature: string;
+}
+
 export interface OfficialSystemNotification {
   id: string;
   category: string;
@@ -27,6 +116,7 @@ export interface OfficialSystemNotification {
 export interface OfficialGreetingMessage {
   id: string;
   occasion:
+    | 'welcome'
     | 'birthday'
     | 'national_festival'
     | 'christmas'
@@ -38,6 +128,8 @@ export interface OfficialGreetingMessage {
   emoji: string;
   title: string;
   body: string;
+  sections?: OfficialGreetingSections;
+  createdAtIso?: string;
   activeToday: boolean;
   founderName?: string;
 }
@@ -313,7 +405,233 @@ export function markOfficialIdsRead(uid: string | undefined, ids: string[]): str
 }
 
 export const OFFICIAL_OWNER_NAME = 'PRASANTH KERANSIYA';
-export const OFFICIAL_OWNER_SIGN_OFF = `— ${OFFICIAL_OWNER_NAME}`;
+export const OFFICIAL_OWNER_SIGN_OFF = OFFICIAL_FOUNDERS_SIGNATURE;
+
+export function getStoredOfficialWelcome(
+  uid?: string
+): { sent: boolean; createdAtIso: string } | null {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const raw = getStorage()?.getItem(`pk_official_welcome_${cleanUid}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { sent?: boolean; createdAtIso?: string };
+    if (parsed && parsed.sent) {
+      return {
+        sent: true,
+        createdAtIso:
+          typeof parsed.createdAtIso === 'string' && parsed.createdAtIso
+            ? parsed.createdAtIso
+            : new Date().toISOString(),
+      };
+    }
+  } catch {
+    // ignore malformed cache
+  }
+  return null;
+}
+
+export function recordOfficialWelcomeSent(
+  uid?: string,
+  createdAtIso?: string
+): { sent: boolean; createdAtIso: string } {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const existing = getStoredOfficialWelcome(cleanUid);
+  if (existing?.sent) {
+    return existing;
+  }
+  const entry = {
+    sent: true,
+    createdAtIso: createdAtIso || new Date().toISOString(),
+  };
+  try {
+    getStorage()?.setItem(`pk_official_welcome_${cleanUid}`, JSON.stringify(entry));
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(OFFICIAL_WELCOME_UPDATED_EVENT, { detail: { uid: cleanUid, ...entry } }));
+      window.dispatchEvent(new CustomEvent(OFFICIAL_READ_CHANGED_EVENT));
+    }
+  } catch {
+    // ignore quota errors
+  }
+  return entry;
+}
+
+export function getStoredOfficialReactions(
+  uid?: string
+): Record<string, OfficialGreetingReaction> {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const storage = getStorage();
+  const result: Record<string, OfficialGreetingReaction> = {};
+  try {
+    const legacyRaw = storage?.getItem('pkchat_official_wish_likes_v1');
+    if (legacyRaw) {
+      const legacy = JSON.parse(legacyRaw) as Record<string, boolean>;
+      Object.entries(legacy).forEach(([k, v]) => {
+        if (v) result[k] = 'like';
+      });
+    }
+  } catch {
+    // ignore legacy parse errors
+  }
+  try {
+    const raw =
+      storage?.getItem(`pkchat_official_wish_reactions_v1_${cleanUid}`) ||
+      storage?.getItem('pkchat_official_wish_reactions_v1');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      Object.entries(parsed).forEach(([k, v]) => {
+        if (v === 'like' || v === 'heart') {
+          result[k] = v;
+        } else if (v === null) {
+          delete result[k];
+        }
+      });
+    }
+  } catch {
+    // ignore parse errors
+  }
+  return result;
+}
+
+export function saveStoredOfficialReactions(
+  uid: string | undefined,
+  reactions: Record<string, OfficialGreetingReaction>
+): void {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  try {
+    getStorage()?.setItem(
+      `pkchat_official_wish_reactions_v1_${cleanUid}`,
+      JSON.stringify(reactions)
+    );
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function formatTrilingualGreetingBody(sections: OfficialGreetingSections): string {
+  return [
+    sections.ta.trim(),
+    sections.en.trim(),
+    sections.si.trim(),
+    sections.signature.trim(),
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+export function getStoredWelcomeVoicePlayed(
+  uid?: string
+): { played: boolean; playedAtIso: string } | null {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const raw = getStorage()?.getItem(`pk_official_welcome_voice_${cleanUid}`);
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as { played?: boolean; playedAtIso?: string };
+    if (parsed && parsed.played) {
+      return {
+        played: true,
+        playedAtIso:
+          typeof parsed.playedAtIso === 'string' && parsed.playedAtIso
+            ? parsed.playedAtIso
+            : new Date().toISOString(),
+      };
+    }
+  } catch {
+    // ignore malformed cache
+  }
+  return null;
+}
+
+export function recordWelcomeVoicePlayed(
+  uid?: string,
+  playedAtIso?: string
+): { played: boolean; playedAtIso: string } {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const existing = getStoredWelcomeVoicePlayed(cleanUid);
+  if (existing?.played) {
+    return existing;
+  }
+  const entry = {
+    played: true,
+    playedAtIso: playedAtIso || new Date().toISOString(),
+  };
+  try {
+    getStorage()?.setItem(`pk_official_welcome_voice_${cleanUid}`, JSON.stringify(entry));
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      window.dispatchEvent(new CustomEvent(WELCOME_VOICE_PLAYED_EVENT, { detail: { uid: cleanUid, ...entry } }));
+    }
+  } catch {
+    // ignore quota errors
+  }
+  return entry;
+}
+
+export function triggerOfficialWelcomeVoiceCall(detail: {
+  uid: string;
+  fullName?: string;
+  force?: boolean;
+}): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  window.dispatchEvent(new CustomEvent(WELCOME_VOICE_TRIGGER_EVENT, { detail }));
+}
+
+export function hasOfficialDoveFlown(uid?: string): boolean {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  return getStorage()?.getItem(`pk_official_dove_flown_${cleanUid}`) === '1';
+}
+
+export function markOfficialDoveFlown(uid?: string): void {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  try {
+    getStorage()?.setItem(`pk_official_dove_flown_${cleanUid}`, '1');
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function getStoredOfficialAutoAcks(uid?: string): Record<string, OfficialAutoAckEntry> {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  const raw = getStorage()?.getItem(`pk_official_auto_acks_${cleanUid}`);
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as Record<string, OfficialAutoAckEntry>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export function saveStoredOfficialAutoAcks(
+  uid: string | undefined,
+  acks: Record<string, OfficialAutoAckEntry>
+): void {
+  const cleanUid = (uid || 'default').trim() || 'default';
+  try {
+    getStorage()?.setItem(`pk_official_auto_acks_${cleanUid}`, JSON.stringify(acks));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export function buildTrilingualWelcomeGreeting(createdAtIso?: string): OfficialGreetingMessage {
+  const sections: OfficialGreetingSections = {
+    ta: 'PK Chat-க்கு அன்புடன் வரவேற்கிறோம்! 🕊️💙\nஎங்கள் செயலியைப் பதிவிறக்கி இணைந்ததற்கு மனமார்ந்த நன்றி. பாதுகாப்பான மற்றும் தெளிவான உரையாடல்களுக்கு இந்த நாள் உங்களுக்கு இனிய நாளாக அமையட்டும்!',
+    en: 'Welcome to PK Chat! 🕊️💙\nThank you for downloading and joining our app. Wishing you a safe, clear, and wonderful day ahead!',
+    si: 'PK Chat වෙත සාදරයෙන් පිළිගනිමු! 🕊️💙\nඅපගේ යෙදුම බාගත කර සම්බන්ධ වූවාට බෙහෙවින් ස්තූතියි. ආරක්ෂිත සහ පැහැදිලි කතාබහ සඳහා අද දිනය ඔබට සුබ දවසක් වේවා!',
+    signature: OFFICIAL_WELCOME_FOUNDERS_SIGNATURE,
+  };
+  return {
+    id: WELCOME_GREETING_ID,
+    occasion: 'welcome',
+    badge: '🕊️💙 Welcome to PK Chat',
+    emoji: '🕊️💙',
+    title: 'Welcome to PK Chat! 🕊️💙',
+    body: formatTrilingualGreetingBody(sections),
+    sections,
+    createdAtIso,
+    activeToday: true,
+    founderName: OFFICIAL_OWNER_NAME,
+  };
+}
 
 interface CountryIndependenceEntry {
   countryCode: string;
@@ -476,20 +794,71 @@ function findCountryIndependenceEntry(params: {
   return null;
 }
 
-function formatOwnerBody(bodyWithoutSignOff: string): string {
-  const cleaned = bodyWithoutSignOff
-    .replace(/\s*—\s*(?:Prashan?th|Prasanth|PRASANTH)\s+(?:Keransiya|keransiya|KERANSIYA)(?:\s+Family)?\s*$/i, '')
-    .trim();
-  return `${cleaned} ${OFFICIAL_OWNER_SIGN_OFF}`;
-}
+const FESTIVAL_TRILINGUAL_PACK: Record<string, { ta: string; si: string }> = {
+  'new-year': {
+    ta: 'இனிய புத்தாண்டு நல்வாழ்த்துக்கள்!\nஇந்தப் புதிய ஆண்டு உங்களுக்கும் உங்கள் குடும்பத்தினருக்கும் நல்ல ஆரோக்கியம், அமைதி, வளர்ச்சி மற்றும் மகிழ்ச்சியைக் கொண்டு வரட்டும்.',
+    si: 'සුබ නව වසරක් වේවා!\nමෙම නව වසර ඔබට සහ ඔබේ පවුලේ සැමට නිරෝගීභාවය, සාමය, සෞභාග්‍යය සහ සතුට පිරුණු වසරක් වේවා.',
+  },
+  christmas: {
+    ta: 'இனிய கிறிஸ்துமஸ் நல்வாழ்த்துக்கள்!\nஉங்கள் இல்லத்திலும் குடும்பத்திலும் அன்பு, அமைதி, மகிழ்ச்சி மற்றும் நலன்கள் எப்போதும் நிறைந்திருக்க மனமார்ந்த வாழ்த்துக்கள்.',
+    si: 'සුබ නත්තලක් වේවා!\nඔබේ නිවසට සහ පවුලේ සැමට ආදරය, සාමය, සතුට සහ සියලු ආශිර්වාද පිරුණු ප්‍රීතිමත් නත්තලක් වේවා.',
+  },
+  'thai-pongal': {
+    ta: 'இனிய தைப்பொங்கல் நல்வாழ்த்துக்கள்!\nஉங்கள் இல்லத்தில் வளம், நன்றியுணர்வு, நல்ல ஆரோக்கியம் மற்றும் மகிழ்ச்சியான தருணங்கள் பெருகட்டும்.',
+    si: 'සුබ තෛපොංගල් දිනයක් වේවා!\nඔබේ නිවසට සෞභාග්‍යය, නිරෝගීභාවය සහ සතුට පිරුණු අස්වනු මංගල්‍යයක් වේවා.',
+  },
+  'tamil-sinhala-new-year': {
+    ta: 'இனிய தமிழ் மற்றும் சிங்களப் புத்தாண்டு நல்வாழ்த்துக்கள்!\nஉங்கள் குடும்பத்தில் ஒற்றுமை, நல்ல ஆரோக்கியம் மற்றும் செழிப்பு எப்போதும் நிறைந்திருக்கட்டும்.',
+    si: 'සුබ අලුත් අවුරුද්දක් වේවා!\nඔබේ පවුලේ සැමට සමගිය, නිරෝගීභාවය සහ සෞභාග්‍යය පිරුණු සුබ නව වසරක් වේවා.',
+  },
+  vesak: {
+    ta: 'இனிய வெசாக் நல்வாழ்த்துக்கள்!\nவெசாக்கின் அமைதியான ஒளி உங்கள் இல்லத்திற்கு கருணை, நிம்மதி மற்றும் நீடித்த அமைதியைக் கொண்டு வரட்டும்.',
+    si: 'සුබ වෙසක් මංගල්‍යයක් වේවා!\nවෙසක් ආලෝකය ඔබේ නිවසට කරුණාව, සැනසීම සහ සදාකාලික සාමය ගෙන එත්වා.',
+  },
+  deepavali: {
+    ta: 'இனிய தீபாவளி நல்வாழ்த்துக்கள்!\nதீபங்களின் ஒளி உங்கள் வீட்டை அன்பு, ஆரோக்கியம் மற்றும் அமைதியான மகிழ்ச்சியால் நிரப்பட்டும்.',
+    si: 'සුබ දීපවාලි දිනයක් වේවා!\nදීපවාලි ආලෝකය ඔබේ නිවසට ආදරය, නිරෝගීභාවය සහ සාමය ගෙන එත්වා.',
+  },
+  'eid-al-fitr': {
+    ta: 'இனிய ரமலான் (ஈத் முபாரக்) நல்வாழ்த்துக்கள்!\nஅமைதி, மகிழ்ச்சி மற்றும் வளமான ஆசீர்வாதங்கள் உங்கள் இல்லத்தை எப்போதும் சூழ்ந்திருக்கட்டும்.',
+    si: 'සුබ ඊද් මුබාරක්!\nසාමය, සතුට සහ සියලු ආශිර්වාද ඔබේ නිවසට සැමදා ලැබේවා.',
+  },
+  'eid-al-adha': {
+    ta: 'இனிய ஈத் அல்-அதா (பக்ரீத்) நல்வாழ்த்துக்கள்!\nதியாகம், ஒற்றுமை மற்றும் மன அமைதி உங்கள் இல்லத்தில் எப்போதும் நிலைத்திருக்கட்டும்.',
+    si: 'සුබ හජ් උත්සවයක් වේවා!\nසමගිය, පරිත්‍යාගය සහ සාමය ඔබේ පවුලේ සැමට සැමදා ලැබේවා.',
+  },
+  easter: {
+    ta: 'இனிய ஈஸ்டர் நல்வாழ்த்துக்கள்!\nஇந்தப் புனித ஈஸ்டர் திருநாளில் உங்கள் இல்லத்திற்கு நம்பிக்கை, அன்பு மற்றும் அமைதி பெருகட்டும்.',
+    si: 'සුබ පාස්කු ඉරිදාවක් වේවා!\nමෙම ආශිර්වාදිත පාස්කු දිනය ඔබේ නිවසට බලාපොරොත්තුව, ආදරය සහ සාමය ගෙන එත්වා.',
+  },
+  'ramadan-mubarak': {
+    ta: 'இனிய ரமலான் முபாரக் நல்வாழ்த்துக்கள்!\nஇந்தப் புனித நோன்பு காலம் உங்கள் இல்லத்தில் அமைதி, கருணை, நல்வாழ்வு மற்றும் ஒற்றுமையைக் கொண்டு வரட்டும்.',
+    si: 'සුබ රමසාන් මුබාරක්!\nමෙම ශුද්ධ වූ උපවාස සමය ඔබේ නිවසට සාමය, කරුණාව, සෞභාග්‍යය සහ සමගිය ගෙන එත්වා.',
+  },
+  'mothers-day': {
+    ta: 'இனிய அன்னையர் தின நல்வாழ்த்துக்கள்!\nஒவ்வொரு தாயின் எல்லையற்ற அன்பு, அக்கறை மற்றும் தியாகத்தை இன்று மனமார்ந்த நன்றியுடன் வணங்குகிறோம்.',
+    si: 'සුබ මව්වරුන්ගේ දිනයක් වේවා!\nසෑම මවකගේම අසීමිත ආදරය, රැකවරණය සහ කැපවීම අද දින හදවතින්ම ගෞරවයෙන් සිහිපත් කරමු.',
+  },
+  'fathers-day': {
+    ta: 'இனிய தந்தையர் தின நல்வாழ்த்துக்கள்!\nஒவ்வொரு தந்தைக்கும் நல்ல ஆரோக்கியம், மனவலிமை மற்றும் குடும்பத்தினருடன் கூடிய மகிழ்ச்சி எப்போதும் நிறைந்திருக்கட்டும்.',
+    si: 'සුබ පියවරුන්ගේ දිනයක් වේවා!\nසෑම පියෙකුටම නිරෝගීභාවය, ශක්තිය සහ ආදරණීයයන් සමඟ පිරිපුන් සතුට සැමදා ලැබේවා.',
+  },
+  'peace-day': {
+    ta: 'சர்வதேச அமைதி தின வாழ்த்துக்கள்!\nகருணை, மரியாதை மற்றும் ஒற்றுமை உலகின் அனைத்து குடும்பங்களையும் எப்போதும் இணைக்கட்டும்.',
+    si: 'ජාත්‍යන්තර සාම දිනයට සුබ පැතුම්!\nකරුණාව, ගෞරවය සහ සමගිය සෑම පවුලක්ම සැමදා එක්සත් කරත්වා.',
+  },
+};
 
 export function buildOfficialInboxGreetings(params: {
+  uid?: string;
   fullName?: string;
   dob?: string;
   gpsCountryCode?: string | null;
   gpsCountryName?: string | null;
   profileCountryCode?: string | null;
   profileCountryName?: string | null;
+  includeWelcome?: boolean;
+  welcomeCreatedAtIso?: string;
   now?: Date;
 }): OfficialGreetingMessage[] {
   const now = params.now || new Date();
@@ -527,18 +896,34 @@ export function buildOfficialInboxGreetings(params: {
 
   const items: OfficialGreetingMessage[] = [];
 
-  // 1) Exact Date of Birth Birthday Wish (triggers on saved DOB in local time, even if entered wrong so user notices and can edit in Settings)
+  // 0) One-Time Welcome Message from PK Chat Official (rendered inside the existing PK Chat Official thread)
+  const storedWelcome = params.includeWelcome
+    ? { sent: true, createdAtIso: params.welcomeCreatedAtIso }
+    : getStoredOfficialWelcome(params.uid);
+  if (storedWelcome?.sent) {
+    items.push(
+      buildTrilingualWelcomeGreeting(params.welcomeCreatedAtIso || storedWelcome.createdAtIso)
+    );
+  }
+
+  // 1) Exact Date of Birth Birthday Wish (trilingual EN / TA / SI + English Founders signature)
   if (isBirthday) {
+    const bdaySections: OfficialGreetingSections = {
+      en: `${cleanUserName ? `Happy Birthday, ${cleanUserName}!` : 'Happy Birthday!'} 🕊️💙\n${familyGreeting}, wishing you a truly joyful birthday! May the year ahead fill your home with good health, laughter, comfort, and every heartfelt blessing.`,
+      ta: 'இனிய பிறந்தநாள் நல்வாழ்த்துக்கள்!\nவரும் ஆண்டு உங்களுக்கு நல்ல ஆரோக்கியம், மன அமைதி, மகிழ்ச்சி மற்றும் அனைத்து நன்மைகளும் நிறைந்த அழகான ஆண்டாக அமையட்டும்.',
+      si: 'සුබ උපන්දිනයක් වේවා!\nඉදිරි වසර ඔබට නිරෝගීභාවය, සතුට, සාමය සහ සියලු යහපත් ප්‍රාර්ථනාවන් ඉටුවන සුබ වසරක් වේවා.',
+      signature: OFFICIAL_FOUNDERS_SIGNATURE,
+    };
     items.push({
       id: `greeting_birthday_${yearStamp}_${mmdd}`,
       occasion: 'birthday',
-      badge: '🎂 Happy Birthday',
-      emoji: '🎂✨',
+      badge: '🕊️💙 Happy Birthday',
+      emoji: '🕊️💙',
       title: cleanUserName ? `Happy Birthday, ${cleanUserName}!` : 'Happy Birthday!',
-      body: formatOwnerBody(
-        `${familyGreeting}, wishing you a truly joyful birthday! May the year ahead fill your home with good health, laughter, comfort, and every heartfelt blessing.`
-      ),
+      body: formatTrilingualGreetingBody(bdaySections),
+      sections: bdaySections,
       activeToday: true,
+      founderName: OFFICIAL_OWNER_NAME,
     });
   }
 
@@ -551,16 +936,22 @@ export function buildOfficialInboxGreetings(params: {
     const occasionTitle = activeCountryEntry.occasionName
       ? `Happy ${activeCountryEntry.countryName} ${activeCountryEntry.occasionName}!`
       : `Happy ${activeCountryEntry.countryName} Independence Day!`;
+    const nationalSections: OfficialGreetingSections = {
+      en: `${occasionTitle} 🕊️💙\n${familyGreeting}, sending warm wishes on ${activeCountryEntry.countryName}'s special day! May peace, unity, and lasting prosperity always bless your home and your nation.`,
+      ta: `${activeCountryEntry.countryName} தேசிய தின நல்வாழ்த்துக்கள்!\nஉங்கள் இல்லத்திலும் நாட்டிலும் அமைதி, ஒற்றுமை மற்றும் வளர்ச்சி எப்போதும் நிறைந்திருக்க மனமார்ந்த வாழ்த்துக்கள்.`,
+      si: `${activeCountryEntry.countryName} ජාතික දිනයට සුබ පැතුම්!\nඔබේ නිවසට සහ රටට සාමය, සමගිය සහ සදාකාලික සෞභාග්‍යය ලැබේවා.`,
+      signature: OFFICIAL_FOUNDERS_SIGNATURE,
+    };
     items.push({
       id: `greeting_independence_${activeCountryEntry.countryCode}_${yearStamp}_${mmdd}`,
       occasion: 'national_festival',
-      badge: `🕊️ ${activeCountryEntry.countryName}`,
-      emoji: '🕊️✨',
+      badge: `🕊️💙 ${activeCountryEntry.countryName}`,
+      emoji: '🕊️💙',
       title: occasionTitle,
-      body: formatOwnerBody(
-        `${familyGreeting}, sending warm wishes on ${activeCountryEntry.countryName}'s special day! May peace, unity, and lasting prosperity always bless your home and your nation.`
-      ),
+      body: formatTrilingualGreetingBody(nationalSections),
+      sections: nationalSections,
       activeToday: true,
+      founderName: OFFICIAL_OWNER_NAME,
     });
   }
 
@@ -578,51 +969,53 @@ export function buildOfficialInboxGreetings(params: {
           : fest.id.includes('eid') || fest.id.includes('ramadan')
             ? 'ramzan'
             : 'special_day';
-    const emojiMap: Record<string, string> = {
-      'new-year': '🎆✨',
-      'thai-pongal': '🌾☀️',
-      'lunar-new-year': '🏮✨',
-      'maha-shivaratri': '🕉️✨',
-      'ramadan-mubarak': '🌙✨',
-      holi: '🎨✨',
-      'womens-day': '🌸✨',
-      'eid-al-fitr': '🌙✨',
-      easter: '✝️✨',
-      'tamil-sinhala-new-year': '☀️✨',
-      vesak: '🪷✨',
-      'mothers-day': '💐✨',
-      'eid-al-adha': '🌙✨',
-      'fathers-day': '💙✨',
-      onam: '🌼✨',
-      'peace-day': '🕊️💙',
-      vijayadashami: '🪔✨',
-      deepavali: '🪔✨',
-      'guru-nanak-jayanti': '✨🙏',
-      hanukkah: '🕎✨',
-      christmas: '🎄✨',
+    const cleanEnglishMsg = fest.message
+      .replace(
+        /\s*—\s*(?:With love,\s*Founders:\s*)?(?:ஈழத்தமிழர்\s+)?(?:பிரசாத்\s+கெரன்சியா\s*\()?(?:Prashan?th|Prasanth|PRASANTH)\s+(?:Keransiya|keransiya|KERANSIYA)\)?(?:\s+Family)?(?:\s*\(PK Chat Official\))?\s*$/i,
+        ''
+      )
+      .trim();
+    const trilingualPack = FESTIVAL_TRILINGUAL_PACK[fest.id];
+    const festSections: OfficialGreetingSections = {
+      en: `${fest.occasion}! 🕊️💙\n${cleanEnglishMsg}`,
+      ta:
+        trilingualPack?.ta ||
+        `${fest.occasion} நல்வாழ்த்துக்கள்!\nஉங்களுக்கும் உங்கள் குடும்பத்தினருக்கும் அமைதி, அன்பு மற்றும் மகிழ்ச்சி எப்போதும் நிறைந்திருக்கட்டும்.`,
+      si:
+        trilingualPack?.si ||
+        `${fest.occasion} වෙනුවෙන් සුබ පැතුම්!\nඔබට සහ ඔබේ පවුලේ සැමට සාමය, ආදරය සහ සතුට සැමදා ලැබේවා.`,
+      signature: OFFICIAL_FOUNDERS_SIGNATURE,
     };
     items.push({
       id: `greeting_${fest.id}_${yearStamp}`,
       occasion: occasionKind,
-      badge: `🎉 ${fest.occasion}`,
-      emoji: emojiMap[fest.id] || '🎉✨',
+      badge: `🕊️💙 ${fest.occasion}`,
+      emoji: '🕊️💙',
       title: `${fest.occasion}!`,
-      body: formatOwnerBody(fest.message),
+      body: formatTrilingualGreetingBody(festSections),
+      sections: festSections,
       activeToday: true,
+      founderName: OFFICIAL_OWNER_NAME,
     });
   }
 
-  // 4) Warm Family Welcome & Everyday Peace Broadcast (neutral general wish when no specific festival/national day is active, always caring family tone)
+  // 4) Warm Family Welcome & Everyday Peace Broadcast (trilingual EN / TA / SI + English Founders signature)
+  const peaceSections: OfficialGreetingSections = {
+    en: `Warm Wishes to You & Your Family 🕊️💙\n${familyGreeting}, we hope you and everyone at home are keeping safe, healthy, and peaceful today. Wishing your household warmth, unity, and happiness always.`,
+    ta: 'உங்களுக்கும் உங்கள் குடும்பத்தினருக்கும் அன்பான வாழ்த்துக்கள்!\nஇன்று நீங்களும் உங்கள் இல்லத்தில் உள்ள அனைவரும் பாதுகாப்பாகவும் நலமாகவும் அமைதியாகவும் இருக்கட்டும். உங்கள் வீட்டில் அன்பு, ஒற்றுமை மற்றும் மகிழ்ச்சி எப்போதும் நிலைத்திருக்கட்டும்.',
+    si: 'ඔබට සහ ඔබේ පවුලේ සැමට උණුසුම් සුබ පැතුම්!\nඅද දින ඔබ සහ ඔබේ නිවසේ සැම ආරක්ෂිතව, නිරෝගීව සහ සාමයෙන් සිටිනු ඇතැයි අපි ප්‍රාර්ථනා කරමු. ඔබේ නිවසට සතුට සහ සමගිය සැමදා ලැබේවා.',
+    signature: OFFICIAL_FOUNDERS_SIGNATURE,
+  };
   items.push({
     id: `greeting_founder_peace_${yearStamp}`,
     occasion: 'founder_peace',
-    badge: '🕊️ Warm Family Wishes',
+    badge: '🕊️💙 Warm Family Wishes',
     emoji: '🕊️💙',
     title: 'Warm Wishes to You & Your Family',
-    body: formatOwnerBody(
-      `${familyGreeting}, we hope you and everyone at home are keeping safe, healthy, and peaceful today. Wishing your household warmth, unity, and happiness always.`
-    ),
+    body: formatTrilingualGreetingBody(peaceSections),
+    sections: peaceSections,
     activeToday: true,
+    founderName: OFFICIAL_OWNER_NAME,
   });
 
   return items;

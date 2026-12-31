@@ -461,15 +461,15 @@ export function MessengerDisasterAlerts({
     return (
       <div className="w-full rounded-2xl bg-[#e3f3ff]/80 dark:bg-white/[0.04] border border-[#7dd3fc]/75 dark:border-[#00c6ff]/25 p-5 space-y-3 backdrop-blur-xl">
         <div className="flex items-start gap-3">
-          <ShieldCheck className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
+          <ShieldCheck className="w-5 h-5 text-[#0284c7] dark:text-[#38bdf8] shrink-0 mt-0.5" />
           <div className="space-y-1">
             <p className="text-sm font-bold text-slate-900 dark:text-white">
-              No active severe government hazard alerts for {areaDisplay}
+              No registered official alerts or officers for {areaDisplay}
             </p>
             <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
               {hazardFilter && hazardFilter !== 'all'
                 ? `No verified "${hazardFilter.replace(/_/g, ' ')}" bulletins match right now. Switch to "All Alerts" or choose another country above to view wider official bulletins.`
-                : 'Verified government, WMO weather, seismic, UN ReliefWeb, and health agencies were checked with no active severe hazard warnings right now.'}
+                : 'Verified government, WMO weather, seismic, UN ReliefWeb, and health agencies were checked with zero registered official officers or active severe warnings right now. Personal SOS and Medical triggers route strictly to your 3 saved personal emergency contacts (never 119 or hardcoded founder/VIP numbers).'}
             </p>
           </div>
         </div>

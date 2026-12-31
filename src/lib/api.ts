@@ -465,6 +465,21 @@ export async function synthesizeTranslatedSpeech(params: {
   );
 }
 
+export async function fetchWelcomeVoiceSegmentAudio(
+  segmentId: 'ta' | 'en' | 'si'
+): Promise<{ audioBase64: string; mimeType: string; voice: string; engine: string }> {
+  return apiFetchJson(
+    '/api/speech/welcome-voice',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ segmentId }),
+    },
+    22000,
+    'Welcome voice synthesis failed'
+  );
+}
+
 export interface CountryWeatherBriefingPayload {
   country: string;
   countryCode: string;

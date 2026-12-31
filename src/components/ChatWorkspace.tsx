@@ -288,12 +288,26 @@ import {
   getWallpaperFitMode,
 } from '../lib/appearanceTheme';
 import {
+  OFFICIAL_FOUNDERS_SIGNATURE,
   OFFICIAL_READ_CHANGED_EVENT,
+  OFFICIAL_WELCOME_UPDATED_EVENT,
+  WELCOME_GREETING_ID,
+  getLocalizedWelcomeFoundersSignature,
   buildOfficialInboxGreetings,
   computeUnreadOfficialInboxCount,
   getReadOfficialIds,
+  getStoredOfficialAutoAcks,
+  getStoredOfficialReactions,
+  getStoredOfficialWelcome,
+  hasOfficialDoveFlown,
+  markOfficialDoveFlown,
   markOfficialIdsRead,
+  saveStoredOfficialAutoAcks,
+  saveStoredOfficialReactions,
+  type OfficialAutoAckEntry,
+  type OfficialGreetingReaction,
 } from '../lib/officialInboxEngine';
+import { getSupabaseClient } from '../lib/supabaseClient';
 import {
   SOS_URGENT_PROTECTION_MESSAGE,
   formatSosTimestamp,
@@ -2220,14 +2234,45 @@ export function ChatWorkspace() {
   const [revealedConsentMediaIds, setRevealedConsentMediaIds] = useState<string[]>([]);
   const [consentPromptMsg, setConsentPromptMsg] = useState<ChatMessage | null>(null);
   const [officialInboxOpen, setOfficialInboxOpen] = useState(false);
-  const [likedOfficialWishIds, setLikedOfficialWishIds] = useState<Record<string, boolean>>(() => {
-    try {
-      const raw = window.localStorage.getItem('pkchat_official_wish_likes_v1');
-      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
-    } catch {
-      return {};
-    }
-  });
+  const [officialGreetingReactions, setOfficialGreetingReactions] = useState<
+    Record<string, OfficialGreetingReaction>
+  >(() => getStoredOfficialReactions(userProfile?.uid));
+  const [officialWelcomeTick, setOfficialWelcomeTick] = useState<number>(0);
+
+  // Hydrate persisted Like 👍 / Heart ❤️ reactions from localStorage & Supabase when user changes or opens chat
+  useEffect(() => {
+    const uid = userProfile?.uid;
+    setOfficialGreetingReactions(getStoredOfficialReactions(uid));
+    if (!uid || uid === 'pkchat_local_user') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const { data, error } = await getSupabaseClient()
+          .from('official_greeting_reactions')
+          .select('greeting_id,reaction')
+          .eq('user_id', uid);
+        if (cancelled || error || !Array.isArray(data)) return;
+        setOfficialGreetingReactions((prev) => {
+          const merged: Record<string, OfficialGreetingReaction> = { ...prev };
+          data.forEach((row) => {
+            const gid = String((row as { greeting_id?: string }).greeting_id || '').trim();
+            const rx = (row as { reaction?: string }).reaction;
+            if (gid && (rx === 'like' || rx === 'heart')) {
+              merged[gid] = rx;
+            }
+          });
+          saveStoredOfficialReactions(uid, merged);
+          return merged;
+        });
+      } catch {
+        // Gracefully keep localStorage reactions if table migration has not been run yet
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [officialInboxOpen, userProfile?.uid]);
+
   const [officialOwnerReplies, setOfficialOwnerReplies] = useState<
     Array<{ id: string; wishId: string; wishTitle: string; replyText: string; sentAt: string }>
   >(() => {
@@ -2248,16 +2293,74 @@ export function ChatWorkspace() {
   });
   const [officialWishHeartShower, setOfficialWishHeartShower] = useState<HeartShowerParticle[]>([]);
   const officialWishShowerTimerRef = useRef<number | null>(null);
-  const handleToggleOfficialWishLike = useCallback((wishId: string) => {
-    setLikedOfficialWishIds((prev) => {
-      const nextLiked = !prev[wishId];
-      const updated = { ...prev, [wishId]: nextLiked };
-      try {
-        window.localStorage.setItem('pkchat_official_wish_likes_v1', JSON.stringify(updated));
-      } catch {
-        // Ignore storage errors
+  const [officialAutoAcks, setOfficialAutoAcks] = useState<Record<string, OfficialAutoAckEntry>>(() =>
+    getStoredOfficialAutoAcks(userProfile?.uid)
+  );
+  const [officialDoveFlightActive, setOfficialDoveFlightActive] = useState(false);
+  const officialDoveTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setOfficialAutoAcks(getStoredOfficialAutoAcks(userProfile?.uid));
+  }, [userProfile?.uid]);
+
+  useEffect(() => {
+    if (!officialInboxOpen) return;
+    const uid = userProfile?.uid;
+    if (hasOfficialDoveFlown(uid)) return;
+    markOfficialDoveFlown(uid);
+    setOfficialDoveFlightActive(true);
+    if (officialDoveTimerRef.current !== null) {
+      window.clearTimeout(officialDoveTimerRef.current);
+    }
+    officialDoveTimerRef.current = window.setTimeout(() => {
+      setOfficialDoveFlightActive(false);
+      officialDoveTimerRef.current = null;
+    }, 2700);
+    return () => {
+      if (officialDoveTimerRef.current !== null) {
+        window.clearTimeout(officialDoveTimerRef.current);
+        officialDoveTimerRef.current = null;
       }
-      if (nextLiked) {
+    };
+  }, [officialInboxOpen, userProfile?.uid]);
+
+  const handleToggleOfficialReaction = useCallback(
+    (wishId: string, kind: OfficialGreetingReaction) => {
+      const uid = userProfile?.uid;
+      const current = officialGreetingReactions[wishId] || null;
+      const nextSelection: OfficialGreetingReaction | null = current === kind ? null : kind;
+
+      setOfficialGreetingReactions((prev) => {
+        const updated = { ...prev };
+        if (nextSelection) {
+          updated[wishId] = nextSelection;
+        } else {
+          delete updated[wishId];
+        }
+        saveStoredOfficialReactions(uid, updated);
+        return updated;
+      });
+      if (nextSelection) {
+        const ackText =
+          nextSelection === 'heart'
+            ? 'Thank you for your heart! Wishing you peace, love & happiness. 🕊️💙'
+            : 'Thank you for your thumbs up! Wishing you a wonderful day ahead. 🕊️💙';
+        setOfficialAutoAcks((prev) => {
+          const next = {
+            ...prev,
+            [wishId]: {
+              id: `ack_${wishId}_${Date.now()}`,
+              greetingId: wishId,
+              reaction: nextSelection,
+              text: ackText,
+              createdAtIso: new Date().toISOString(),
+            },
+          };
+          saveStoredOfficialAutoAcks(uid, next);
+          return next;
+        });
+      }
+      if (kind === 'heart' && nextSelection === 'heart') {
         if (officialWishShowerTimerRef.current) {
           window.clearTimeout(officialWishShowerTimerRef.current);
         }
@@ -2267,9 +2370,39 @@ export function ChatWorkspace() {
           officialWishShowerTimerRef.current = null;
         }, 2150);
       }
-      return updated;
-    });
-  }, []);
+      if (uid && uid !== 'pkchat_local_user') {
+        void (async () => {
+          try {
+            if (nextSelection) {
+              const { error } = await getSupabaseClient()
+                .from('official_greeting_reactions')
+                .upsert(
+                  {
+                    user_id: uid,
+                    greeting_id: wishId,
+                    reaction: nextSelection,
+                    updated_at: new Date().toISOString(),
+                  },
+                  { onConflict: 'user_id,greeting_id' }
+                );
+              if (error) {
+                console.debug('[PKCHAT Official] reaction upsert skipped:', error.message);
+              }
+            } else {
+              await getSupabaseClient()
+                .from('official_greeting_reactions')
+                .delete()
+                .eq('user_id', uid)
+                .eq('greeting_id', wishId);
+            }
+          } catch {
+            // Non-fatal: localStorage persistence already saved reaction
+          }
+        })();
+      }
+    },
+    [officialGreetingReactions, userProfile?.uid]
+  );
   const handleSendOfficialQuickReply = useCallback(
     (wishId: string, wishTitle: string, replyText: 'Same to you' | 'Thanks' | 'Welcome') => {
       const entry = {
@@ -2467,37 +2600,53 @@ export function ChatWorkspace() {
 
   useEffect(() => {
     const bump = () => setOfficialReadVersion((v) => v + 1);
+    const bumpWelcome = () => {
+      setOfficialWelcomeTick((v) => v + 1);
+      setOfficialReadVersion((v) => v + 1);
+    };
     window.addEventListener(OFFICIAL_READ_CHANGED_EVENT, bump);
+    window.addEventListener(OFFICIAL_WELCOME_UPDATED_EVENT, bumpWelcome);
     const clockInterval = window.setInterval(() => {
       setOfficialClockTick(Date.now());
     }, 60_000);
     return () => {
       window.removeEventListener(OFFICIAL_READ_CHANGED_EVENT, bump);
+      window.removeEventListener(OFFICIAL_WELCOME_UPDATED_EVENT, bumpWelcome);
       window.clearInterval(clockInterval);
     };
   }, []);
 
-  const officialGreetings = useMemo(
-    () =>
-      buildOfficialInboxGreetings({
-        fullName: userProfile?.fullName,
-        dob: userDob,
-        gpsCountryCode: consentedLocation?.countryCode,
-        gpsCountryName: consentedLocation?.country,
-        profileCountryCode: userProfile?.countryCode,
-        profileCountryName: userProfile?.country,
-        now: new Date(officialClockTick),
-      }),
-    [
-      consentedLocation?.country,
-      consentedLocation?.countryCode,
-      officialClockTick,
-      userDob,
-      userProfile?.country,
-      userProfile?.countryCode,
-      userProfile?.fullName,
-    ]
-  );
+  const officialGreetings = useMemo(() => {
+    void officialWelcomeTick;
+    const storedWelcome = getStoredOfficialWelcome(userProfile?.uid);
+    const includeWelcome = Boolean(
+      storedWelcome?.sent || userProfile?.welcomeSent || userProfile?.welcome_sent
+    );
+    return buildOfficialInboxGreetings({
+      uid: userProfile?.uid,
+      fullName: userProfile?.fullName,
+      dob: userDob,
+      gpsCountryCode: consentedLocation?.countryCode,
+      gpsCountryName: consentedLocation?.country,
+      profileCountryCode: userProfile?.countryCode,
+      profileCountryName: userProfile?.country,
+      includeWelcome,
+      welcomeCreatedAtIso: storedWelcome?.createdAtIso,
+      now: new Date(officialClockTick),
+    });
+  }, [
+    consentedLocation?.country,
+    consentedLocation?.countryCode,
+    officialClockTick,
+    officialWelcomeTick,
+    userDob,
+    userProfile?.country,
+    userProfile?.countryCode,
+    userProfile?.fullName,
+    userProfile?.uid,
+    userProfile?.welcomeSent,
+    userProfile?.welcome_sent,
+  ]);
 
   const activeCountryName = consentedLocation?.country || userProfile?.country || 'Global';
 
@@ -6878,9 +7027,9 @@ export function ChatWorkspace() {
           </aside>
 
           {/* Normal Full-Pane Official Channel Chat Box (No Floating Card, No Modal Backdrop, No "X" Close Button) */}
-          <div className="flex-1 min-w-0 flex flex-col bg-[#e3f3ff]/96 dark:bg-[#111b21]">
+          <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-[#e3f3ff]/96 dark:bg-[#111b21]">
             {/* Standard Chat Header with Back Arrow Navigation */}
-            <header className="px-2.5 sm:px-4 py-2.5 pk-sky-glass-header text-white shadow-sm shrink-0">
+            <header className="sticky top-0 z-20 px-2.5 sm:px-4 py-2.5 pk-sky-glass-header text-white shadow-sm shrink-0">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
                   <button
@@ -7020,9 +7169,9 @@ export function ChatWorkspace() {
             )}
 
             {/* Clean Frosted-Glass Chat Message Canvas */}
-            <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden pk-chat-canvas">
+            <div className="relative flex-1 min-h-0 flex flex-col pk-chat-canvas">
               {isGlobalAlertChannel ? (
-                <div className="relative z-10 p-3.5 sm:p-5 overflow-y-auto flex-1 space-y-2.5">
+                <div className="relative z-10 flex-1 min-h-0 p-3.5 sm:p-5 overflow-y-auto overscroll-contain scroll-pt-16 pb-8 space-y-2.5">
                   {(disasterApiUnreachable || tempPreviewError) && (
                     <div
                       role="status"
@@ -7091,8 +7240,29 @@ export function ChatWorkspace() {
                   )}
                 </div>
               ) : (
-                <div className="relative z-10 p-3.5 sm:p-5 overflow-y-auto flex-1 flex flex-col justify-end space-y-2.5">
-                  {/* Official app news & Prashanth keransiya updates rendered strictly as compact short chat text bubbles */}
+                <div className="relative flex-1 min-h-0 flex flex-col">
+                  {(officialDoveFlightActive || officialWishHeartShower.length > 0) && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0 z-[95] overflow-hidden"
+                    >
+                      {officialDoveFlightActive && (
+                        <div
+                          data-testid="pk-official-peace-dove-flight"
+                          className="absolute top-5 inset-x-0 h-14"
+                        >
+                          <span className="inline-flex items-center gap-1 animate-pk-peace-dove-flight text-[30px] drop-shadow-[0_4px_12px_rgba(255,255,255,0.85)] select-none">
+                            🕊️
+                          </span>
+                        </div>
+                      )}
+                      {officialWishHeartShower.length > 0 && (
+                        <PkChatHeartShowerOverlay particles={officialWishHeartShower} />
+                      )}
+                    </div>
+                  )}
+                  <div className="relative z-10 flex-1 min-h-0 overflow-y-auto overscroll-contain scroll-pt-16 px-3.5 sm:px-5 pt-4 pb-10 flex flex-col space-y-3.5">
+                  {/* Official app news & PRASANTH KERANSIYA updates rendered strictly as compact short chat text bubbles */}
                   {officialChannelNotifications
                     .slice()
                     .reverse()
@@ -7102,8 +7272,8 @@ export function ChatWorkspace() {
                         ? ''
                         : `${dt.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' })} · ${dt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
                       return (
-                        <div key={n.id} className="flex flex-col items-start">
-                          <div className="w-fit max-w-[82%] rounded-[14px] rounded-tl-[4px] px-3 py-2 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef]">
+                        <div key={n.id} className="flex flex-col items-start shrink-0">
+                          <div className="w-fit max-w-[88%] rounded-[14px] rounded-tl-[4px] px-3 py-2 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef]">
                             <p className="text-[13px] font-semibold leading-snug break-words">{n.title}</p>
                             {n.body && (
                               <p className="text-[12.5px] leading-snug mt-0.5 break-words">{n.body}</p>
@@ -7118,61 +7288,140 @@ export function ChatWorkspace() {
                       );
                     })}
 
-                  {/* ALL Official Greetings (Christmas, New Year, Birthday, National & Festival Wishes) as Compact Normal Short Chat Text Bubbles */}
+                  {/* ALL Official Greetings — unboxed natural incoming chat stream, Tamil -> English -> Sinhala, zero clipping */}
                   {officialGreetings
                     .slice()
                     .reverse()
                     .map((g, idx) => {
-                      const isWishLiked = Boolean(likedOfficialWishIds[g.id]);
+                      const selectedReaction = officialGreetingReactions[g.id] || null;
+                      const isLiked = selectedReaction === 'like';
+                      const isHearted = selectedReaction === 'heart';
+                      const isWelcome = g.id === WELCOME_GREETING_ID;
                       const repliesForWish = officialOwnerReplies.filter((r) => r.wishId === g.id);
-                      const msgDate = new Date(Date.now() - (officialGreetings.length - 1 - idx) * 60_000);
-                      const compactDateTime = `${msgDate.toLocaleDateString([], {
+                      const msgDate = g.createdAtIso
+                        ? new Date(g.createdAtIso)
+                        : new Date(officialClockTick - (officialGreetings.length - 1 - idx) * 60_000);
+                      const safeDate = Number.isNaN(msgDate.getTime()) ? new Date() : msgDate;
+                      const compactDateTime = `${safeDate.toLocaleDateString([], {
                         month: 'short',
                         day: 'numeric',
                         year: 'numeric',
-                      })} · ${msgDate.toLocaleTimeString([], {
+                      })} · ${safeDate.toLocaleTimeString([], {
                         hour: '2-digit',
                         minute: '2-digit',
                       })}`;
-                      const formattedBody = g.body.trim();
+                      const sections = g.sections;
                       return (
-                        <div key={g.id} className="flex flex-col items-start gap-1">
-                          <div className="w-fit max-w-[88%] sm:max-w-[82%] rounded-[14px] rounded-tl-[4px] px-3.5 py-2.5 pk-received-bubble-glass text-[#000000] dark:text-[#e9edef]">
-                            <p className="text-[13px] font-bold leading-snug break-words">
-                              {g.title}
-                            </p>
-                            <p className="text-[12.5px] leading-relaxed mt-1 whitespace-pre-line break-words">
-                              {formattedBody}
-                            </p>
-                            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-3">
-                              <div className="flex items-center gap-2 text-[10.5px]">
+                        <div
+                          key={g.id}
+                          data-testid={isWelcome ? 'pk-official-welcome-card' : `pk-official-greeting-${g.occasion}`}
+                          className="flex flex-col items-start gap-1.5 shrink-0 w-full"
+                        >
+                          <div
+                            className={
+                              isWelcome
+                                ? 'w-full max-w-[94%] sm:max-w-[86%] rounded-[14px] rounded-tl-[4px] px-3.5 py-2.5 pk-received-bubble-glass text-[#0f172a] dark:text-[#e9edef]'
+                                : 'w-full max-w-[94%] sm:max-w-[86%] rounded-[16px] rounded-tl-[4px] px-3.5 py-2.5 bg-[#e8f5ff]/92 dark:bg-[#102c42]/92 border border-[#7dd3fc]/55 dark:border-[#38bdf8]/30 text-[#0f172a] dark:text-[#e9edef]'
+                            }
+                          >
+                            <div className="flex items-baseline justify-between gap-2 mb-1.5">
+                              <span className="text-[12.5px] font-bold text-[#0369a1] dark:text-[#7dd3fc] break-words">
+                                🕊️💙 {g.title.replace(/^🕊️[💙💚]\s*/, '')}
+                              </span>
+                              <span className="text-[10px] font-semibold text-[#0369a1]/80 dark:text-[#bae6fd] shrink-0 whitespace-nowrap">
+                                PK Chat Official ✓
+                              </span>
+                            </div>
+
+                            {sections ? (
+                              <div className="space-y-2.5 text-[13px] leading-relaxed text-[#0f172a] dark:text-[#f1f5f9]">
+                                <p className="whitespace-pre-line break-words">
+                                  {sections.ta}
+                                </p>
+                                <p className="pt-2 border-t border-[#7dd3fc]/35 dark:border-[#38bdf8]/20 whitespace-pre-line break-words">
+                                  {sections.en}
+                                </p>
+                                <p className="pt-2 border-t border-[#7dd3fc]/35 dark:border-[#38bdf8]/20 whitespace-pre-line break-words">
+                                  {sections.si}
+                                </p>
+                                <p className="pt-1 text-[11.5px] font-bold italic text-[#0369a1] dark:text-[#7dd3fc] break-words">
+                                  {isWelcome
+                                    ? getLocalizedWelcomeFoundersSignature(appLanguage)
+                                    : sections.signature || OFFICIAL_FOUNDERS_SIGNATURE}
+                                </p>
+                              </div>
+                            ) : (
+                              <p className="text-[13px] leading-relaxed whitespace-pre-line break-words">
+                                {g.body.trim()}
+                              </p>
+                            )}
+
+                            <div className="mt-2.5 pt-2 border-t border-[#7dd3fc]/35 dark:border-[#38bdf8]/20 flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="button"
-                                  onClick={() => handleToggleOfficialWishLike(g.id)}
-                                  className="font-semibold text-[#0369a1] dark:text-[#38bdf8] hover:underline"
+                                  aria-pressed={isLiked}
+                                  aria-label="Thumbs up greeting"
+                                  onClick={() => handleToggleOfficialReaction(g.id, 'like')}
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all inline-flex items-center gap-1 ${
+                                    isLiked
+                                      ? 'bg-[#0284c7] text-white border-[#0284c7] shadow-sm'
+                                      : 'bg-white/75 dark:bg-slate-800/75 text-[#0369a1] dark:text-[#7dd3fc] border-[#7dd3fc]/70 dark:border-[#38bdf8]/35 hover:bg-white'
+                                  }`}
                                 >
-                                  {isWishLiked ? 'Liked ✓' : 'Like'}
+                                  <span aria-hidden="true">👍</span>
+                                  <span>{isLiked ? 'Liked' : 'Like'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-pressed={isHearted}
+                                  aria-label="Classic Blue Heart greeting"
+                                  onClick={() => handleToggleOfficialReaction(g.id, 'heart')}
+                                  className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition-all inline-flex items-center gap-1 ${
+                                    isHearted
+                                      ? 'bg-[#0284c7] text-white border-[#0284c7] shadow-[0_3px_10px_rgba(2,132,199,0.35)]'
+                                      : 'bg-white/75 dark:bg-slate-800/75 text-[#0284c7] dark:text-[#7dd3fc] border-[#7dd3fc]/80 dark:border-[#38bdf8]/40 hover:bg-white'
+                                  }`}
+                                >
+                                  <span aria-hidden="true">💙</span>
+                                  <span>{isHearted ? 'Hearted' : 'Heart'}</span>
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleSendOfficialQuickReply(g.id, g.title, 'Same to you')}
-                                  className="font-semibold text-[#0369a1] dark:text-[#38bdf8] hover:underline"
+                                  className="px-2 py-1 text-[10.5px] font-semibold text-[#0369a1] dark:text-[#7dd3fc] hover:underline"
                                 >
                                   Same to you
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => handleSendOfficialQuickReply(g.id, g.title, 'Thanks')}
-                                  className="font-semibold text-[#0369a1] dark:text-[#38bdf8] hover:underline"
+                                  className="px-2 py-1 text-[10.5px] font-semibold text-[#0369a1] dark:text-[#7dd3fc] hover:underline"
                                 >
                                   Thanks
                                 </button>
                               </div>
-                              <span className="text-[10.5px] font-semibold text-[#000000] dark:text-[#d1d7db] tabular-nums whitespace-nowrap">
+                              <span className="text-[10.5px] font-semibold text-[#0f172a]/75 dark:text-[#cbd5e1] tabular-nums whitespace-nowrap">
                                 {compactDateTime}
                               </span>
                             </div>
                           </div>
+
+                          {/* Auto-Acknowledgment Pill from PK Chat Official on Heart 💙 / Thumbs Up 👍 */}
+                          {officialAutoAcks[g.id] && (
+                            <div
+                              data-testid={`pk-official-auto-ack-${g.id}`}
+                              className="w-fit max-w-[88%] rounded-[14px] rounded-tl-[4px] px-3 py-1.5 bg-[#e0f2fe]/95 dark:bg-[#0c2d48]/92 border border-[#7dd3fc]/75 dark:border-[#38bdf8]/35 text-[11.5px] font-medium text-[#0369a1] dark:text-[#bae6fd] shadow-xs break-words"
+                            >
+                              <span>{officialAutoAcks[g.id].text}</span>
+                              <span className="ml-2 text-[10px] font-semibold opacity-75 tabular-nums whitespace-nowrap">
+                                {new Date(officialAutoAcks[g.id].createdAtIso).toLocaleTimeString([], {
+                                  hour: '2-digit',
+                                  minute: '2-digit',
+                                })}
+                              </span>
+                            </div>
+                          )}
 
                           {/* Routed Replies Shown as Compact Normal Right-Aligned Chat Bubbles */}
                           {repliesForWish.length > 0 && (
@@ -7192,6 +7441,7 @@ export function ChatWorkspace() {
                         </div>
                       );
                     })}
+                  </div>
                 </div>
               )}
             </div>
@@ -7503,12 +7753,23 @@ export function ChatWorkspace() {
             ) {
               const latestNotifMs =
                 parseAnyTimestampDate(officialChannelNotifications[0]?.createdAt)?.getTime() || 0;
+              const welcomeGreeting = officialGreetings.find((g) => g.id === WELCOME_GREETING_ID);
+              const welcomeMs = welcomeGreeting?.createdAtIso
+                ? Date.parse(welcomeGreeting.createdAtIso) || 0
+                : 0;
               const latestGreetingActiveMs = officialGreetings.some((g) => g.activeToday)
                 ? new Date().setHours(0, 5, 0, 0)
                 : new Date().setHours(0, 0, 0, 0) - 86400000;
-              const officialSortTs = Math.max(latestNotifMs, latestGreetingActiveMs);
+              const officialSortTs = Math.max(latestNotifMs, welcomeMs, latestGreetingActiveMs);
               const officialTimeLabel =
                 officialSortTs > 0 ? formatMsgTime(new Date(officialSortTs).toISOString()) : 'Today';
+              const welcomeIsNewest = welcomeMs > 0 && welcomeMs >= latestNotifMs;
+              const officialPreviewText = welcomeIsNewest
+                ? `Welcome to PK Chat! 🕊️💙 ${getLocalizedWelcomeFoundersSignature(appLanguage)}`
+                : officialChannelNotifications[0]?.title
+                  ? `${officialChannelNotifications[0].title}${officialChannelNotifications[0].body ? ` — ${officialChannelNotifications[0].body}` : ''}`
+                  : officialGreetings[0]?.title ||
+                    'App Greetings, Birthday & Festival Wishes — PRASANTH KERANSIYA';
 
               unifiedEntries.push({
                 key: '__pk_chat_official__',
@@ -7527,12 +7788,7 @@ export function ChatWorkspace() {
                           PK Chat Official ✓
                         </p>
                         <p className="text-[13.5px] text-[#000000]/75 dark:text-[#8696A0] truncate leading-snug flex items-center gap-1">
-                          <span className="truncate">
-                            {officialChannelNotifications[0]?.title
-                              ? `${officialChannelNotifications[0].title}${officialChannelNotifications[0].body ? ` — ${officialChannelNotifications[0].body}` : ''}`
-                              : officialGreetings[0]?.title ||
-                                'App Greetings, Birthday & Festival Wishes — PRASANTH KERANSIYA'}
-                          </span>
+                          <span className="truncate">{officialPreviewText}</span>
                         </p>
                       </div>
                     </div>

@@ -23,6 +23,7 @@ import {
   fetchRecentUserMessagesFromSupabase,
   fetchStatusLikesFromSupabase,
   lookupPhoneProfileInSupabase,
+  mapSupabaseRowToCallRecord,
   PKCHAT_REALTIME_RECONNECT_EVENT,
   buildCanonicalDirectChatId,
   markMessageDeliveredInSupabase,
@@ -254,7 +255,13 @@ import { isAuthenticOfficialBulletin } from '../lib/securityShield';
 import { announceSecurityStatusVoice } from '../lib/securityTts';
 import { playNotificationTone, startUrgentSosSiren, stopUrgentSosSiren } from '../lib/audioTones';
 import { PK_APP_EXPERIENCE } from '../lib/pkExperienceController';
-import { markOfficialIdsRead } from '../lib/officialInboxEngine';
+import {
+  getStoredOfficialWelcome,
+  getStoredWelcomeVoicePlayed,
+  markOfficialIdsRead,
+  recordOfficialWelcomeSent,
+  triggerOfficialWelcomeVoiceCall,
+} from '../lib/officialInboxEngine';
 import {
   EMERGENCY_SIREN_CHANNEL,
   EMERGENCY_SIREN_EVENT,
@@ -2461,8 +2468,209 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       { phoneNumber: ownPhone }
     );
 
+    const sbClient = getSupabaseClient();
+    const recordRingingAck = (callId: string) => {
+      if (!callId) return;
+      setRingingAckCallIds((prev) =>
+        prev.includes(callId) ? prev : [...prev.slice(-24), callId]
+      );
+    };
+
+    const handleRealtimeCallRow = (rawRow: Record<string, unknown> | null | undefined) => {
+      if (cancelled || !providerMountedRef.current || !rawRow || typeof rawRow !== 'object') return;
+      const callId = String(rawRow.call_id || rawRow.id || '').trim();
+      if (!callId) return;
+      if (rawRow.ringing_ack === true || rawRow.status === 'ringing_ack') {
+        recordRingingAck(callId);
+      }
+      const mapped = mapSupabaseRowToCallRecord(
+        rawRow as unknown as Parameters<typeof mapSupabaseRowToCallRecord>[0]
+      );
+      if (!mapped) return;
+      void saveLocalFirstCall(mapped);
+      setCallRecords((prev) => mergeCallRecordLists(prev, [mapped], 40));
+      if (
+        mapped.status === 'ringing' &&
+        mapped.callerId &&
+        mapped.callerId !== uid
+      ) {
+        void broadcastCallRingingAckWithRetry({
+          callId: mapped.callId,
+          senderId: uid,
+          callerId: mapped.callerId,
+          participantIds: mapped.participantIds,
+          callType: mapped.callType,
+        }).catch(() => {});
+      }
+    };
+
+    // Dedicated postgres_changes subscription on public.calls (INSERT + UPDATE) with automatic resubscribe
+    let dbCallsChannel: ReturnType<typeof sbClient.channel> | null = null;
+    let resubscribeTimer: number | null = null;
+    let resubscribeAttempt = 0;
+
+    const mountDbCallsSubscription = () => {
+      if (cancelled || !providerMountedRef.current) return;
+      if (dbCallsChannel) {
+        try {
+          void sbClient.removeChannel(dbCallsChannel);
+        } catch {
+          // ignore cleanup error
+        }
+        dbCallsChannel = null;
+      }
+      const safeUid = uid.replace(/[^a-zA-Z0-9_-]/g, '_');
+      const channel = sbClient
+        .channel(`pkchat_calls_db_${safeUid}_${Date.now()}`)
+        .on(
+          'postgres_changes',
+          {
+            event: 'INSERT',
+            schema: 'public',
+            table: 'calls',
+            filter: `callee_id=eq.${uid}`,
+          },
+          (payload) => handleRealtimeCallRow(payload.new as Record<string, unknown>)
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'calls',
+            filter: `callee_id=eq.${uid}`,
+          },
+          (payload) => handleRealtimeCallRow(payload.new as Record<string, unknown>)
+        )
+        .on(
+          'postgres_changes',
+          {
+            event: 'UPDATE',
+            schema: 'public',
+            table: 'calls',
+            filter: `caller_id=eq.${uid}`,
+          },
+          (payload) => handleRealtimeCallRow(payload.new as Record<string, unknown>)
+        )
+        .subscribe((status) => {
+          if (cancelled || !providerMountedRef.current) return;
+          if (status === 'SUBSCRIBED') {
+            resubscribeAttempt = 0;
+            return;
+          }
+          if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+            if (resubscribeTimer !== null) return;
+            resubscribeAttempt = Math.min(resubscribeAttempt + 1, 5);
+            const delayMs = Math.min(5000, 1500 * resubscribeAttempt);
+            resubscribeTimer = window.setTimeout(() => {
+              resubscribeTimer = null;
+              mountDbCallsSubscription();
+            }, delayMs);
+          }
+        });
+      dbCallsChannel = channel;
+    };
+
+    mountDbCallsSubscription();
+
+    // 2-second polling fallback while the app/session is active so missed Realtime events still open the incoming call screen
+    let pollInFlight = false;
+    const pollRemoteCallsNow = (forceIgnoreVisibility = false) => {
+      if (cancelled || !providerMountedRef.current || pollInFlight) return;
+      if (
+        !forceIgnoreVisibility &&
+        typeof document !== 'undefined' &&
+        document.visibilityState === 'hidden'
+      ) {
+        return;
+      }
+      pollInFlight = true;
+      void (async () => {
+        try {
+          const remoteCalls = await fetchRecentCallsFromSupabase(uid, ownPhone, 15);
+          if (!cancelled && remoteCalls.length > 0) {
+            remoteCalls.forEach((c) => {
+              void saveLocalFirstCall(c);
+            });
+            setCallRecords((prev) => mergeCallRecordLists(prev, remoteCalls, 40));
+          }
+          // Also check ringing_ack flag for outgoing ringing calls (gracefully skipped if column doesn't exist)
+          const { data: ackRows, error: ackErr } = await sbClient
+            .from('calls')
+            .select('call_id,status,ringing_ack')
+            .eq('caller_id', uid)
+            .eq('status', 'ringing')
+            .eq('ringing_ack', true)
+            .limit(5);
+          if (!ackErr && Array.isArray(ackRows)) {
+            ackRows.forEach((r) => {
+              const cid = String((r as { call_id?: string }).call_id || '').trim();
+              if (cid) recordRingingAck(cid);
+            });
+          }
+        } catch {
+          // Non-fatal: retry on next 2s interval
+        } finally {
+          pollInFlight = false;
+        }
+      })();
+    };
+
+    const pollCallsTimer = window.setInterval(() => {
+      pollRemoteCallsNow(false);
+    }, 2000);
+
+    // Immediately re-verify incoming listener + poll when any call closes (hangup / decline / missed / remote end)
+    // so a second call from phone to Chromebook opens immediately without waiting or hitting a stale channel.
+    const onCallSessionClosed = (ev: Event) => {
+      if (cancelled || !providerMountedRef.current) return;
+      const detail = (
+        ev as CustomEvent<{ callId?: string | null; reason?: string }>
+      ).detail;
+      const closedId = (detail?.callId || '').trim();
+      const closedStatus: CallRecord['status'] =
+        detail?.reason === 'declined'
+          ? 'declined'
+          : detail?.reason === 'missed'
+            ? 'missed'
+            : 'ended';
+      if (closedId) {
+        setActiveCallId((prev) => (prev === closedId ? null : prev));
+        setCallRecords((prev) =>
+          prev.map((rec) =>
+            rec.callId === closedId && (rec.status === 'ringing' || rec.status === 'active')
+              ? { ...rec, status: closedStatus, updatedAt: new Date().toISOString() }
+              : rec
+          )
+        );
+      } else {
+        setActiveCallId(null);
+      }
+      const chState = (dbCallsChannel as { state?: string } | null)?.state;
+      if (!dbCallsChannel || chState !== 'joined') {
+        resubscribeAttempt = 0;
+        mountDbCallsSubscription();
+      }
+      pollRemoteCallsNow(true);
+    };
+    window.addEventListener('pkchat-call-session-closed', onCallSessionClosed);
+
     return () => {
       cancelled = true;
+      window.removeEventListener('pkchat-call-session-closed', onCallSessionClosed);
+      window.clearInterval(pollCallsTimer);
+      if (resubscribeTimer !== null) {
+        window.clearTimeout(resubscribeTimer);
+        resubscribeTimer = null;
+      }
+      if (dbCallsChannel) {
+        try {
+          void sbClient.removeChannel(dbCallsChannel);
+        } catch {
+          // ignore cleanup error
+        }
+        dbCallsChannel = null;
+      }
       try {
         unsubSupabaseCalls();
       } catch {
@@ -5524,6 +5732,45 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           accountStatus: 'active',
         }));
         setUserAccountLoaded(true);
+        let welcomeAlreadySent = Boolean(getStoredOfficialWelcome(sbUid)?.sent);
+        let welcomeVoiceAlreadyPlayed = Boolean(getStoredWelcomeVoicePlayed(sbUid)?.played);
+        if (!welcomeAlreadySent || !welcomeVoiceAlreadyPlayed) {
+          try {
+            const { data: profRow, error: profErr } = await getSupabaseClient()
+              .from('profiles')
+              .select('welcome_sent,welcome_voice_played')
+              .eq('id', sbUid)
+              .maybeSingle();
+            if (!profErr && profRow) {
+              const row = profRow as { welcome_sent?: boolean; welcome_voice_played?: boolean };
+              if (row.welcome_sent === true) {
+                welcomeAlreadySent = true;
+                recordOfficialWelcomeSent(sbUid, nowIso);
+              }
+              if (row.welcome_voice_played === true) {
+                welcomeVoiceAlreadyPlayed = true;
+              }
+            }
+          } catch {
+            // Gracefully continue if column migrations have not run yet
+          }
+          if (!welcomeAlreadySent) {
+            // Deliver trilingual Welcome message as UNREAD inside the existing PK Chat Official chat box with timestamp + badge
+            recordOfficialWelcomeSent(sbUid, nowIso);
+            welcomeAlreadySent = true;
+            try {
+              const { error: wErr } = await getSupabaseClient()
+                .from('profiles')
+                .update({ welcome_sent: true, updated_at: nowIso })
+                .eq('id', sbUid);
+              if (wErr) {
+                console.debug('[PKCHAT Official] welcome_sent column update skipped:', wErr.message);
+              }
+            } catch {
+              // Non-fatal: local per-user welcome flag prevents repeat delivery
+            }
+          }
+        }
         setUserProfile((prev) => ({
           ...(prev || {
             uid: sbUid,
@@ -5547,8 +5794,15 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
           countryCode: params.country.code,
           preferredLanguage: params.preferredLanguageCode,
           preferredLanguageName: params.preferredLanguageName,
+          ...(welcomeAlreadySent ? { welcomeSent: true, welcome_sent: true } : {}),
+          ...(welcomeVoiceAlreadyPlayed ? { welcomeVoicePlayed: true, welcome_voice_played: true } : {}),
         }));
         setActiveScreenState('chat_list');
+        if (!welcomeVoiceAlreadyPlayed) {
+          window.setTimeout(() => {
+            triggerOfficialWelcomeVoiceCall({ uid: sbUid, fullName: cleanName });
+          }, 150);
+        }
         return;
       }
 
@@ -5587,6 +5841,151 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
       userAccount?.phoneNumber,
     ]
   );
+
+  // One-time back-to-back Welcome flow once inside PK Chat:
+  // 1) If welcome_sent is false -> deliver trilingual Welcome message into PK Chat Official and set welcome_sent = true.
+  // 2) Immediately (~150ms, NO 1.5–2s wait) if welcome_voice_played is false -> launch the one-time female AI Welcome Voice Call.
+  // Keeps current onboarding & phone entry flow unchanged (never blocks on strict post-OTP phone lock).
+  const welcomeCheckedUidRef = useRef<string | null>(null);
+  useEffect(() => {
+    const onboardingScreens = new Set([
+      'splash',
+      'welcome',
+      'phone_register',
+      'profile_create',
+      'language_select',
+    ]);
+    if (onboardingScreens.has(activeScreen)) return;
+    const effectiveUid = supabaseUser?.id || userProfile?.uid;
+    if (!effectiveUid) return;
+    if (welcomeCheckedUidRef.current === effectiveUid) return;
+    welcomeCheckedUidRef.current = effectiveUid;
+
+    let cancelled = false;
+    let voiceTimer: number | null = null;
+    const isForcedWelcomeQa = (() => {
+      if (typeof window === 'undefined') return false;
+      try {
+        if (window.localStorage.getItem('pk_force_welcome_call') === '1') return true;
+        if (new URLSearchParams(window.location.search || '').get('pk_force_welcome_call') === '1') {
+          return true;
+        }
+        const rawHash = window.location.hash || '';
+        const qIdx = rawHash.indexOf('?');
+        if (
+          qIdx >= 0 &&
+          new URLSearchParams(rawHash.slice(qIdx + 1)).get('pk_force_welcome_call') === '1'
+        ) {
+          return true;
+        }
+      } catch {
+        return false;
+      }
+      return false;
+    })();
+
+    const launchVoiceSoon = (targetUid: string, force = false) => {
+      if (cancelled || (!force && getStoredWelcomeVoicePlayed(targetUid)?.played)) return;
+      voiceTimer = window.setTimeout(() => {
+        if (!cancelled) {
+          triggerOfficialWelcomeVoiceCall({
+            uid: targetUid,
+            fullName: userProfile?.fullName,
+            ...(force ? { force: true } : {}),
+          });
+        }
+      }, 150);
+    };
+
+    if (isForcedWelcomeQa) {
+      launchVoiceSoon(effectiveUid, true);
+      return () => {
+        cancelled = true;
+        if (voiceTimer !== null) {
+          window.clearTimeout(voiceTimer);
+        }
+      };
+    }
+
+    void (async () => {
+      const localWelcome = getStoredOfficialWelcome(effectiveUid);
+      const localVoice = getStoredWelcomeVoicePlayed(effectiveUid);
+      if (localWelcome?.sent && localVoice?.played) {
+        return;
+      }
+
+      let dbWelcomeSent = false;
+      let dbVoicePlayed = false;
+      let dbCheckOk = false;
+
+      if (supabaseUser?.id && effectiveUid === supabaseUser.id) {
+        try {
+          const { data, error } = await getSupabaseClient()
+            .from('profiles')
+            .select('welcome_sent,welcome_voice_played')
+            .eq('id', effectiveUid)
+            .maybeSingle();
+          if (cancelled) return;
+          if (!error && data) {
+            dbCheckOk = true;
+            const row = data as { welcome_sent?: boolean; welcome_voice_played?: boolean };
+            dbWelcomeSent = row.welcome_sent === true;
+            dbVoicePlayed = row.welcome_voice_played === true;
+          }
+        } catch {
+          // Gracefully fall back to per-user localStorage state
+        }
+      }
+
+      if (cancelled) return;
+      const nowIso = new Date().toISOString();
+
+      if (dbWelcomeSent && !localWelcome?.sent) {
+        recordOfficialWelcomeSent(effectiveUid, nowIso);
+      }
+
+      if (!dbWelcomeSent && !localWelcome?.sent) {
+        recordOfficialWelcomeSent(effectiveUid, nowIso);
+        setUserProfile((prev) =>
+          prev ? { ...prev, welcomeSent: true, welcome_sent: true } : prev
+        );
+        if (supabaseUser?.id && dbCheckOk) {
+          try {
+            await getSupabaseClient()
+              .from('profiles')
+              .update({ welcome_sent: true, updated_at: nowIso })
+              .eq('id', effectiveUid);
+          } catch {
+            // Non-fatal: local welcome flag guards against duplicate sends
+          }
+        }
+      } else if (dbWelcomeSent) {
+        setUserProfile((prev) =>
+          prev && !prev.welcomeSent ? { ...prev, welcomeSent: true, welcome_sent: true } : prev
+        );
+      }
+
+      if (dbVoicePlayed) {
+        setUserProfile((prev) =>
+          prev && !prev.welcomeVoicePlayed
+            ? { ...prev, welcomeVoicePlayed: true, welcome_voice_played: true }
+            : prev
+        );
+        return;
+      }
+
+      if (!localVoice?.played) {
+        launchVoiceSoon(effectiveUid);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      if (voiceTimer !== null) {
+        window.clearTimeout(voiceTimer);
+      }
+    };
+  }, [activeScreen, supabaseUser?.id, userProfile?.fullName, userProfile?.uid]);
 
   const updatePreferredLanguage = useCallback(
     async (code: string, name: string) => {

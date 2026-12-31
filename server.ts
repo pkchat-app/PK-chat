@@ -2907,6 +2907,118 @@ async function startServer() {
     }
   });
 
+  // 5b. Dedicated single-speaker conversational FEMALE Welcome Voice Call cache (strictly Kore, Tamil -> English -> Sinhala)
+  const welcomeVoiceCache = new Map<
+    string,
+    { audioBase64: string; mimeType: string; voice: 'Kore'; engine: string }
+  >();
+  const welcomeVoiceInFlight = new Map<
+    string,
+    Promise<{ audioBase64: string; mimeType: string; voice: 'Kore'; engine: string } | null>
+  >();
+  const WELCOME_VOICE_SERVER_SCRIPTS: Record<string, { text: string; style: string }> = {
+    ta: {
+      text: 'PK Chat-க்கு அன்புடன் வரவேற்கிறோம்! எங்கள் செயலியைப் பதிவிறக்கி இணைந்ததற்கு மனமார்ந்த நன்றி. பாதுகாப்பான மற்றும் தெளிவான உரையாடல்களுக்கு இந்த நாள் உங்களுக்கு இனிய நாளாக அமையட்டும்! With love, Founders: ஈழத்தமிழர் Prasanth Keransiya, PK Chat Official.',
+      style:
+        'Warm, gentle, natural conversational female voice speaking clear native Tamil followed smoothly by the closing signature in English. Pronounce "Prasanth Keransiya" clearly as Prasanth Keransiya. Calm welcoming pace, smiling friendly tone, no robotic cadence.',
+    },
+    en: {
+      text: 'Welcome to PK Chat! Thank you for downloading and joining our app. Wishing you a safe, clear, and wonderful day ahead! With love, Founders: Prasanth Keransiya, PK Chat Official.',
+      style:
+        'Warm, gentle, natural conversational female voice speaking clear friendly English. Pronounce "Prasanth Keransiya" clearly as Prasanth Keransiya. Calm welcoming pace, smiling friendly tone, no robotic cadence.',
+    },
+    si: {
+      text: 'PK Chat වෙත සාදරයෙන් පිළිගනිමු! අපගේ යෙදුම බාගත කර සම්බන්ධ වූවාට බෙහෙවින් ස්තූතියි. ආරක්ෂිත සහ පැහැදිලි කතාබහ සඳහා අද දිනය ඔබට සුබ දවසක් වේවා! With love, Founders: Prasanth Keransiya, PK Chat Official.',
+      style:
+        'Warm, gentle, natural conversational female voice speaking clear native Sinhala followed smoothly by the closing signature in English. Pronounce "Prasanth Keransiya" clearly as Prasanth Keransiya. Calm welcoming pace, smiling friendly tone, no robotic cadence.',
+    },
+  };
+
+  app.post('/api/speech/welcome-voice', async (req, res) => {
+    try {
+      const segId = String(req.body?.segmentId || '').trim();
+      const spec = WELCOME_VOICE_SERVER_SCRIPTS[segId];
+      if (!spec) {
+        res.status(400).json({ error: 'Invalid welcome voice segment ID.' });
+        return;
+      }
+
+      const cacheKey = `v2_${segId}`;
+      const cached = welcomeVoiceCache.get(cacheKey);
+      if (cached) {
+        res.json({ ...cached, cached: true });
+        return;
+      }
+
+      if (!process.env.GEMINI_API_KEY) {
+        res.status(503).json({ error: 'Female AI voice service is not configured.' });
+        return;
+      }
+
+      let pending = welcomeVoiceInFlight.get(cacheKey);
+      if (!pending) {
+        pending = (async () => {
+          const runModel = async (
+            ttsModel: 'gemini-3.8-flash-lite-tts' | 'gemini-3.8-flash-tts',
+            withStyle: boolean
+          ) => {
+            const part = withStyle
+              ? { text: spec.text, speechMetadata: { style: spec.style } }
+              : { text: spec.text };
+            const response = await withPromiseTimeout(
+              ai.models.generateContent({
+                model: ttsModel,
+                contents: [{ role: 'user', parts: [part] }],
+                config: {
+                  responseModalities: ['AUDIO'],
+                  speechConfig: {
+                    voiceConfig: {
+                      prebuiltVoiceConfig: { voiceName: 'Kore' },
+                    },
+                  },
+                },
+              }),
+              20_000,
+              `welcome_voice_${segId}`
+            );
+            const parts = response.candidates?.[0]?.content?.parts || [];
+            const audioPart = parts.find((p) => Boolean(p.inlineData?.data));
+            if (!audioPart?.inlineData?.data) return null;
+            return {
+              audioBase64: audioPart.inlineData.data,
+              mimeType: audioPart.inlineData.mimeType || 'audio/wav',
+              voice: 'Kore' as const,
+              engine: ttsModel,
+            };
+          };
+
+          const result =
+            (await runModel('gemini-3.8-flash-tts', true).catch(() => null)) ||
+            (await runModel('gemini-3.8-flash-lite-tts', true).catch(() => null)) ||
+            (await runModel('gemini-3.8-flash-lite-tts', false).catch(() => null));
+          if (result) {
+            welcomeVoiceCache.set(cacheKey, result);
+          }
+          return result;
+        })().finally(() => {
+          welcomeVoiceInFlight.delete(cacheKey);
+        });
+        welcomeVoiceInFlight.set(cacheKey, pending);
+      }
+
+      const generated = await pending;
+      if (!generated) {
+        res.status(502).json({ error: 'Welcome voice track temporarily unavailable.' });
+        return;
+      }
+      res.json(generated);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'Welcome voice synthesis failed.';
+      recordServerError('/api/speech/welcome-voice', 500, msg);
+      res.status(500).json({ error: msg });
+    }
+  });
+
   // 6. Real Geospatial Emergency Reverse Geocode, Place Search, Verified Nearby Help & Assistive Classifier
   app.get('/api/emergency/reverse-geocode', async (req, res) => {
     const lat = Number(req.query.lat);
@@ -8524,7 +8636,6 @@ Rules:
         { urls: 'stun:stun2.l.google.com:19302' },
         { urls: 'stun:stun3.l.google.com:19302' },
         { urls: 'stun:stun4.l.google.com:19302' },
-        { urls: 'stun:stun.cloudflare.com:3478' },
       ];
 
       const rawTurnUrl = (
@@ -8589,7 +8700,7 @@ Rules:
         hasTurnRelay,
         iceTransportPolicy: 'all',
         transports: ['udp', 'tcp', 'tls'],
-        stunCount: 6,
+        stunCount: 5,
         turnCount,
         ttlSeconds,
       });
@@ -8603,12 +8714,11 @@ Rules:
         iceServers: [
           { urls: 'stun:stun.l.google.com:19302' },
           { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' },
         ],
         hasTurnRelay: false,
         iceTransportPolicy: 'all',
         transports: ['udp', 'tcp', 'tls'],
-        stunCount: 3,
+        stunCount: 2,
         turnCount: 0,
         ttlSeconds: 60,
       });
@@ -8620,7 +8730,6 @@ Rules:
     const iceServers: Array<{ urls: string | string[]; username?: string; credential?: string }> = [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
     ];
     const rawTurnUrl = (process.env.TURN_URL || process.env.TURN_URLS || '').trim();
     let turnUsername = (process.env.TURN_USERNAME || '').trim();

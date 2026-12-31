@@ -37,6 +37,8 @@ create table if not exists public.profiles (
   preferred_language text default 'en',
   preferred_language_name text default 'English',
   discoverable boolean not null default true,
+  welcome_sent boolean not null default false,
+  welcome_voice_played boolean not null default false,
   last_seen timestamptz not null default now(),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
@@ -63,6 +65,8 @@ alter table if exists public.profiles add column if not exists preferred_languag
 alter table if exists public.profiles add column if not exists preferred_language_name text default 'English';
 alter table if exists public.profiles add column if not exists date_of_birth text;
 alter table if exists public.profiles add column if not exists discoverable boolean not null default true;
+alter table if exists public.profiles add column if not exists welcome_sent boolean not null default false;
+alter table if exists public.profiles add column if not exists welcome_voice_played boolean not null default false;
 alter table if exists public.profiles add column if not exists last_seen timestamptz not null default now();
 alter table if exists public.profiles add column if not exists created_at timestamptz not null default now();
 alter table if exists public.profiles add column if not exists updated_at timestamptz not null default now();
@@ -448,10 +452,12 @@ alter table if exists public.calls add column if not exists target_language text
 alter table if exists public.calls add column if not exists duration_seconds integer not null default 0;
 alter table if exists public.calls add column if not exists offer_sdp text;
 alter table if exists public.calls add column if not exists answer_sdp text;
+alter table if exists public.calls add column if not exists ringing_ack boolean not null default false;
 alter table if exists public.calls add column if not exists created_at timestamptz not null default now();
 alter table if exists public.calls add column if not exists updated_at timestamptz not null default now();
 
 create index if not exists idx_calls_updated_at on public.calls (updated_at desc);
+create index if not exists idx_calls_callee_status on public.calls (callee_id, status);
 
 -- ============================================================================
 -- 5b. public.call_participants (1-to-1 & Group Call Roster + SFU/Room State)
@@ -1817,3 +1823,50 @@ begin
   end if;
 end
 $$;
+
+-- ============================================================================
+-- Official Greeting Reactions (PK Chat Official — Like 👍 & Heart ❤️)
+-- ============================================================================
+create table if not exists public.official_greeting_reactions (
+  user_id text not null,
+  greeting_id text not null,
+  reaction text not null check (reaction in ('like', 'heart')),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  primary key (user_id, greeting_id)
+);
+
+alter table if exists public.official_greeting_reactions add column if not exists reaction text not null default 'like';
+alter table if exists public.official_greeting_reactions add column if not exists created_at timestamptz not null default now();
+alter table if exists public.official_greeting_reactions add column if not exists updated_at timestamptz not null default now();
+
+create index if not exists idx_official_greeting_reactions_user
+  on public.official_greeting_reactions (user_id, updated_at desc);
+
+alter table public.official_greeting_reactions enable row level security;
+
+drop policy if exists "official_greeting_reactions_select_own" on public.official_greeting_reactions;
+create policy "official_greeting_reactions_select_own"
+  on public.official_greeting_reactions for select
+  to authenticated
+  using (auth.uid()::text = user_id::text);
+
+drop policy if exists "official_greeting_reactions_insert_own" on public.official_greeting_reactions;
+create policy "official_greeting_reactions_insert_own"
+  on public.official_greeting_reactions for insert
+  to authenticated
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "official_greeting_reactions_update_own" on public.official_greeting_reactions;
+create policy "official_greeting_reactions_update_own"
+  on public.official_greeting_reactions for update
+  to authenticated
+  using (auth.uid()::text = user_id::text)
+  with check (auth.uid()::text = user_id::text);
+
+drop policy if exists "official_greeting_reactions_delete_own" on public.official_greeting_reactions;
+create policy "official_greeting_reactions_delete_own"
+  on public.official_greeting_reactions for delete
+  to authenticated
+  using (auth.uid()::text = user_id::text);
+
