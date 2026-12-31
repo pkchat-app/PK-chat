@@ -3675,7 +3675,7 @@ export function SettingsAndBillingView() {
                   inputMode="tel"
                   value={linkPhoneInput}
                   onChange={(e) => setLinkPhoneInput(e.target.value)}
-                  placeholder="Enter or update mobile number (e.g. 071 786 0693)"
+                  placeholder="Enter or update mobile number (e.g. +1 555 0100)"
                   className="flex-1 px-3.5 py-2 rounded-xl bg-[#eef8ff]/88 dark:bg-slate-900 border border-[#7dd3fc]/75 dark:border-slate-800 text-xs font-mono"
                 />
                 <button

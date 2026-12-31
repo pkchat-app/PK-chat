@@ -4583,7 +4583,6 @@ export function PkChatProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // Phone OTP preparation via local/Supabase flow with Cloud SMS gateway failover
-  // and localhost-only dev test mode bypass for +94717868693
   const sendPhoneOtp = useCallback(
     async (
       phoneE164: string,

@@ -6977,7 +6977,6 @@ async function startServer() {
       selfieVerified: ad.selfieVerified,
       contactVerified: Boolean(ad.contactVerified ?? true),
       enableDirectCall: ad.enableDirectCall,
-      enableLiveClass: ad.enableLiveClass,
       city: ad.city,
       status: ad.status,
       reportCount: ad.reportCount,
@@ -7004,7 +7003,6 @@ async function startServer() {
     mediaType: 'image' | 'video';
     durationSeconds?: number;
     targetCountry?: string;
-    enableLiveClass?: boolean;
   }): Promise<AdSafetyEvaluationResult> {
     const preCheck = preScreenAdContentSafety({
       businessName: params.businessName,
@@ -7019,7 +7017,6 @@ async function startServer() {
       mediaType: params.mediaType,
       durationSeconds: params.durationSeconds,
       targetCountry: params.targetCountry,
-      enableLiveClass: params.enableLiveClass,
     });
 
     const buildTierResponse = (
@@ -7419,7 +7416,6 @@ Rules:
       contactPhoneVerified: Boolean(nextPhoneHash),
       contactEmailVerified: Boolean(nextEmailHash),
       enableDirectCall: Boolean(body.enableDirectCall ?? existing?.enableDirectCall ?? true),
-      enableLiveClass: Boolean(body.enableLiveClass ?? existing?.enableLiveClass ?? false),
       selfieVerified: existing?.selfieVerified ?? false,
       selfieVerifiedAt: existing?.selfieVerifiedAt,
       selfieVerificationHash: existing?.selfieVerificationHash,
@@ -7524,7 +7520,6 @@ Rules:
           contactPhoneVerified: Boolean(nextPhoneHash),
           contactEmailVerified: Boolean(nextEmailHash),
           enableDirectCall: true,
-          enableLiveClass: false,
           selfieVerified: true,
           selfieVerifiedAt: verifiedAt,
           selfieVerificationHash,
@@ -7574,7 +7569,6 @@ Rules:
     const canonicalCountryForScale = targetCountries.includes('All Country')
       ? 'All Country'
       : targetCountries[0] || targetCountry;
-    const enableLiveClass = Boolean(body.enableLiveClass);
 
     const evaluation = await evaluateAdWithGeminiOrFallback({
       businessName,
@@ -7584,7 +7578,6 @@ Rules:
       mediaType,
       durationSeconds: Number.isFinite(durationSeconds) ? durationSeconds : 0,
       targetCountry: canonicalCountryForScale,
-      enableLiveClass,
     });
 
     res.json(evaluation);
@@ -7726,7 +7719,6 @@ Rules:
       mediaType,
       durationSeconds,
       targetCountry,
-      enableLiveClass: Boolean(body.enableLiveClass),
     });
 
     if (!safetyEval.safe) {
@@ -7853,7 +7845,6 @@ Rules:
       selfieVerified: true,
       contactVerified: true,
       enableDirectCall: Boolean(body.enableDirectCall ?? bizProfile.enableDirectCall ?? true),
-      enableLiveClass: Boolean(body.enableLiveClass ?? bizProfile.enableLiveClass ?? false),
       city: typeof body.city === 'string' ? body.city.trim().slice(0, 80) : bizProfile.city || '',
       status: 'active',
       reportCount: 0,

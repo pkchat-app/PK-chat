@@ -806,7 +806,6 @@ export interface BusinessAdCardProfile {
   contactPhoneVerified?: boolean;
   contactEmailVerified?: boolean;
   enableDirectCall: boolean;
-  enableLiveClass: boolean;
   selfieVerified: boolean;
   selfieVerifiedAt?: string;
   selfieVerificationHash?: string;
@@ -851,7 +850,6 @@ export interface SponsoredPublicAd {
   selfieVerified: boolean;
   contactVerified?: boolean;
   enableDirectCall: boolean;
-  enableLiveClass: boolean;
   city?: string;
   status: SponsoredAdStatus;
   reportCount: number;

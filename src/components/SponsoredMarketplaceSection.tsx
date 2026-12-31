@@ -232,7 +232,6 @@ export function SponsoredMarketplaceSection({
   const [contactPhone, setContactPhone] = useState(userPhone || '');
   const [contactEmail, setContactEmail] = useState('');
   const [enableDirectCall, setEnableDirectCall] = useState(true);
-  const [enableLiveClass, setEnableLiveClass] = useState(false);
   const [gpsBusy, setGpsBusy] = useState(false);
 
   // Live Selfie Verification State (Strict on-demand camera trigger)
@@ -451,7 +450,6 @@ export function SponsoredMarketplaceSection({
         setBizCountry(bizRes.profile.country || userCountry || 'Sri Lanka');
         setBizLanguage(bizRes.profile.primaryLanguage || userLanguage || 'English');
         setEnableDirectCall(bizRes.profile.enableDirectCall);
-        setEnableLiveClass(bizRes.profile.enableLiveClass);
       }
       setMyRequests(reqRes?.requests || []);
       setMyWarnings(warnRes?.warnings || []);
@@ -915,7 +913,6 @@ export function SponsoredMarketplaceSection({
         countryCode: userCountryCode || 'LK',
         primaryLanguage: bizLanguage,
         enableDirectCall,
-        enableLiveClass,
         privatePhone: contactPhone.trim() || userPhone,
         privateEmail: contactEmail.trim() || undefined,
       });
@@ -1021,7 +1018,6 @@ export function SponsoredMarketplaceSection({
         durationSeconds: adVideoDurationSec,
         targetCountry: resolvedTargetPayload.targetCountry,
         targetCountries: resolvedTargetPayload.targetCountries,
-        enableLiveClass,
       });
       setSafetyEval(res);
       if (!res.safe) {
@@ -1076,7 +1072,6 @@ export function SponsoredMarketplaceSection({
         targetDistricts: resolvedTargetPayload.targetDistricts,
         targetLanguage: adTargetLanguage,
         enableDirectCall,
-        enableLiveClass,
         city: bizCity.trim(),
         packageSelection: activePkg,
         playBillingPurchaseToken: receipt?.purchaseToken,
@@ -1170,7 +1165,6 @@ export function SponsoredMarketplaceSection({
         countryCode: userCountryCode || 'LK',
         primaryLanguage: bizLanguage,
         enableDirectCall,
-        enableLiveClass,
         privatePhone: contactPhone.trim(),
         privateEmail: contactEmail.trim(),
       });
@@ -3185,9 +3179,8 @@ export function SponsoredMarketplaceSection({
                 className="w-full px-3 py-2 rounded-xl bg-white border border-[#7dd3fc]"
               >
                 <option value="deliver_to_location">Deliver to My Location (Pay on Delivery)</option>
-                <option value="pickup">Inspect &amp; Pick Up in Person</option>
+                <option value="direct_pickup">Inspect &amp; Pick Up in Person</option>
                 <option value="scheduled_delivery">Schedule Delivery Date &amp; Time</option>
-                <option value="book_live_class">Book Private Call / Live Session</option>
               </select>
             </div>
 

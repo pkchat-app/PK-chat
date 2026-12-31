@@ -5328,7 +5328,7 @@ export function ChatWorkspace() {
                   setNewContactPhone(e.target.value);
                   setContactFormError(null);
                 }}
-                placeholder="071 786 0693 or +94717860693"
+                placeholder="+1 555 0100"
                 className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm font-mono text-slate-900 dark:text-white"
               />
             </div>
@@ -5911,7 +5911,7 @@ export function ChatWorkspace() {
                 inputMode="tel"
                 value={homePhoneInput}
                 onChange={(e) => setHomePhoneInput(e.target.value)}
-                placeholder="Enter mobile number (e.g. 071 786 0693)"
+                placeholder="Enter mobile number (e.g. +1 555 0100)"
                 className="flex-1 px-3.5 py-2 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-900 border border-[#7dd3fc]/75 dark:border-slate-800 text-xs font-mono"
               />
               <button
@@ -6310,7 +6310,7 @@ export function ChatWorkspace() {
               inputMode="tel"
               value={lookupPhoneInput}
               onChange={(e) => setLookupPhoneInput(e.target.value)}
-              placeholder="Type mobile number (e.g. 071 786 0693)"
+              placeholder="Type mobile number (e.g. +1 555 0100)"
               className="flex-1 px-4 py-2.5 rounded-xl bg-[#eef8ff]/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm font-mono"
             />
             <button
@@ -7565,7 +7565,7 @@ export function ChatWorkspace() {
                     inputMode="tel"
                     value={homePhoneInput}
                     onChange={(e) => setHomePhoneInput(e.target.value)}
-                    placeholder="Enter phone number (e.g. 071 786 0693)"
+                    placeholder="Enter phone number (e.g. +1 555 0100)"
                     className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#f0f9ff] dark:bg-slate-900 border border-[#bae6fd] dark:border-slate-700 text-xs font-mono text-[#0f172a] dark:text-white placeholder:text-[#64748b] focus:outline-none focus:ring-2 focus:ring-[#0284c7]"
                   />
                   <button
@@ -11114,7 +11114,7 @@ export function ChatWorkspace() {
                 <button
                   type="button"
                   onClick={handleCancelActiveRecording}
-                  className="w-[44px] h-[44px] rounded-full bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-[#EA0038] flex items-center justify-center transition-transform active:scale-95"
+                  className="w-[48px] h-[48px] rounded-full bg-rose-50 dark:bg-rose-950/40 hover:bg-rose-100 text-[#EA0038] flex items-center justify-center transition-transform active:scale-95"
                   aria-label="Delete voice recording"
                   title="Delete recording"
                 >
@@ -11124,7 +11124,7 @@ export function ChatWorkspace() {
                 <button
                   type="button"
                   onClick={handleTogglePauseRecording}
-                  className="w-[44px] h-[44px] rounded-full bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 border border-sky-200 dark:border-sky-700 text-[#EA0038] dark:text-[#38BDF8] flex items-center justify-center transition-transform active:scale-95"
+                  className="w-[48px] h-[48px] rounded-full bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 border border-sky-200 dark:border-sky-700 text-[#EA0038] dark:text-[#38BDF8] flex items-center justify-center transition-transform active:scale-95"
                   aria-label={recordingPaused ? 'Resume voice recording' : 'Pause voice recording'}
                   title={recordingPaused ? 'Resume recording' : 'Pause recording'}
                 >

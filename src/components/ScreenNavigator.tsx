@@ -440,7 +440,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden">
           <button
             onClick={() => setActiveScreen('chat_list')}
-            className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap text-left min-h-[44px] shrink-0 group"
+            className="flex items-center gap-1.5 sm:gap-2 whitespace-nowrap text-left min-h-[48px] shrink-0 group"
           >
             <span className="relative flex items-center justify-center w-8 h-8 aspect-square rounded-lg overflow-hidden bg-black shadow-[0_2px_10px_rgba(2,132,199,0.28)] group-hover:scale-105 transition-transform shrink-0">
               <img
@@ -461,7 +461,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             onClick={() => void refreshWeatherNow()}
             title={`${weatherSnapshot.city}: ${weatherSnapshot.condition} (${weatherSnapshot.tempC}°C) · Tap to refresh`}
             aria-label={`Weather: ${weatherSnapshot.tempC} degrees Celsius in ${weatherSnapshot.city}. Tap to refresh.`}
-            className="pk-weather-pill inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#0284c7]/10 hover:bg-[#0284c7]/18 dark:bg-white/15 dark:hover:bg-white/25 border border-[#0284c7]/16 dark:border-white/20 text-[11px] font-semibold text-[#0369a1] dark:text-white whitespace-nowrap min-w-0 max-w-[96px] sm:max-w-[205px] transition-colors shrink"
+            className="pk-weather-pill hidden min-[380px]:inline-flex items-center gap-1 px-2 py-1 rounded-full bg-[#0284c7]/10 hover:bg-[#0284c7]/18 dark:bg-white/15 dark:hover:bg-white/25 border border-[#0284c7]/16 dark:border-white/20 text-[11px] font-semibold text-[#0369a1] dark:text-white whitespace-nowrap min-w-0 max-w-[96px] sm:max-w-[205px] transition-colors shrink"
           >
             <span aria-hidden="true" className="shrink-0">{weatherSnapshot.icon}</span>
             <span className="tabular-nums font-bold shrink-0">{weatherSnapshot.tempC}°C</span>
@@ -498,7 +498,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="Quick Camera"
             aria-label="Open Quick Camera"
-            className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="flex w-[48px] h-[48px] min-h-[48px] min-w-[48px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <Camera className="w-[21px] h-[21px]" />
           </button>
@@ -510,7 +510,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="PK Chat Remember Alerts"
             aria-label="Create Remember Alert"
-            className="hidden sm:flex relative w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="hidden sm:flex relative w-[48px] h-[48px] min-h-[48px] min-w-[48px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <BellPlus className="w-[21px] h-[21px]" />
             {pendingRemindersCount > 0 && (
@@ -527,7 +527,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
             }}
             title="Search Chats"
             aria-label="Search Chats"
-            className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
+            className="flex w-[48px] h-[48px] min-h-[48px] min-w-[48px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-[#e0f2fe] dark:hover:text-white transition-colors"
           >
             <Search className="w-[21px] h-[21px]" />
           </button>
@@ -572,7 +572,7 @@ export function ScreenNavigator({ children }: { children: React.ReactNode }) {
               title="Settings, Language & More"
               aria-label="Open Quick Menu"
               aria-expanded={quickMenuOpen}
-              className="flex w-[44px] h-[44px] min-h-[44px] min-w-[44px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-sky-100 dark:hover:text-white transition-colors"
+              className="flex w-[48px] h-[48px] min-h-[48px] min-w-[48px] items-center justify-center rounded-full hover:bg-[#0284c7]/12 dark:hover:bg-white/15 text-[#0369a1] dark:text-sky-100 dark:hover:text-white transition-colors"
             >
               <MoreVertical className="w-[21px] h-[21px]" />
             </button>

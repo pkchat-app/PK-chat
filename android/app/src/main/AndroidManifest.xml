@@ -30,7 +30,7 @@
 
         </activity>
 
-        <!-- Android 14/15/16+ compliant Foreground Service declaration for active voice/video calls and Live Class -->
+        <!-- Android 14/15/16+ compliant Foreground Service declaration for active voice/video calls -->
         <service
             android:name=".PkCallForegroundService"
             android:enabled="true"

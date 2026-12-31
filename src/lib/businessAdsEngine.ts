@@ -300,7 +300,6 @@ export function classifyAdScaleDeterministic(params: {
   durationSeconds?: number;
   targetCountry?: string;
   targetCountries?: string[];
-  enableLiveClass?: boolean;
 }): AdScaleTier {
   const units = calculateAdStatusUnits(params.mediaType, params.durationSeconds);
   if (units === 2) {

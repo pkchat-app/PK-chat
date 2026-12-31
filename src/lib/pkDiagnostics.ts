@@ -188,7 +188,7 @@ export async function runPKChatSystemDiagnostics(
 
   // 5. Cascade SOS 3-Contact Chain & Government Emergency Purge Verification
   try {
-    const testCascadeContacts = ['+94700000001', '+94700000002', '+94700000003'].slice(0, 3);
+    const testCascadeContacts = ['+0000000001', '+0000000002', '+0000000003'].slice(0, 3);
     const smsText = buildEmergencySmsMessage({
       senderName: 'Test_User',
       recipients: testCascadeContacts,
@@ -196,7 +196,7 @@ export async function runPKChatSystemDiagnostics(
       longitude: 79.86124,
     });
     const smsUri = buildSmsLaunchUri(testCascadeContacts, smsText, 'Mozilla/5.0 (Linux; Android 14)');
-    if (!smsUri || !smsUri.includes('+94700000001,+94700000002,+94700000003')) {
+    if (!smsUri || !smsUri.includes('+0000000001,+0000000002,+0000000003')) {
       throw new Error('Cascade SOS 3-contact URI failed generation.');
     }
 

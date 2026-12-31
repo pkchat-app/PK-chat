@@ -177,7 +177,7 @@ function PkChatRouter() {
 
   if (waitingForHydration) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-gradient-to-br from-[#cde9ff] via-[#e3f4ff] to-[#b5e0ff] dark:from-[#0b132b] dark:to-[#020617] px-6">
+      <div className="min-h-[100dvh] flex items-center justify-center bg-gradient-to-br from-[#cde9ff] via-[#e3f4ff] to-[#b5e0ff] dark:from-[#0b132b] dark:to-[#020617] px-6">
         <div className="max-w-sm w-full rounded-3xl bg-[#dff1ff]/88 dark:bg-slate-900/90 backdrop-blur-2xl border border-[#7dd3fc]/80 dark:border-slate-700 p-6 text-center space-y-4 shadow-xl">
           <div className="w-10 h-10 mx-auto rounded-full border-3 border-[#0284c7] border-t-transparent animate-spin" />
           <div className="space-y-1">

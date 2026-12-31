@@ -1274,7 +1274,6 @@ export async function saveBusinessProfileCard(params: {
   countryCode: string;
   primaryLanguage: string;
   enableDirectCall: boolean;
-  enableLiveClass: boolean;
   privatePhone?: string;
   privateEmail?: string;
 }): Promise<{ profile: BusinessAdCardProfile }> {
@@ -1376,7 +1375,6 @@ export async function evaluateAdSafetyAndTier(params: {
   durationSeconds?: number;
   targetCountry?: string;
   targetCountries?: string[];
-  enableLiveClass?: boolean;
 }): Promise<AdSafetyEvaluationResult> {
   return apiFetchJson<AdSafetyEvaluationResult>(
     '/api/ads/evaluate',
@@ -1408,7 +1406,6 @@ export async function publishSponsoredAd(params: {
   targetDistricts?: string[];
   targetLanguage: string;
   enableDirectCall: boolean;
-  enableLiveClass: boolean;
   city?: string;
   packageSelection?: AdPackageSelection;
   playBillingPurchaseToken?: string;

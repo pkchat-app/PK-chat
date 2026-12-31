@@ -237,7 +237,7 @@ export function SettingsFeatureModal({
       {
         id: 'comm_pk_announcements',
         name: 'PK Chat Announcements & Updates',
-        description: 'Official community updates, global events, and live class schedules.',
+        description: 'Official community updates, announcements, and global events.',
         membersCount: Math.max(1, contactsCount + 1),
       },
     ])

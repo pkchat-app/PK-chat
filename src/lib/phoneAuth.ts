@@ -2,24 +2,16 @@ import { isStaticHostedWithoutApi, resolveApiUrl } from './api';
 
 export type RecaptchaMode = 'invisible' | 'normal';
 
-export const WEB_PREVIEW_TEST_PHONE = '+94717868693';
-export const WEB_PREVIEW_TEST_OTP = '123456';
+export const WEB_PREVIEW_TEST_PHONE = '';
+export const WEB_PREVIEW_TEST_OTP = '';
 
 export interface LocalOtpConfirmationResult {
   verificationId: string;
   confirm: (code: string) => Promise<{ user: { uid: string; phoneNumber: string } }>;
 }
 
-export function isWebPreviewTestPhoneBypass(phoneE164: string): boolean {
-  const normalized = normalizePhoneToE164(phoneE164);
-  if (normalized !== WEB_PREVIEW_TEST_PHONE) return false;
-  if (typeof window === 'undefined') return false;
-  const host = (window.location?.hostname || '').toLowerCase();
-  const isLocalhost = host === 'localhost' || host === '127.0.0.1';
-  const isDevEnv =
-    typeof import.meta !== 'undefined' &&
-    Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
-  return isLocalhost && isDevEnv;
+export function isWebPreviewTestPhoneBypass(_phoneE164: string): boolean {
+  return false;
 }
 
 export interface MappedPhoneAuthError {

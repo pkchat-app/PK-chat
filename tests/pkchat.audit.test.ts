@@ -288,11 +288,10 @@ async function main() {
     assert.notEqual(h1, h3);
   });
 
-  await runCase('phoneAuth: Web Preview Test Mode bypass triggers strictly for +94717868693 with 123456', () => {
-    assert.equal(WEB_PREVIEW_TEST_PHONE, '+94717868693');
-    assert.equal(WEB_PREVIEW_TEST_OTP, '123456');
-    assert.equal(isWebPreviewTestPhoneBypass('+94717868693'), true);
-    assert.equal(isWebPreviewTestPhoneBypass('071 786 8693'), true);
+  await runCase('phoneAuth: Web Preview Test Mode bypass is neutralized for Play Store safety', () => {
+    assert.equal(WEB_PREVIEW_TEST_PHONE, '');
+    assert.equal(WEB_PREVIEW_TEST_OTP, '');
+    assert.equal(isWebPreviewTestPhoneBypass('+15550100000'), false);
     assert.equal(isWebPreviewTestPhoneBypass('+94771234567'), false);
     assert.equal(isWebPreviewTestPhoneBypass('+447700900123'), false);
   });
@@ -2057,13 +2056,13 @@ async function main() {
     });
     assert.equal(invalidLkFixed.valid, false);
 
-    const previewTestBypass = validatePhoneMatchesOperatingCountry({
+    const neutralizedEmpty = validatePhoneMatchesOperatingCountry({
       rawPhone: WEB_PREVIEW_TEST_PHONE,
       selectedCountryCode: 'US',
       selectedDialCode: '+1',
       operatingContext: detectOperatingCountryContext('America/New_York', 'en-US'),
     });
-    assert.equal(previewTestBypass.valid, true);
+    assert.equal(neutralizedEmpty.valid, false);
   });
 
   await runCase('Sequential Onboarding, Immediate Old-User Camera Recovery, Instant Call Answer Handoff & VIP SOS Isolation', () => {
@@ -2325,7 +2324,6 @@ async function main() {
         mediaType: 'video',
         durationSeconds: 40,
         targetCountry: 'Global',
-        enableLiveClass: true,
       }),
       'large'
     );
@@ -2352,7 +2350,6 @@ async function main() {
           billingTokenMasked: 'gpb_***1234',
           selfieVerified: true,
           enableDirectCall: true,
-          enableLiveClass: false,
           status: 'active',
           reportCount: 0,
           underReviewThreshold: 15,
@@ -2380,7 +2377,6 @@ async function main() {
           billingTokenMasked: 'gpb_***9999',
           selfieVerified: true,
           enableDirectCall: true,
-          enableLiveClass: false,
           status: 'active',
           reportCount: 0,
           underReviewThreshold: 15,

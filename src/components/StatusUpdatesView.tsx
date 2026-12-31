@@ -1928,7 +1928,7 @@ export function StatusUpdatesView() {
             onClick={() => openComposer('text')}
             aria-label="New Text Status"
             title="Type a text status"
-            className="w-[44px] h-[44px] rounded-[12px] bg-[#E0F2FE]/90 dark:bg-[#1E293B]/90 backdrop-blur-md border border-white/70 dark:border-sky-400/30 hover:bg-[#BAE6FD] text-[#0284C7] dark:text-[#38BDF8] shadow-lg flex items-center justify-center transition-transform active:scale-95"
+            className="w-[48px] h-[48px] rounded-[12px] bg-[#E0F2FE]/90 dark:bg-[#1E293B]/90 backdrop-blur-md border border-white/70 dark:border-sky-400/30 hover:bg-[#BAE6FD] text-[#0284C7] dark:text-[#38BDF8] shadow-lg flex items-center justify-center transition-transform active:scale-95"
           >
             <Pencil className="w-5 h-5" />
           </button>

@@ -819,7 +819,6 @@ export function CallsView() {
   const [liveCamTrackReady, setLiveCamTrackReady] = useState(false);
   const [remoteAudioBlocked, setRemoteAudioBlocked] = useState(false);
   const [remoteVideoBlocked, setRemoteVideoBlocked] = useState(false);
-  const [showCallDebugBox, setShowCallDebugBox] = useState(true);
   const [lastGetUserMediaError, setLastGetUserMediaError] = useState<string | null>(null);
   const [callDebugSnapshot, setCallDebugSnapshot] = useState<{
     localTracks: string;
@@ -6609,55 +6608,6 @@ export function CallsView() {
             </button>
           )}
 
-          {/* On-Screen WebRTC Diagnostic Debug Box (for mobile testing without DevTools) */}
-          <div className="relative z-30 w-full max-w-md mt-2 text-left">
-            <button
-              type="button"
-              onClick={() => setShowCallDebugBox((v) => !v)}
-              className="px-2.5 py-1 rounded-lg bg-black/55 border border-sky-300/40 text-[10px] font-mono text-sky-200 hover:bg-black/70"
-            >
-              {showCallDebugBox ? 'Hide Debug' : 'Show Debug'}
-            </button>
-            {showCallDebugBox && (
-              <div
-                data-testid="pk-webrtc-debug-box"
-                className="mt-1 px-2.5 py-2 rounded-xl bg-black/75 border border-sky-400/40 backdrop-blur-md font-mono text-[10px] leading-snug text-sky-100 space-y-0.5 break-all shadow-lg"
-              >
-                <div>
-                  <span className="text-sky-300">localTracks:</span> {callDebugSnapshot.localTracks}
-                </div>
-                <div>
-                  <span className="text-sky-300">iceConnectionState:</span> {callDebugSnapshot.iceConnectionState}
-                </div>
-                <div>
-                  <span className="text-sky-300">candidateTypes:</span> {callDebugSnapshot.candidateTypes}
-                </div>
-                <div>
-                  <span className="text-sky-300">signalingState:</span> {callDebugSnapshot.signalingState}
-                </div>
-                <div>
-                  <span className="text-sky-300">remoteDesc:</span> {callDebugSnapshot.remoteDescriptionType}
-                </div>
-                <div>
-                  <span className="text-sky-300">remoteTracks:</span> {callDebugSnapshot.remoteTracks}
-                </div>
-                <div>
-                  <span className="text-sky-300">turnRelay:</span> {turnRelayStatus}
-                </div>
-                {lastIceErrorRef.current && (
-                  <div className="text-rose-300 pt-0.5">
-                    <span className="font-bold">iceErr:</span> {lastIceErrorRef.current}
-                  </div>
-                )}
-                {lastGetUserMediaError && (
-                  <div className="text-amber-300 pt-0.5">
-                    <span className="font-bold">getUserMediaErr:</span> {lastGetUserMediaError}
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-
           {/* Dedicated Permission Denied Banner (NotAllowedError) */}
           {permissionDeniedNotice && (
             <div
@@ -8928,7 +8878,7 @@ export function CallsView() {
                     setCallContactPhone(e.target.value);
                     setCallContactError(null);
                   }}
-                  placeholder="+94717860693"
+                  placeholder="+1 555 0100"
                   className="flex-1 min-w-0 px-4 py-2.5 rounded-xl bg-white/90 dark:bg-slate-950 border border-[#7dd3fc]/75 dark:border-slate-800 text-sm font-mono text-slate-900 dark:text-white"
                 />
               </div>
