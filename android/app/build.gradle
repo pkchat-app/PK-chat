@@ -1,10 +1,10 @@
 apply plugin: 'com.android.application'
 
 android {
-    namespace = "com.Pkset.app"
+    namespace = "com.pkset.app"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "com.Pkset.app"
+        applicationId "com.pkset.app"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode (System.getenv("PKCHAT_VERSION_CODE") ? System.getenv("PKCHAT_VERSION_CODE").toInteger() : rootProject.ext.appVersionCode)
