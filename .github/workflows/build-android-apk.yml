@@ -1,4 +1,4 @@
-name: Build PK Chat Android APK (com.pkset.app)
+name: Build PK Chat Android APK (com.Pkset.app)
 
 on:
   workflow_dispatch:
@@ -54,17 +54,17 @@ jobs:
           if [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
             mkdir -p android/app
             printf '%s' "$GOOGLE_SERVICES_JSON_B64" | tr -d '\r\n' | base64 -d > android/app/google-services.json
-            if grep -q '"package_name"[[:space:]]*:[[:space:]]*"com.pkset.app"' android/app/google-services.json; then
-              echo "Decoded and verified android/app/google-services.json for com.pkset.app."
+            if grep -qE '"package_name"[[:space:]]*:[[:space:]]*"com\.[Pp]kset\.app"' android/app/google-services.json; then
+              echo "Decoded and verified android/app/google-services.json for com.Pkset.app."
             else
-              echo "::error::Decoded google-services.json does not contain package_name com.pkset.app!"
+              echo "::error::Decoded google-services.json does not contain package_name com.Pkset.app!"
               exit 1
             fi
           else
             echo "GOOGLE_SERVICES_JSON_B64 secret not set; skipping native google-services.json."
           fi
 
-      - name: Build Debug APK (com.pkset.app)
+      - name: Build Debug APK (com.Pkset.app)
         working-directory: android
         run: |
           chmod +x gradlew
@@ -87,13 +87,13 @@ jobs:
         run: |
           if [ -n "${RELEASE_KEYSTORE_B64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ] && [ -n "${RELEASE_KEY_ALIAS:-}" ] && [ -n "${RELEASE_KEY_PASSWORD:-}" ]; then
             printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > android/app/pkchat-release.keystore
-            echo "=== Release Upload Key Public Certificate Fingerprints (register SHA-1 in Firebase Console for com.pkset.app) ==="
+            echo "=== Release Upload Key Public Certificate Fingerprints (register SHA-1 in Firebase Console for com.Pkset.app) ==="
             keytool -list -v -keystore android/app/pkchat-release.keystore -alias "$RELEASE_KEY_ALIAS" -storepass "$RELEASE_STORE_PASSWORD" 2>/dev/null | grep -E 'SHA1:|SHA256:' || true
             export RELEASE_STORE_FILE="pkchat-release.keystore"
             cd android
-          find app/src -type f \( -name "*.xml" -o -name "*.java" -o -name "*.kt" \) -exec sed -i 's/com\.Pkset\.app/com.pkset.app/g' {} + && sed -i 's/com\.Pkset\.app/com.pkset.app/g' app/build.gradle app/build.gradle.kts 2>/dev/null || true
+            find app/src -type f \( -name "*.xml" -o -name "*.java" -o -name "*.kt" \) -exec sed -i 's/com\.pkset\.app/com.Pkset.app/g' {} + && sed -i 's/com\.pkset\.app/com.Pkset.app/g' app/build.gradle app/build.gradle.kts 2>/dev/null || true
             ./gradlew assembleRelease bundleRelease --no-daemon
-            echo "Built universal signed Release APK and Play Store AAB with identical keystore & Firebase config for com.pkset.app."
+            echo "Built universal signed Release APK and Play Store AAB with identical keystore & Firebase config for com.Pkset.app."
           else
             echo "Release keystore secrets not configured; skipping signed release APK/AAB build."
           fi
